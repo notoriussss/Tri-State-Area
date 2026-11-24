@@ -14,6 +14,7 @@ from overhead_core.constants import (
     LOG_PERRY_SIM_REAL_PERRY_DETECTED,
     LOG_PERRY_SIM_STARTED_FMT,
     LOG_PERRY_SIM_STARTED_NO_PANEL_FMT,
+    LOG_PERRY_SIM_SUBSCRIBERS_FMT,
     PERRY_PANEL_PORT,
     PERRY_ROBOT_NAME,
     PERRY_SIM_DETECT_REAL_S,
@@ -62,6 +63,7 @@ class PerrySimNode(Node):
         self._panel_server: PerryPanelServer | None = None
         self._panel_thread: threading.Thread | None = None
         self._is_shut_down = False
+        self._last_subscriber_count = -1
 
         self._declare_parameters()
         self._load_parameters()
@@ -236,6 +238,7 @@ class PerrySimNode(Node):
         occ_msg = String()
         occ_msg.data = snap.occupant_msg
         self._occupant_pub.publish(occ_msg)
+        self._log_subscriber_changes()
 
         state_msg = RobotState()
         state_msg.stamp = self.get_clock().now().to_msg()
@@ -245,6 +248,15 @@ class PerrySimNode(Node):
         state_msg.delivered = snap.delivered_total
         state_msg.gate_closed = snap.gate_closed
         self._state_pub.publish(state_msg)
+
+    def _log_subscriber_changes(self) -> None:
+        """Logs the number of matched occupant subscribers whenever it changes."""
+        count = self._occupant_pub.get_subscription_count()
+        if count == self._last_subscriber_count:
+            return
+
+        self._last_subscriber_count = count
+        self.get_logger().info(LOG_PERRY_SIM_SUBSCRIBERS_FMT.format(count))
 
     def _on_zone_request(
         self,

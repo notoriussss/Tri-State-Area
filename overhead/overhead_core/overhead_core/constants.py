@@ -600,6 +600,7 @@ ERR_PERRY_SIM_INVALID_MODE_FMT: str = "Unknown Perry simulator mode: '{}'."
 
 LOG_PERRY_SIM_STARTED_FMT: str = "Perry simulator started in '{}' mode (panel=http://{}:{})."
 LOG_PERRY_SIM_STARTED_NO_PANEL_FMT: str = "Perry simulator started in '{}' mode (panel disabled)."
+LOG_PERRY_SIM_SUBSCRIBERS_FMT: str = "Matched subscribers on the zone occupant topic: {}."
 LOG_PERRY_SIM_REAL_PERRY_DETECTED: str = (
     "Refusing to start perry_sim: /zone/request already exists on the ROS graph "
     "(real Perry active)."

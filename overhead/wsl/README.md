@@ -92,6 +92,15 @@ Because WSL2 `networkingMode=mirrored` shares `localhost`, open the puppeteer co
 
 ## Troubleshooting
 
+### Limitation: ROS tools in WSL do not see our own nodes' endpoints
+
+With the UDP-only profile, a second process in the same WSL distro (`ros2 topic info`,
+`ros2 service call`, a probe script) finds our nodes by name but not their publishers or
+services (observed 2026-11-24 with `perry_sim`). The robots on the network do match them. To
+check a link from the PC use what the node reports: `perry_sim` logs
+`Matched subscribers on the zone occupant topic: 2.` when Phineas and Ferb match, and its panel
+(http://localhost:8083) shows every request and release the robots send.
+
 ### Robots are discovered but no messages arrive
 
 Symptom (seen on 2026-11-24): `ros2 topic list` shows `/phineas/status` and `/ferb/status`, but
