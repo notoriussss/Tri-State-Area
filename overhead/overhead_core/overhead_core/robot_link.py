@@ -274,10 +274,14 @@ def evaluate_robot_link(
     ):
         problems.append(RobotLinkProblem.NO_STATUS_TOPIC)
 
-    if web_status is not None and not _has_world_state_on_robot(web_status):
+    has_robot_world = web_status is not None and _has_world_state_on_robot(web_status)
+    if web_status is not None and not has_robot_world:
         problems.append(RobotLinkProblem.ROBOT_WITHOUT_WORLD)
 
-    if not is_robot_located:
+    # A pose on the robot's own web status proves it was located and the world reached it,
+    # even when this process cannot see /world/state (ROS tools in WSL do not see local nodes).
+    is_located = is_robot_located or has_robot_world
+    if not is_located:
         problems.append(RobotLinkProblem.ROBOT_NOT_LOCATED)
 
     problems_tuple = tuple(problems)

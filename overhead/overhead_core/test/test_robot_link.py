@@ -286,7 +286,7 @@ def test_should_report_robot_without_world_when_camera_missing_in_web_status(
     assert report.problems == (RobotLinkProblem.ROBOT_WITHOUT_WORLD,)
 
 
-def test_should_report_robot_not_located_when_not_in_world_state() -> None:
+def test_should_treat_robot_as_located_when_its_own_status_shows_a_pose() -> None:
     web_status = RobotWebStatus.from_dict(_sample_payload())
 
     report = evaluate_robot_link(
@@ -296,8 +296,19 @@ def test_should_report_robot_not_located_when_not_in_world_state() -> None:
         is_robot_located=False,
     )
 
-    assert report.is_ok is False
-    assert report.problems == (RobotLinkProblem.ROBOT_NOT_LOCATED,)
+    assert report.is_ok is True
+    assert report.problems == ()
+
+
+def test_should_report_robot_not_located_when_web_is_down_and_not_in_world_state() -> None:
+    report = evaluate_robot_link(
+        None,
+        0.1,
+        0.1,
+        is_robot_located=False,
+    )
+
+    assert RobotLinkProblem.ROBOT_NOT_LOCATED in report.problems
 
 
 def test_should_accumulate_multiple_problems_when_everything_is_down() -> None:
