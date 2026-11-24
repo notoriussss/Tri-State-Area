@@ -80,6 +80,16 @@ WSL2 cannot open the USB camera directly, so the standalone web viewer owns the 
 
    From Windows PowerShell, you can also run step 2 via `.\setup-wsl.ps1 -Run "ros2 launch overhead_ros overhead.launch.py video_source:=http://localhost:8082/frame.jpg"`.
 
+## Simulate Perry
+
+When testing the robots without the physical Perry arm, launch the Perry simulator in `tsa-ros` (never run it alongside the real Perry):
+
+```powershell
+.\setup-wsl.ps1 -Run "ros2 launch overhead_ros perry_sim.launch.py"
+```
+
+Because WSL2 `networkingMode=mirrored` shares `localhost`, open the puppeteer control panel in your Windows browser at `http://localhost:8083`.
+
 ## Troubleshooting
 
 ### Robots are discovered but no messages arrive

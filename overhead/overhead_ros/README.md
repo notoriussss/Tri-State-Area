@@ -91,6 +91,33 @@ One-shot diagnostic CLI (`robot_link_check_node`) that checks end-to-end communi
 | `robot_web_port` | `int` | `8081` | HTTP port of each robot controller's `/api/status` endpoint. |
 | `listen_s` | `double` | `15.0` | Duration in seconds to listen for ROS topics before evaluating link health. |
 
+### `perry_sim`
+
+Simulates Perry's zone arbiter and delivery cycle so `phineas` and `ferb` can run full delivery tests without the physical manipulator arm, and serves an interactive puppeteer web panel. At startup it checks `/zone/request` for `2.0 s` and refuses to start if a real Perry node is already active on the ROS graph. **Never run `perry_sim` alongside the real Perry arm.**
+
+Run with:
+
+```bash
+ros2 launch overhead_ros perry_sim.launch.py
+```
+
+Open the puppeteer web panel at `http://localhost:8083` (or `http://<host>:8083`).
+
+#### Parameters
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `panel_host` | `string` | `"0.0.0.0"` | Bind address for the HTTP puppeteer web panel. |
+| `panel_port` | `int` | `8083` | HTTP port for the puppeteer web panel (`< 0` disables it). |
+| `mode` | `string` | `"auto"` | Initial simulator mode (`"auto"` or `"manual"`). |
+| `rate_hz` | `double` | `2.0` | Publish rate in Hz for `/zone/occupant` and `/perry/state`. |
+| `detect_real_perry_s` | `double` | `2.0` | Startup probe timeout in seconds checking for an existing `/zone/request` server. |
+
+#### Topics and Services
+
+- **Publishes:** `/zone/occupant` (`std_msgs/String`, `RELIABLE` + `TRANSIENT_LOCAL` depth 1, 2 Hz), `/perry/state` (`multirobot_interfaces/RobotState`, 2 Hz)
+- **Services:** `/zone/request` (`multirobot_interfaces/RequestZone`), `/zone/release` (`multirobot_interfaces/ReleaseZone`)
+
 ## Tests
 
 The ROS 2 integration tests in `overhead/overhead_ros/test/` run in-process against still-photo fixtures and a `FakePerry` node using a PID-isolated `ROS_DOMAIN_ID`, so no physical camera or Perry hardware is required.

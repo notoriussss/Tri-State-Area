@@ -503,3 +503,104 @@ class RobotLinkProblem(StrEnum):
     NO_STATUS_TOPIC = "NO_STATUS_TOPIC"
     ROBOT_WITHOUT_WORLD = "ROBOT_WITHOUT_WORLD"
     ROBOT_NOT_LOCATED = "ROBOT_NOT_LOCATED"
+
+
+class PerryState(StrEnum):
+    """Operating and safety states reported by Perry and the Perry simulator."""
+
+    STOP = "STOP"
+    SCANNING = "SCANNING"
+    FREE = "FREE"
+    RECEIVING = "RECEIVING"
+    PICKING = "PICKING"
+    DROPPING = "DROPPING"
+    BLOCKED = "BLOCKED"
+
+
+class PerrySimMode(StrEnum):
+    """Operating modes for PerrySimulator."""
+
+    AUTO = "auto"
+    MANUAL = "manual"
+
+
+class PerryEventKind(StrEnum):
+    """Event categories recorded in PerrySimulator's audit log."""
+
+    REQUEST_GRANTED = "request_granted"
+    REQUEST_RENEWED = "request_renewed"
+    REQUEST_DENIED = "request_denied"
+    RELEASED = "released"
+    RELEASE_REJECTED = "release_rejected"
+    LEASE_EXPIRED = "lease_expired"
+    STATE_CHANGED = "state_changed"
+    MODE_CHANGED = "mode_changed"
+    ZONE_CUBES_CHANGED = "zone_cubes_changed"
+    PARKED_CHANGED = "parked_changed"
+    FORCE_GRANTED = "force_granted"
+    FORCE_RELEASED = "force_released"
+    DELIVERY_ADDED = "delivery_added"
+
+
+class PerryPanelCommand(StrEnum):
+    """Supported POST /api/command actions on the Perry puppeteer panel."""
+
+    SET_MODE = "set_mode"
+    SET_STATE = "set_state"
+    SET_ZONE_CUBES = "set_zone_cubes"
+    FORCE_GRANT = "force_grant"
+    FORCE_RELEASE = "force_release"
+    ADD_DELIVERY = "add_delivery"
+    SET_PARKED_OK = "set_parked_ok"
+
+
+# Perry simulator defaults, timings, and limits
+PERRY_ROBOT_NAME: str = "perry"
+PERRY_SIM_LEASE_S: float = 60.0
+PERRY_SIM_FULL_CUBES: int = 2
+PERRY_SIM_QUEUE_TTL_S: float = 3.0
+PERRY_SIM_PICK_S: float = 6.0
+PERRY_SIM_DROP_S: float = 4.0
+PERRY_SIM_RATE_HZ: float = 2.0
+PERRY_SIM_MIN_RATE_HZ: float = 0.1
+PERRY_SIM_DETECT_REAL_S: float = 2.0
+PERRY_SIM_EVENT_LOG_MAXLEN: int = 100
+PERRY_SIM_PANEL_EVENT_LIMIT: int = 30
+PERRY_SIM_ZERO_LEASE_S: float = 0.0
+PERRY_SIM_ZERO_CUBES: int = 0
+PERRY_SIM_NO_DEADLINE_S: float = 0.0
+PERRY_SIM_NO_TIMESTAMP_S: float = 0.0
+
+# Perry puppeteer web panel defaults, routes, and validation error messages
+PERRY_PANEL_PORT: int = 8083
+PERRY_PANEL_HTML_FILENAME: str = "perry_panel.html"
+PERRY_PANEL_PATH_STATE: str = "/api/state"
+PERRY_PANEL_PATH_COMMAND: str = "/api/command"
+PERRY_PANEL_MAX_BODY_BYTES: int = 8192
+PERRY_PANEL_FLOAT_PRECISION: int = 3
+
+ERR_PANEL_INVALID_CONTENT_LENGTH: str = "Invalid or missing Content-Length header."
+ERR_PANEL_BODY_TOO_LARGE: str = "Request body exceeds maximum allowed size."
+ERR_PANEL_INVALID_JSON: str = "Request body must be valid UTF-8 JSON."
+ERR_PANEL_EXPECTED_OBJECT: str = "Request JSON payload must be an object."
+ERR_PANEL_UNKNOWN_COMMAND: str = "Unknown or missing panel command."
+ERR_PANEL_INVALID_MODE: str = "Invalid mode; expected 'auto' or 'manual'."
+ERR_PANEL_INVALID_STATE: str = "Invalid Perry state."
+ERR_PANEL_INVALID_ZONE_CUBES: str = "Invalid zone_cubes; expected a non-negative integer."
+ERR_PANEL_INVALID_ROBOT: str = "Unknown or missing robot name."
+ERR_PANEL_INVALID_COLOR: str = "Unknown or missing cube color."
+ERR_PANEL_INVALID_PARKED_OK: str = "Invalid parked_ok; expected a boolean."
+ERR_PANEL_COMMAND_FAILED: str = "Failed to execute panel command."
+
+ERR_PERRY_SIM_EMPTY_ROBOT: str = "Robot name must not be empty."
+ERR_PERRY_SIM_NEGATIVE_CUBES: str = "zone_cubes must be non-negative, got {}."
+ERR_PERRY_SIM_INVALID_COLOR_FMT: str = "Unknown cube color: '{}'."
+ERR_PERRY_SIM_INVALID_STATE_FMT: str = "Unknown Perry state: '{}'."
+ERR_PERRY_SIM_INVALID_MODE_FMT: str = "Unknown Perry simulator mode: '{}'."
+
+LOG_PERRY_SIM_STARTED_FMT: str = "Perry simulator started in '{}' mode (panel=http://{}:{})."
+LOG_PERRY_SIM_STARTED_NO_PANEL_FMT: str = "Perry simulator started in '{}' mode (panel disabled)."
+LOG_PERRY_SIM_REAL_PERRY_DETECTED: str = (
+    "Refusing to start perry_sim: /zone/request already exists on the ROS graph "
+    "(real Perry active)."
+)

@@ -46,6 +46,7 @@ setup(
             "viewer_node = overhead_ros.viewer_node:main",
             "manipulator_relay_node = overhead_ros.manipulator_relay_node:main",
             "robot_link_check = overhead_ros.robot_link_check_node:main",
+            "perry_sim = overhead_ros.perry_sim_node:main",
         ],
     },
 )

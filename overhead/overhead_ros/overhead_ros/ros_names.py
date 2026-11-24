@@ -80,6 +80,7 @@ PERRY_STATE_QOS: QoSProfile = QoSProfile(
 OVERHEAD_NODE_NAME: str = "overhead_node"
 MANIPULATOR_RELAY_NODE_NAME: str = "manipulator_relay_node"
 ROBOT_LINK_CHECK_NODE_NAME: str = "robot_link_check_node"
+PERRY_SIM_NODE_NAME: str = "perry_sim_node"
 
 # Package resource identifiers for config loading
 OVERHEAD_ROS_PACKAGE_NAME: str = "overhead_ros"
@@ -136,6 +137,12 @@ PARAM_ROBOT_NAMES: str = "robot_names"
 PARAM_ROBOT_HOSTS: str = "robot_hosts"
 PARAM_ROBOT_WEB_PORT: str = "robot_web_port"
 PARAM_LISTEN_S: str = "listen_s"
+
+# Perry simulator node ROS parameter names
+PARAM_PANEL_HOST: str = "panel_host"
+PARAM_PANEL_PORT: str = "panel_port"
+PARAM_MODE: str = "mode"
+PARAM_DETECT_REAL_PERRY_S: str = "detect_real_perry_s"
 
 
 def zone_request_service(robot: str) -> str:
