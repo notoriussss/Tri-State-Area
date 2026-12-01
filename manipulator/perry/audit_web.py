@@ -29,7 +29,8 @@ import cv2
 import yaml
 
 from audit import draw_plan
-from reach import ensure_parked
+import box_calibration as boxcal
+from reach import ensure_parked, go_rest, is_energized, move_via_top
 from planner import sortable
 from ros_node import start_ros_node, get_fleet_state, update_robot_state
 from settle import Settler
@@ -376,6 +377,7 @@ PAGE = """<!doctype html>
   <div class="tabs">
     <button id="t1" class="tab-btn active" onclick="tab('seg')">Seguimiento en Vivo</button>
     <button id="t2" class="tab-btn" onclick="tab('cal')">Calibrar Cámara Cenital</button>
+    <button id="t3" class="tab-btn" onclick="tab('box')">Calibrar Cajas</button>
   </div>
 
   <!-- Contenedor Seguimiento -->
@@ -412,6 +414,29 @@ PAGE = """<!doctype html>
     <div id="cmsg" style="margin-top: 8px; font-size: 13px; color: var(--accent);"></div>
   </div>
 
+  <!-- Contenedor Calibrar Cajas -->
+  <div id="box" style="display:none">
+    <div class="card" style="margin-bottom: 12px;">
+      <p style="font-size: 13px; line-height: 1.5; margin-bottom: 10px;">
+        El brazo se mueve: mano en la fuente. Solo con el ciclo detenido.
+      </p>
+      <div style="display:flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
+        <select id="box-name">
+          <option value="amarillo">Caja amarilla</option>
+          <option value="verde">Caja verde</option>
+        </select>
+        <button class="btn-outline" onclick="boxGoto()">Ir a la pose guardada</button>
+        <button class="btn-outline" onclick="boxPost('/box/rest', {})">Volver al reposo</button>
+      </div>
+      <div id="box-joints"></div>
+      <div style="display:flex; gap: 8px; margin-top: 10px;">
+        <button class="btn-green" onclick="boxSave()">Guardar pose</button>
+      </div>
+    </div>
+    <textarea id="box-out" readonly rows="6"
+      style="width:100%; font-family: monospace; font-size: 12px;"></textarea>
+  </div>
+
   <div id="toast"></div>
 
   <script>
@@ -430,7 +455,59 @@ PAGE = """<!doctype html>
       document.getElementById('cal').style.display = x === 'cal' ? 'block' : 'none';
       document.getElementById('t1').className = x === 'seg' ? 'tab-btn active' : 'tab-btn';
       document.getElementById('t2').className = x === 'cal' ? 'tab-btn active' : 'tab-btn';
+      document.getElementById('box').style.display = x === 'box' ? 'block' : 'none';
+      document.getElementById('t3').className = x === 'box' ? 'tab-btn active' : 'tab-btn';
+      boxPoll(x === 'box');
     }
+
+    const BOX_JOINTS = ['base', 'hombro', 'codo', 'muneca', 'giro'];
+    const BOX_STEPS = [-50, -10, 10, 50];
+    const BOX_POLL_MS = 1500;
+    let boxTimer = null;
+
+    function boxLog(txt) { document.getElementById('box-out').value = txt; }
+
+    function boxBuild() {
+      document.getElementById('box-joints').innerHTML = BOX_JOINTS.map(j =>
+        '<div style="display:flex; gap: 8px; align-items:center; margin-bottom: 6px;">' +
+        '<span style="width: 70px;">' + j + '</span>' +
+        '<strong id="box-us-' + j + '" style="width: 60px;">--</strong>' +
+        BOX_STEPS.map(d => '<button class="btn-outline" onclick="boxJog(&quot;' + j + '&quot;,' + d + ')">' +
+          (d > 0 ? '+' : '') + d + '</button>').join('') +
+        '</div>').join('');
+    }
+
+    function boxPost(url, payload) {
+      return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        .then(r => r.text().then(txt => { boxLog(r.status + ' ' + txt); return r.ok; }))
+        .catch(err => { boxLog('Error: ' + err); return false; });
+    }
+
+    function boxGoto() { boxPost('/box/goto', { name: document.getElementById('box-name').value }); }
+    function boxJog(joint, delta) { boxPost('/box/jog', { joint: joint, delta_us: delta }); }
+    function boxSave() {
+      const sel = document.getElementById('box-name');
+      const label = sel.options[sel.selectedIndex].text;
+      if (confirm('Guardar la posición actual como pose de la ' + label + ' en arm.yaml?'))
+        boxPost('/box/save', { name: sel.value });
+    }
+
+    function boxRefresh() {
+      fetch('/box/state').then(r => r.json()).then(s => {
+        if (s.error) { boxLog(s.error); return; }
+        BOX_JOINTS.forEach(j => {
+          document.getElementById('box-us-' + j).textContent = s.current ? s.current[j] : '--';
+        });
+        if (!s.energized) boxLog('El brazo no está energizado');
+      }).catch(err => boxLog('Error: ' + err));
+    }
+
+    function boxPoll(on) {
+      clearInterval(boxTimer);
+      boxTimer = null;
+      if (on) { boxRefresh(); boxTimer = setInterval(boxRefresh, BOX_POLL_MS); }
+    }
+    boxBuild();
 
     function postAction(url, msg) {
       if (msg) showToast(msg);
@@ -742,9 +819,158 @@ def run_cycle(body):
         S.running = False
 
 
+BOX_LOCK = threading.Lock()  # one serial-port session at a time for /box/* requests
+BOX_BUSY_STATES = (PerryState.RECEIVING, PerryState.PICKING, PerryState.DROPPING)
+HTTP_BAD_REQUEST, HTTP_FORBIDDEN, HTTP_NOT_FOUND = 400, 403, 404
+HTTP_METHOD_NOT_ALLOWED, HTTP_CONFLICT, HTTP_SERVER_ERROR = 405, 409, 500
+BOX_ACTIONS = ("state", "goto", "jog", "save", "rest")
+
+
+class BoxError(Exception):
+    """A /box/* request that must be answered with an HTTP error and a message."""
+
+    def __init__(self, message, code=HTTP_BAD_REQUEST):
+        super().__init__(message)
+        self.code = code
+
+
+def box_parse(body, key, allowed):
+    """Returns (body[key], parsed JSON object), requiring the value to be in `allowed`."""
+    try:
+        data = json.loads(body) if body else {}
+    except ValueError:
+        raise BoxError("JSON inválido.")
+    value = data.get(key) if isinstance(data, dict) else None
+    if value not in allowed:
+        raise BoxError(f"'{key}' desconocido: {value!r}.")
+    return value, data
+
+
+def box_read_current(m, cfg):
+    """Current pulse (us) of the five joints, as read from the Maestro."""
+    return {j: int(round(m.get_us(cfg["joints"][j]["channel"]))) for j in boxcal.JOINTS}
+
+
+def box_action(path, body):
+    """Runs one /box/* action against the arm and returns the JSON payload.
+
+    Raises:
+        BoxError: for validation, busy or not-energized refusals.
+    """
+    action = path[len("/box/"):]
+    if action not in BOX_ACTIONS:
+        raise BoxError("Ruta desconocida.", HTTP_NOT_FOUND)
+    arg, data = None, {}
+    if action in ("goto", "save"):
+        arg, data = box_parse(body, "name", boxcal.BOX_POSES)
+    elif action == "jog":
+        arg, data = box_parse(body, "joint", boxcal.JOINTS)
+    cfg = S.cfg
+    with BOX_LOCK:
+        if S.running or (S.arbiter and S.arbiter.state in BOX_BUSY_STATES):
+            raise BoxError("No se puede calibrar con el ciclo en marcha.", HTTP_CONFLICT)
+        try:
+            m = open_arm(cfg)
+        except Exception as e:
+            raise BoxError(f"Error de comunicación con la Maestro: {e}", HTTP_SERVER_ERROR)
+        try:
+            energized = is_energized(m, cfg)
+            if action == "state":
+                return {
+                    "running": S.running,
+                    "energized": energized,
+                    "boxes": {n: cfg["poses"][k] for n, k in boxcal.BOX_POSES.items()},
+                    "current": box_read_current(m, cfg) if energized else None,
+                }
+            if not energized:
+                raise BoxError("El brazo no está energizado", HTTP_CONFLICT)
+            return box_move(m, cfg, action, arg, data)
+        finally:
+            m.close()
+
+
+def box_move(m, cfg, action, arg, data):
+    """The moving/saving part of box_action; the arm is already open and energized."""
+    tag = f"[{time.strftime('%H:%M:%S')}] [CAJAS]"
+    if action == "goto":
+        pose = dict(cfg["poses"][boxcal.BOX_POSES[arg]])
+        move_via_top(m, cfg, pose, precise_base=False)
+        S.log.append(f"{tag} ir a la pose guardada de {arg}")
+        return {"ok": True, "current": box_read_current(m, cfg)}
+    if action == "rest":
+        go_rest(m, cfg)
+        S.log.append(f"{tag} volver al reposo")
+        return {"ok": True, "current": box_read_current(m, cfg)}
+    if action == "jog":
+        delta = data.get("delta_us")
+        if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+            raise BoxError("'delta_us' debe ser un número.")
+        spec = cfg["joints"][arg]
+        try:
+            current = m.get_us(spec["channel"])
+            target, clamped = boxcal.jog_target(current, delta, spec["min"], spec["max"])
+        except ValueError as e:
+            raise BoxError(str(e))
+        m.set_us(spec["channel"], target)
+        m.wait()
+        S.log.append(f"{tag} {arg} {delta:+g} us -> {target:.0f}")
+        return {"ok": True, "joint": arg, "us": int(round(target)), "was_clamped": clamped}
+    pulses = box_read_current(m, cfg)
+    limits = {j: (cfg["joints"][j]["min"], cfg["joints"][j]["max"]) for j in boxcal.JOINTS}
+    bad = [j for j in boxcal.JOINTS if pulses[j] <= 0]
+    bad += boxcal.check_pose_in_limits(pulses, limits)
+    if bad:
+        raise BoxError(f"No se guarda: lectura fuera de límites en {', '.join(bad)}.", HTTP_CONFLICT)
+    new_text = boxcal.replace_pose_line(
+        YAML.read_text(encoding="utf-8"),
+        boxcal.BOX_POSES[arg],
+        pulses,
+        time.strftime("%Y-%m-%d"),
+    )
+    YAML.write_text(new_text, encoding="utf-8")
+    S.cfg = yaml.safe_load(YAML.read_text(encoding="utf-8"))
+    S.log.append(f"{tag} pose de {arg} guardada: {pulses}")
+    return {"ok": True, "saved": pulses}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def box_request(self, body="", method="GET"):
+        """Serves /box/* (loopback only: they move the arm and write the config).
+
+        Only /box/state may be read with GET; every other action needs a JSON POST from the
+        panel's own origin, so a foreign web page cannot trigger it (CSRF / DNS rebinding).
+        """
+        try:
+            if not boxcal.is_loopback(self.client_address[0]):
+                raise BoxError("Solo se permite desde localhost.", HTTP_FORBIDDEN)
+            path = self.path.split("?")[0]
+            if method == "GET" and path != "/box/state":
+                raise BoxError("Usa POST.", HTTP_METHOD_NOT_ALLOWED)
+            if method == "POST":
+                self.check_same_origin()
+            payload = box_action(self.path.split("?")[0], body)
+            return self.send(json.dumps(payload).encode(), "application/json")
+        except BoxError as e:
+            err = {"error": str(e)}
+            return self.send(json.dumps(err).encode(), "application/json", e.code)
+        except Exception as e:
+            err = {"error": f"Error inesperado: {e}"}
+            return self.send(json.dumps(err).encode(), "application/json", HTTP_SERVER_ERROR)
+
+    def check_same_origin(self):
+        """Rejects a /box/* POST that is not JSON, or whose Host/Origin is not localhost."""
+        ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise BoxError("Hace falta Content-Type: application/json.", HTTP_FORBIDDEN)
+        host = self.headers.get("Host", "")
+        if host.rsplit(":", 1)[0] not in ("localhost", "127.0.0.1"):
+            raise BoxError("Host no permitido.", HTTP_FORBIDDEN)
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.split("://", 1)[-1] != host:
+            raise BoxError("Origen no permitido.", HTTP_FORBIDDEN)
 
     def send(self, body, ctype="text/html; charset=utf-8", code=200):
         self.send_response(code)
@@ -754,6 +980,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path.startswith("/box/"):
+            return self.box_request(method="GET")
         for name in ("live", "plan", "raw"):
             if self.path.startswith(f"/{name}.jpg"):
                 with S.lock:
@@ -773,6 +1001,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0)).decode()
+
+        if self.path.startswith("/box/"):
+            return self.box_request(body, "POST")
 
         # Iniciar ciclo
         if self.path == "/start":
