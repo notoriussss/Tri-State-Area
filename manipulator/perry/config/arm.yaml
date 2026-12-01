@@ -166,6 +166,13 @@ poses:
   # vista_izq: {base: 900}  # DESACTIVADA 31-10: la pinza quedaba casi a la altura del borde de la caja
   #                         # amarilla y al girar hacia la zona la chocó. Falta una pose más alta.
   inicio:   {base: 1479, hombro: 1400, codo: 1521, muneca: 2006, giro: 1447}
+  # 01-12: reposo plegado sobre sí mismo, con la base RECTA (sin girar a la derecha como vista) para no
+  # alargar el recorrido hasta la zona. Enseñado a mano mirando de costado y con la cámara cenital: la pinza
+  # queda fuera del azul (zone_blobs_cm2: solo los 5 cubos, el brazo no aparece). NO está conectada al código:
+  # travel sigue siendo la pose de traslado. Límites vistos: hombro tiembla a 1700 (1650 estable); la muñeca
+  # está en el tope de la Maestro (2496); codo 1700 estable. base 1491 = 0° de la calibración, SIN medir en
+  # esta pose (la base estaba sin energizar). Falta probar el camino entre esta pose y el agarre, despacio.
+  reposo:   {base: 1491, hombro: 1650, codo: 1700, muneca: 2496, giro: 1447}
   # 05-11: las cajas se pusieron en horizontal y cambiaron de lado (verde a la izquierda, amarilla a la
   # derecha). Se suelta desde la pose de traslado (brazo alto); solo cambia la base. Antes:
   #   amarillo: {base: 865,  hombro: 1244, codo: 737, muneca: 2496, giro: 2059}  (izquierda)
