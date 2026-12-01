@@ -69,6 +69,8 @@ def move_via_top(m, cfg, target, precise_base=True):
     y poses fijas, donde un ida y vuelta solo sacude el cubo.
     """
     ch = {j: cfg["joints"][j]["channel"] for j in cfg["joints"]}
+    if at_rest(m, cfg):
+        unfold_rest(m, cfg)
     for j in ARM:
         m.set_us(ch[j], cfg["travel"][j]); m.wait()
     if "base" in target:
@@ -81,6 +83,65 @@ def move_via_top(m, cfg, target, precise_base=True):
             m.set_us(ch[j], target[j]); m.wait()
     if "hombro" in target:
         lower_shoulder(m, cfg, target["hombro"])
+
+
+def rest_pose(cfg):
+    """Returns the folded rest pose (`poses.reposo`) as a {joint: pulse} dict."""
+    return cfg["poses"]["reposo"]
+
+
+def at_rest(m, cfg, tol_us=None):
+    """Checks whether hombro, codo, muneca and base read the rest pose within tolerance.
+
+    Unlike is_parked it ignores the energized/moving state. Any missing reading or
+    exception counts as "not at rest".
+
+    Args:
+        m: Maestro-like object exposing get_us(channel).
+        cfg: Parsed arm.yaml.
+        tol_us: Allowed error in microseconds; defaults to cfg["park_tolerance_us"] (30).
+
+    Returns:
+        True only if every checked joint is within tolerance of the rest pose.
+    """
+    if tol_us is None:
+        tol_us = cfg.get("park_tolerance_us", 30)
+    rest = rest_pose(cfg)
+    try:
+        for j in (*ARM, "base"):
+            current = m.get_us(cfg["joints"][j]["channel"])
+            if current is None or abs(current - rest[j]) > tol_us:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def unfold_rest(m, cfg):
+    """Leaves the rest pose for the travel pose: muneca, codo, hombro, in that order.
+
+    With the shoulder forward and the elbow still folded the gripper would drop onto the
+    cubes in the zone, so the wrist and elbow open first and the shoulder comes last.
+    """
+    for j in ("muneca", "codo", "hombro"):
+        m.set_us(cfg["joints"][j]["channel"], cfg["travel"][j])
+        m.wait()
+
+
+def go_rest(m, cfg):
+    """Parks the arm in the rest pose; does nothing if it is already there.
+
+    Goes up to travel and turns the base there, then folds hombro, codo, muneca and
+    finally giro. hombro uses set_us directly: lower_shoulder is meant for descents and
+    the rest hombro is higher than the travel one.
+    """
+    if at_rest(m, cfg):
+        return
+    rest = rest_pose(cfg)
+    move_via_top(m, cfg, {"base": rest["base"]}, precise_base=False)
+    for j in (*ARM, "giro"):
+        m.set_us(cfg["joints"][j]["channel"], rest[j])
+        m.wait()
 
 
 def push(m, cfg, start, end, direction):
@@ -157,13 +218,13 @@ def is_energized(m, cfg):
 
 
 def is_parked(m, cfg, tol_us=None):
-    """Comprueba que el brazo esté energizado, quieto y en la pose de reposo ('vista').
+    """Comprueba que el brazo esté energizado, quieto y en la pose de reposo ('reposo').
 
     Requisitos:
     1. is_energized(m, cfg) es True.
     2. not m.is_moving().
-    3. Pulsos actuales de hombro, codo y muñeca coinciden con cfg['travel'] dentro de ±tol_us.
-    4. Pulso actual de base coincide con cfg['poses']['vista']['base'] dentro de ±tol_us.
+    3. Pulsos actuales de hombro, codo y muñeca coinciden con cfg['poses']['reposo'] dentro de ±tol_us.
+    4. Pulso actual de base coincide con cfg['poses']['reposo']['base'] dentro de ±tol_us.
     """
     if tol_us is None:
         tol_us = cfg.get("park_tolerance_us", 30)
@@ -173,32 +234,18 @@ def is_parked(m, cfg, tol_us=None):
             return False
         if m.is_moving():
             return False
-
-        for j in ARM:
-            ch = cfg["joints"][j]["channel"]
-            target = cfg["travel"][j]
-            current = m.get_us(ch)
-            if abs(current - target) > tol_us:
-                return False
-
-        base_ch = cfg["joints"]["base"]["channel"]
-        base_target = cfg["poses"]["vista"]["base"]
-        base_current = m.get_us(base_ch)
-        if abs(base_current - base_target) > tol_us:
-            return False
-
-        return True
+        return at_rest(m, cfg, tol_us)
     except Exception:
         return False
 
 
 def ensure_parked(m, cfg):
-    """Garantiza que el brazo esté en la pose de reposo ('vista').
+    """Garantiza que el brazo esté en la pose de reposo ('reposo').
 
     - Si is_energized() es False: no mueve nada (evita tirones bruscos) y devuelve False.
     - Si ya está estacionado (is_parked() == True): devuelve True sin mover nada.
-    - Si está energizado pero fuera de lugar: ejecuta move_via_top a 'vista'
-      (precise_base=False), espera estabilización y retorna is_parked().
+    - Si está energizado pero fuera de lugar: ejecuta go_rest, espera estabilización
+      y retorna is_parked().
     """
     if not is_energized(m, cfg):
         return False
@@ -207,7 +254,7 @@ def ensure_parked(m, cfg):
         return True
 
     try:
-        move_via_top(m, cfg, cfg["poses"]["vista"], precise_base=False)
+        go_rest(m, cfg)
         settle_s = cfg.get("park_settle_s", 0.0)
         if settle_s > 0:
             time.sleep(settle_s)
@@ -217,18 +264,12 @@ def ensure_parked(m, cfg):
 
 
 def energize_to_park(m, cfg):
-    """Energiza suavemente el brazo desde 0 us llevándolo a la pose de reposo ('vista')."""
+    """Energiza suavemente el brazo desde 0 us llevándolo a la pose de reposo ('reposo')."""
     try:
-        for j in ARM:
-            ch = cfg["joints"][j]["channel"]
-            m.set_us(ch, cfg["travel"][j])
+        rest = rest_pose(cfg)
+        for j in (*ARM, "base", "giro"):
+            m.set_us(cfg["joints"][j]["channel"], rest[j])
             m.wait()
-        base_ch = cfg["joints"]["base"]["channel"]
-        m.set_us(base_ch, cfg["poses"]["vista"]["base"])
-        m.wait()
-        giro_ch = cfg["joints"]["giro"]["channel"]
-        m.set_us(giro_ch, 1447)
-        m.wait()
         if "gripper" in cfg and "channel" in cfg["gripper"]:
             m.set_us(cfg["gripper"]["channel"], cfg["gripper"]["open"])
             m.wait()

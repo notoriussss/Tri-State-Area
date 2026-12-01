@@ -31,7 +31,7 @@ from grasp import GraspCfg, grab_succeeded
 from maestro import Maestro
 from planner import decide, reachable, sortable
 from replay import cube_dict
-from reach import interp_reach, pulses_at, move_via_top, lower_shoulder, push, OutOfTable, ensure_parked
+from reach import interp_reach, pulses_at, move_via_top, lower_shoulder, push, OutOfTable, ensure_parked, go_rest
 from vision import TopCamera, save_image
 from zone_arbiter import PerryState, ZoneArbiter
 
@@ -76,13 +76,9 @@ def open_arm(cfg):
         from unittest.mock import MagicMock
         m = MagicMock()
         m.is_moving.return_value = False
-        m.get_us.side_effect = lambda ch: (
-            cfg["travel"]["hombro"] if ch == cfg["joints"]["hombro"]["channel"] else
-            cfg["travel"]["codo"] if ch == cfg["joints"]["codo"]["channel"] else
-            cfg["travel"]["muneca"] if ch == cfg["joints"]["muneca"]["channel"] else
-            cfg["poses"]["vista"]["base"] if ch == cfg["joints"]["base"]["channel"] else
-            1447
-        )
+        rest = cfg["poses"]["reposo"]
+        by_channel = {cfg["joints"][j]["channel"]: rest[j] for j in cfg["joints"]}
+        m.get_us.side_effect = lambda ch: by_channel.get(ch, 1447)
         return m
     limits = {j["channel"]: (j["min"], j["max"]) for j in cfg["joints"].values()}
     g = cfg["gripper"]
@@ -101,17 +97,9 @@ def go_up(cfg, m):
         m.set_us(cfg["joints"][j]["channel"], us); m.wait()
 
 
-def park_pose(cfg, m):
-    """La pose de estacionamiento (vista o vista_izq) más cercana a donde está la base: después de
-    soltar en la caja izquierda no cruza toda la mesa para mirar."""
-    here = m.get_us(cfg["joints"]["base"]["channel"])
-    poses = [cfg["poses"][k] for k in ("vista", "vista_izq") if k in cfg["poses"]]
-    return min(poses, key=lambda p: abs(p["base"] - here))
-
-
 def look(cfg, m, cam, log, tag):
     """Estaciona el brazo fuera de la vista y devuelve los cubos de la zona (y la imagen)."""
-    move_via_top(m, cfg, park_pose(cfg, m), precise_base=False)
+    go_rest(m, cfg)
     # foto recién cuando la escena está quieta (la webcam tiene retraso: el brazo podía salir cruzando)
     cubes, img = cam.find_cubes(cam.still_frame())
     if not getattr(cam, "last_still", True):

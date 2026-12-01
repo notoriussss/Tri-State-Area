@@ -17,7 +17,7 @@ class DummyMaestro:
     def __init__(self, energized=True, parked=True):
         self.calls = []
         if energized and parked:
-            self.positions = {0: 2100, 2: 1450, 4: 1300, 6: 2000, 8: 1447, 10: 750}
+            self.positions = {0: 1491, 2: 1650, 4: 1700, 6: 2496, 8: 1447, 10: 750}
         elif energized:
             self.positions = {0: 1500, 2: 1200, 4: 1100, 6: 1800, 8: 1447, 10: 750}
         else:

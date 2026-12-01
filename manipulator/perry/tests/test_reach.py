@@ -80,10 +80,10 @@ def test_is_energized_handles_exception(cfg):
 
 def test_is_parked_exact(cfg):
     positions = {
-        0: cfg["poses"]["vista"]["base"],
-        2: cfg["travel"]["hombro"],
-        4: cfg["travel"]["codo"],
-        6: cfg["travel"]["muneca"],
+        0: cfg["poses"]["reposo"]["base"],
+        2: cfg["poses"]["reposo"]["hombro"],
+        4: cfg["poses"]["reposo"]["codo"],
+        6: cfg["poses"]["reposo"]["muneca"],
         8: 1447,
         10: 750,
     }
@@ -94,10 +94,10 @@ def test_is_parked_exact(cfg):
 def test_is_parked_within_tolerance(cfg):
     tol = 30
     positions = {
-        0: cfg["poses"]["vista"]["base"] - 25,
-        2: cfg["travel"]["hombro"] + 25,
-        4: cfg["travel"]["codo"] - 20,
-        6: cfg["travel"]["muneca"] + 15,
+        0: cfg["poses"]["reposo"]["base"] - 25,
+        2: cfg["poses"]["reposo"]["hombro"] + 25,
+        4: cfg["poses"]["reposo"]["codo"] - 20,
+        6: cfg["poses"]["reposo"]["muneca"] + 15,
         8: 1447,
         10: 750,
     }
@@ -107,10 +107,10 @@ def test_is_parked_within_tolerance(cfg):
 
 def test_is_parked_exceeds_tolerance(cfg):
     positions = {
-        0: cfg["poses"]["vista"]["base"],
-        2: cfg["travel"]["hombro"] + 45,  # fuera de ±30 us
-        4: cfg["travel"]["codo"],
-        6: cfg["travel"]["muneca"],
+        0: cfg["poses"]["reposo"]["base"],
+        2: cfg["poses"]["reposo"]["hombro"] + 45,  # fuera de ±30 us
+        4: cfg["poses"]["reposo"]["codo"],
+        6: cfg["poses"]["reposo"]["muneca"],
         8: 1447,
         10: 750,
     }
@@ -118,18 +118,18 @@ def test_is_parked_exceeds_tolerance(cfg):
     assert is_parked(m, cfg, tol_us=30) is False
 
     # Base fuera de tolerancia
-    positions[2] = cfg["travel"]["hombro"]
-    positions[0] = cfg["poses"]["vista"]["base"] - 50
+    positions[2] = cfg["poses"]["reposo"]["hombro"]
+    positions[0] = cfg["poses"]["reposo"]["base"] - 50
     m_base = DummyMaestro(positions)
     assert is_parked(m_base, cfg, tol_us=30) is False
 
 
 def test_is_parked_moving_returns_false(cfg):
     positions = {
-        0: cfg["poses"]["vista"]["base"],
-        2: cfg["travel"]["hombro"],
-        4: cfg["travel"]["codo"],
-        6: cfg["travel"]["muneca"],
+        0: cfg["poses"]["reposo"]["base"],
+        2: cfg["poses"]["reposo"]["hombro"],
+        4: cfg["poses"]["reposo"]["codo"],
+        6: cfg["poses"]["reposo"]["muneca"],
         8: 1447,
         10: 750,
     }
@@ -140,9 +140,9 @@ def test_is_parked_moving_returns_false(cfg):
 def test_is_parked_unenergized_returns_false(cfg):
     positions = {
         0: 0,
-        2: cfg["travel"]["hombro"],
-        4: cfg["travel"]["codo"],
-        6: cfg["travel"]["muneca"],
+        2: cfg["poses"]["reposo"]["hombro"],
+        4: cfg["poses"]["reposo"]["codo"],
+        6: cfg["poses"]["reposo"]["muneca"],
         8: 1447,
         10: 750,
     }
@@ -160,10 +160,10 @@ def test_ensure_parked_when_unenergized_does_not_move(cfg):
 
 def test_ensure_parked_when_already_parked_does_not_move(cfg):
     positions = {
-        0: cfg["poses"]["vista"]["base"],
-        2: cfg["travel"]["hombro"],
-        4: cfg["travel"]["codo"],
-        6: cfg["travel"]["muneca"],
+        0: cfg["poses"]["reposo"]["base"],
+        2: cfg["poses"]["reposo"]["hombro"],
+        4: cfg["poses"]["reposo"]["codo"],
+        6: cfg["poses"]["reposo"]["muneca"],
         8: 1447,
         10: 750,
     }
@@ -179,8 +179,8 @@ def test_ensure_parked_when_unparked_moves_and_succeeds(cfg):
     positions = {0: 1500, 2: 1200, 4: 1100, 6: 1800, 8: 1447, 10: 750}
     m = DummyMaestro(positions)
     assert ensure_parked(m, test_cfg) is True
-    # Comprobar que terminó en travel + vista
-    assert m.positions[0] == cfg["poses"]["vista"]["base"]
-    assert m.positions[2] == cfg["travel"]["hombro"]
-    assert m.positions[4] == cfg["travel"]["codo"]
-    assert m.positions[6] == cfg["travel"]["muneca"]
+    # Comprobar que terminó en la pose de reposo
+    assert m.positions[0] == cfg["poses"]["reposo"]["base"]
+    assert m.positions[2] == cfg["poses"]["reposo"]["hombro"]
+    assert m.positions[4] == cfg["poses"]["reposo"]["codo"]
+    assert m.positions[6] == cfg["poses"]["reposo"]["muneca"]
