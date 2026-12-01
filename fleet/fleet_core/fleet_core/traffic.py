@@ -350,34 +350,35 @@ class TrafficCoordinator:
         now_s: float,
     ) -> TrafficDecision:
         """Resolves evasion: starboard sidestep when safe & moving away, else WAIT/reverse."""
-        starboard_offset = (
-            0.0,
-            -self._config.sidestep_distance_m,
-        )
-        is_starboard_away = _step_increases_peer_distance(
-            own_pose,
-            peer_pose,
-            starboard_offset,
-        )
-        is_starboard_safe = is_starboard_away and is_step_safe(
-            own_pose,
-            starboard_offset,
-            red_positions,
-            border_margin_m=self._config.border_margin_m,
-            red_clearance_m=self._config.red_clearance_m,
-        )
-        if is_starboard_safe:
-            self.reset()
-            return TrafficDecision(
-                situation=situation,
-                action=TrafficAction.SIDESTEP_STARBOARD,
-                must_wait=False,
-                evasion_cmd=VelocityCmd(
-                    vx_mps=0.0,
-                    vy_mps=-self._config.sidestep_speed_mps,
-                    wz_radps=0.0,
-                ),
+        for step_scale in (1.0, 0.5):
+            starboard_offset = (
+                0.0,
+                -self._config.sidestep_distance_m * step_scale,
             )
+            is_starboard_away = _step_increases_peer_distance(
+                own_pose,
+                peer_pose,
+                starboard_offset,
+            )
+            is_starboard_safe = is_starboard_away and is_step_safe(
+                own_pose,
+                starboard_offset,
+                red_positions,
+                border_margin_m=self._config.border_margin_m,
+                red_clearance_m=self._config.red_clearance_m,
+            )
+            if is_starboard_safe:
+                self.reset()
+                return TrafficDecision(
+                    situation=situation,
+                    action=TrafficAction.SIDESTEP_STARBOARD,
+                    must_wait=False,
+                    evasion_cmd=VelocityCmd(
+                        vx_mps=0.0,
+                        vy_mps=-self._config.sidestep_speed_mps,
+                        wz_radps=0.0,
+                    ),
+                )
 
         # In SEE_RED/OVERTAKING, if starboard moves into the peer on our right, step port away.
         dist_now = math.hypot(
@@ -472,12 +473,18 @@ def _step_increases_peer_distance(
     dx_body, dy_body = body_offset_xy
     target_x = own_pose.x_m + cos_theta * dx_body - sin_theta * dy_body
     target_y = own_pose.y_m + sin_theta * dx_body + cos_theta * dy_body
+    mid_x = (own_pose.x_m + target_x) / 2.0
+    mid_y = (own_pose.y_m + target_y) / 2.0
     dist_now = math.hypot(
         peer_pose.x_m - own_pose.x_m,
         peer_pose.y_m - own_pose.y_m,
+    )
+    dist_mid = math.hypot(
+        peer_pose.x_m - mid_x,
+        peer_pose.y_m - mid_y,
     )
     dist_after = math.hypot(
         peer_pose.x_m - target_x,
         peer_pose.y_m - target_y,
     )
-    return dist_after > dist_now
+    return dist_after > dist_now and dist_mid >= dist_now

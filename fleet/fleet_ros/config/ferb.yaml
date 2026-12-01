@@ -7,7 +7,7 @@
     peer_name: "phineas"
     target_color: "yellow"
     pre_zone_x_m: 0.85
-    pre_zone_y_m: 0.25
+    pre_zone_y_m: 0.31
     park_x_m: 0.18
     park_y_m: 0.18
 

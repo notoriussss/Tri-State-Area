@@ -208,3 +208,71 @@ def test_should_deliver_blue_and_yellow_cubes_without_collision_or_red_delivery(
     assert is_cube_in_delivery_zone(red_cube) is False
     assert sim.min_robot_distance_m > 0.16
     assert pytest.approx(arbiter.delivered_total) == 2
+
+
+def test_should_deliver_three_yellow_cubes_in_a_row_without_recover_after_deliver() -> None:
+    queued_cubes = [
+        SimCube(2, CubeColor.YELLOW, 0.52, 0.35),
+        SimCube(3, CubeColor.YELLOW, 0.45, 0.46),
+    ]
+    sim = ArenaSimulator(
+        robots={
+            RobotName.FERB.value: Pose2D(x_m=0.18, y_m=0.19, theta_rad=0.0),
+        },
+        cubes=[
+            SimCube(1, CubeColor.YELLOW, 0.42, 0.22),
+        ],
+    )
+    arbiter = MockPerryArbiter()
+    wm, _traffic, hb, zc, fsm = _build_agent(
+        RobotName.FERB.value,
+        RobotName.PHINEAS.value,
+    )
+    dt_s = 1.0 / CONTROL_RATE_HZ
+    entered_recover_in_deliver = False
+
+    for step_idx in range(2000):
+        now_s = step_idx * dt_s
+        world, sensors = sim.snapshot(now_s)
+        wm.update_world(world)
+        wm.update_sensors(sensors)
+        hb.beat(now_s)
+        zc.update(occupant=arbiter.occupant(now_s), gate_closed=arbiter.gate_closed)
+
+        prev_state = fsm.state
+        out = fsm.step(
+            wm,
+            CycleInputs(
+                now_s=now_s,
+                dt_s=dt_s,
+                line_detected=sim.is_on_black_line(RobotName.FERB.value),
+                zone_granted=zc.is_granted(hb, now_s),
+                zone_ready=zc.is_ready_to_enter(hb, now_s),
+                delivery_slot_xy=select_free_delivery_slot(wm.all_cubes(now_s)),
+            ),
+        )
+        if prev_state == PlannerState.DELIVER and out.state == PlannerState.RECOVER:
+            entered_recover_in_deliver = True
+
+        if out.release_zone:
+            zc.request_release(out.delivered_color)
+        else:
+            zc.update(want=out.want_zone)
+
+        if zc.should_release():
+            delivered, color = zc.pop_release()
+            arbiter.release_zone(RobotName.FERB.value, delivered=delivered, color=color)
+            if queued_cubes:
+                sim.cubes.append(queued_cubes.pop(0))
+        elif zc.should_request(now_s):
+            zc.note_requested(now_s)
+            granted, holder, _ = arbiter.request_zone(RobotName.FERB.value, now_s)
+            zc.update(occupant=RobotName.FERB.value if granted else holder)
+
+        sim.step({RobotName.FERB.value: out.cmd}, dt_s)
+        if fsm.state == PlannerState.PARKED and arbiter.delivered_total >= 3:
+            break
+
+    assert arbiter.delivered_counts[CubeColor.YELLOW.value] == 3
+    assert entered_recover_in_deliver is False
+    assert fsm.state == PlannerState.PARKED

@@ -71,6 +71,7 @@ INDEX_HTML: str = """<!DOCTYPE html>
       <span id="angleVal">-</span>
     </div>
     <div class="k">Position (x, y)</div><div class="v" id="poseVal">-</div>
+    <div class="k">Pose Lost</div><div class="v" id="poseLostVal">no</div>
     <div class="k">Camera Age</div><div class="v" id="camAge">-</div>
     <div class="k">Target Cube</div><div class="v" id="cubeId">-</div>
   </div>
@@ -311,6 +312,9 @@ setInterval(async () => {
       arrow.style.opacity = '0.3';
     }
     document.getElementById('poseVal').textContent = s.pose_text;
+    const lostEl = document.getElementById('poseLostVal');
+    lostEl.textContent = s.pose_lost ? ('YES (' + s.pose_lost_s.toFixed(1) + ' s)') : 'no';
+    lostEl.style.color = s.pose_lost ? '#f87171' : '#e2e8f0';
     document.getElementById('camAge').textContent = s.camera_age_text;
     document.getElementById('cubeId').textContent = String(s.target_cube_id);
     drawArena(s);

@@ -7,7 +7,7 @@
     peer_name: "ferb"
     target_color: "blue"
     pre_zone_x_m: 0.85
-    pre_zone_y_m: 0.45
+    pre_zone_y_m: 0.40
     park_x_m: 0.18
     park_y_m: 0.52
 

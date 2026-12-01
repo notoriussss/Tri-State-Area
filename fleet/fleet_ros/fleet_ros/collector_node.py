@@ -36,6 +36,7 @@ from fleet_core.constants import (
     HALF_TRACK_M,
     HALF_WHEELBASE_M,
     PLAN_RATE_HZ,
+    POSE_LOST_REPORT_S,
     PRE_ZONE_X_M,
     RED_TRANSIT_RADIUS_M,
     STATUS_RATE_HZ,
@@ -48,6 +49,7 @@ from fleet_core.constants import (
     ZONE_MIN_Y_M,
     CubeColor,
     MotorDriverType,
+    RobotMode,
     RobotName,
     VirtualSensorEvent,
 )
@@ -85,6 +87,7 @@ from fleet_core.types import (
     MecanumGeometry,
     PlanSnapshot,
     Pose2D,
+    RobotStatusSnapshot,
     VelocityCmd,
 )
 from fleet_core.world_model import (
@@ -191,6 +194,8 @@ class CollectorNode(Node):
         self._req_sent_s: float | None = None
         self._rel_sent_s: float | None = None
         self._rel_sent: tuple[bool, str] = (False, "")
+        self._pose_lost_since_s: float | None = None
+        self._has_logged_pose_lost: bool = False
 
         self._create_ros_interfaces()
         self._create_timers()
@@ -428,6 +433,34 @@ class CollectorNode(Node):
         """Tracks Perry's gate_closed flag."""
         self._zone_client.update(gate_closed=bool(msg.gate_closed))
 
+    def _track_pose_lost(
+        self,
+        own_pose: Pose2D | None,
+        now_s: float,
+    ) -> tuple[bool, float]:
+        """Updates continuous pose-loss duration and logs transitions at 3 s."""
+        if own_pose is not None:
+            if self._has_logged_pose_lost:
+                self.get_logger().info("Overhead pose recovered; resuming normal status.")
+            self._pose_lost_since_s = None
+            self._has_logged_pose_lost = False
+            return False, 0.0
+
+        if self._pose_lost_since_s is None:
+            self._pose_lost_since_s = now_s
+
+        lost_s = max(
+            0.0,
+            now_s - self._pose_lost_since_s,
+        )
+        is_lost = lost_s >= POSE_LOST_REPORT_S
+        if is_lost and not self._has_logged_pose_lost:
+            self._has_logged_pose_lost = True
+            self.get_logger().warning(
+                f"Pose lost for >= {POSE_LOST_REPORT_S:.1f} s; keeping robot stopped.",
+            )
+        return is_lost, lost_s
+
     def _on_control_tick(self) -> None:
         """Runs one 20 Hz decision cycle and drives the onboard HAL."""
         now_s = time.monotonic()
@@ -436,6 +469,11 @@ class CollectorNode(Node):
             now_s - self._last_tick_s,
         )
         self._last_tick_s = now_s
+        own_pose = self._world_model.own_pose(now_s)
+        self._track_pose_lost(
+            own_pose,
+            now_s,
+        )
 
         if not self._manual.auto_enabled:
             cmd = self._manual.current_cmd(now_s)
@@ -447,7 +485,6 @@ class CollectorNode(Node):
             )
             return
 
-        own_pose = self._world_model.own_pose(now_s)
         traffic_must_wait = False
         traffic_evasion_cmd: VelocityCmd | None = None
         if own_pose is not None:
@@ -514,7 +551,19 @@ class CollectorNode(Node):
 
     def _on_publish_status(self) -> None:
         """Publishes onboard HAL telemetry on /<robot>/status."""
-        status = self._hal.status(time.monotonic())
+        now_s = time.monotonic()
+        status = self._hal.status(now_s)
+        is_pose_lost, _ = self._track_pose_lost(
+            self._world_model.own_pose(now_s),
+            now_s,
+        )
+        if is_pose_lost and status.mode != RobotMode.STOPPED_LINE:
+            status = RobotStatusSnapshot(
+                line_detected=status.line_detected,
+                battery_v=status.battery_v,
+                cmd_age_ms=status.cmd_age_ms,
+                mode=RobotMode.STOPPED_POSE_LOST,
+            )
         self._pub_status.publish(to_robot_status_msg(status))
 
     def _sync_zone_protocol(
@@ -655,9 +704,18 @@ class CollectorNode(Node):
         now_s = time.monotonic()
         status = self._hal.status(now_s)
         pose = self._world_model.own_pose(now_s)
+        is_pose_lost, pose_lost_s = self._track_pose_lost(
+            pose,
+            now_s,
+        )
         peer = self._world_model.peer_pose(now_s)
         age_s = self._world_model.world_age_s(now_s)
         cubes = self._world_model.all_cubes(now_s)
+        reported_hal_mode = (
+            RobotMode.STOPPED_POSE_LOST.value
+            if is_pose_lost and status.mode != RobotMode.STOPPED_LINE
+            else status.mode.value
+        )
 
         pose_text = (
             f"({pose.x_m:.2f}, {pose.y_m:.2f}, {pose.theta_rad:.2f})"
@@ -706,9 +764,11 @@ class CollectorNode(Node):
         return {
             "robot_name": self._robot_name,
             "auto_enabled": self._manual.auto_enabled,
-            "hal_mode": status.mode.value,
+            "hal_mode": reported_hal_mode,
             "fsm_state": self._fsm.state.value,
             "line_detected": status.line_detected,
+            "pose_lost": is_pose_lost,
+            "pose_lost_s": round(pose_lost_s, 2),
             "pose_text": pose_text,
             "angle_text": angle_text,
             "camera_age_text": age_text,

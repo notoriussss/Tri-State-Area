@@ -6,11 +6,14 @@ from dataclasses import dataclass, field
 from fleet_core.constants import (
     DEFAULT_BORDER_PENALTY_M,
     DEFAULT_CROSS_PENALTY_M,
+    DEFAULT_DELIVER_SLOT_X_M,
+    DEFAULT_DELIVER_SLOT_Y_M,
     DEFAULT_HYSTERESIS_BONUS_M,
     DEFAULT_PARK_LOWER_XY,
     DEFAULT_PARK_UPPER_XY,
     DEFAULT_PEER_CROSS_THRESHOLD_M,
     DEFAULT_PRE_ZONE_LOWER_Y_M,
+    DEFAULT_PRE_ZONE_TOLERANCE_M,
     DEFAULT_PRE_ZONE_UPPER_Y_M,
     DEFAULT_RED_PENALTY_M,
     PEER_PLAN_TIMEOUT_S,
@@ -100,6 +103,20 @@ class MissionDecision:
     push_plan: PushPlan | None
     cost_m: float
     should_park: bool
+
+
+def push_goal_for_cube(
+    cube_xy: Point2D,
+    config: MissionConfig,
+) -> Point2D:
+    """Returns the delivery slot when a cube is already at pre-zone, else pre_zone_goal_xy."""
+    if cube_xy[0] >= config.pre_zone_goal_xy[0] - DEFAULT_PRE_ZONE_TOLERANCE_M:
+        return (
+            DEFAULT_DELIVER_SLOT_X_M,
+            DEFAULT_DELIVER_SLOT_Y_M,
+        )
+
+    return config.pre_zone_goal_xy
 
 
 def is_cube_in_delivery_zone(cube: CubeObservation) -> bool:
@@ -210,9 +227,13 @@ def select_target_cube(
     best_cost = math.inf
 
     for cube in candidates:
+        goal_xy = push_goal_for_cube(
+            (cube.x_m, cube.y_m),
+            config,
+        )
         plan = plan_push(
             (cube.x_m, cube.y_m),
-            config.pre_zone_goal_xy,
+            goal_xy,
             red_positions,
             config=config.navigation,
         )

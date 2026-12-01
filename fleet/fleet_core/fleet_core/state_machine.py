@@ -1,5 +1,6 @@
 """Unified autonomous state machine running onboard Phineas and Ferb at ~20 Hz."""
 
+import logging
 import math
 from dataclasses import dataclass, field
 
@@ -7,11 +8,14 @@ from fleet_core.constants import (
     ARENA_CENTER_X_M,
     ARENA_CENTER_Y_M,
     DEFAULT_CUBE_REID_RADIUS_M,
+    DEFAULT_DELIVER_CUBE_DEPTH_M,
+    DEFAULT_DELIVER_CURVE_MAX_RAD,
     DEFAULT_DELIVER_MAX_ANGULAR_RADPS,
     DEFAULT_DELIVER_MAX_ROBOT_X_M,
     DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S,
     DEFAULT_DELIVER_PUSH_SPEED_MPS,
     DEFAULT_DELIVER_REALIGN_RAD,
+    DEFAULT_DELIVER_SCOOP_MAX_AHEAD_M,
     DEFAULT_DELIVER_SCOOP_MAX_LATERAL_M,
     DEFAULT_DELIVER_SCOOP_REACH_M,
     DEFAULT_DELIVER_SLOT_X_M,
@@ -21,8 +25,13 @@ from fleet_core.constants import (
     DEFAULT_LEAVE_SPEED_MPS,
     DEFAULT_LINE_ESCAPE_SPEED_MPS,
     DEFAULT_MAX_RECOVER_RETRIES,
+    DEFAULT_OBSTACLE_RETREAT_SPEED_MPS,
     DEFAULT_OBSTACLE_SLOW_SCALE,
+    DEFAULT_OBSTACLE_STOP_TIMEOUT_S,
     DEFAULT_PRE_ZONE_TOLERANCE_M,
+    DEFAULT_PUSH_CTE_GAIN_RAD_PER_M,
+    DEFAULT_PUSH_MAX_CROSS_TRACK_M,
+    DEFAULT_PUSH_MAX_CTE_CORR_RAD,
     DEFAULT_RECOVER_BACKUP_M,
     DEFAULT_SCOOP_LOST_TIMEOUT_S,
     DEFAULT_SCOOP_MAX_AHEAD_M,
@@ -31,8 +40,13 @@ from fleet_core.constants import (
     DEFAULT_STAGE_ARRIVAL_M,
     OBSTACLE_HAZARD_CONE_RAD,
     POINT_EPSILON_M,
+    POSE_LOST_REPORT_S,
     PRE_ZONE_X_M,
+    ROBOT_SAFETY_RADIUS_M,
+    ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
+    ZONE_MAX_Y_M,
+    ZONE_MIN_Y_M,
     CubeColor,
     DeliverPhase,
     ObstacleKind,
@@ -55,9 +69,11 @@ from fleet_core.mission import (
     MissionConfig,
     default_mission_config,
     is_cube_in_delivery_zone,
+    push_goal_for_cube,
     select_target_cube,
 )
 from fleet_core.navigation import (
+    CircularObstacle,
     NavigationConfig,
     Point2D,
     PushPlan,
@@ -76,6 +92,8 @@ from fleet_core.types import (
 )
 from fleet_core.world_model import WorldModel
 
+LOGGER = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class StateMachineConfig:
@@ -87,14 +105,23 @@ class StateMachineConfig:
     scoop_max_lateral_m: float = DEFAULT_SCOOP_MAX_LATERAL_M
     deliver_scoop_max_lateral_m: float = DEFAULT_DELIVER_SCOOP_MAX_LATERAL_M
     scoop_max_ahead_m: float = DEFAULT_SCOOP_MAX_AHEAD_M
+    deliver_scoop_max_ahead_m: float = DEFAULT_DELIVER_SCOOP_MAX_AHEAD_M
     scoop_min_ahead_m: float = DEFAULT_SCOOP_MIN_AHEAD_M
     scoop_lost_timeout_s: float = DEFAULT_SCOOP_LOST_TIMEOUT_S
     deliver_occlusion_timeout_s: float = DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S
     deliver_scoop_reach_m: float = DEFAULT_DELIVER_SCOOP_REACH_M
     deliver_max_robot_x_m: float = DEFAULT_DELIVER_MAX_ROBOT_X_M
+    deliver_cube_depth_m: float = DEFAULT_DELIVER_CUBE_DEPTH_M
     cube_reid_radius_m: float = DEFAULT_CUBE_REID_RADIUS_M
+    push_max_cross_track_m: float = DEFAULT_PUSH_MAX_CROSS_TRACK_M
+    push_cte_gain_rad_per_m: float = DEFAULT_PUSH_CTE_GAIN_RAD_PER_M
+    push_max_cte_corr_rad: float = DEFAULT_PUSH_MAX_CTE_CORR_RAD
     obstacle_slow_scale: float = DEFAULT_OBSTACLE_SLOW_SCALE
+    obstacle_stop_timeout_s: float = DEFAULT_OBSTACLE_STOP_TIMEOUT_S
+    obstacle_retreat_speed_mps: float = DEFAULT_OBSTACLE_RETREAT_SPEED_MPS
+    pose_lost_report_s: float = POSE_LOST_REPORT_S
     deliver_realign_rad: float = DEFAULT_DELIVER_REALIGN_RAD
+    deliver_curve_max_rad: float = DEFAULT_DELIVER_CURVE_MAX_RAD
     deliver_straight_tol_rad: float = DEFAULT_DELIVER_STRAIGHT_TOL_RAD
     deliver_push_speed_mps: float = DEFAULT_DELIVER_PUSH_SPEED_MPS
     deliver_max_angular_radps: float = DEFAULT_DELIVER_MAX_ANGULAR_RADPS
@@ -150,6 +177,7 @@ def is_cube_in_scoop(
     *,
     config: StateMachineConfig,
     max_lateral_m: float | None = None,
+    max_ahead_m: float | None = None,
 ) -> bool:
     """Returns True when the target cube stays aligned ahead of the robot scoop.
 
@@ -158,6 +186,7 @@ def is_cube_in_scoop(
         cube: Observed position of the pursued cube.
         config: Scoop tracking envelope thresholds.
         max_lateral_m: Optional lateral bound override in meters.
+        max_ahead_m: Optional maximum forward bound override in meters.
 
     Returns:
         True if the cube is within longitudinal and lateral scoop bounds.
@@ -169,8 +198,9 @@ def is_cube_in_scoop(
     ahead_m = cos_theta * dx + sin_theta * dy
     lateral_m = -sin_theta * dx + cos_theta * dy
     lateral_limit_m = config.scoop_max_lateral_m if max_lateral_m is None else max_lateral_m
+    ahead_limit_m = config.scoop_max_ahead_m if max_ahead_m is None else max_ahead_m
 
-    is_ahead_ok = config.scoop_min_ahead_m <= ahead_m <= config.scoop_max_ahead_m
+    is_ahead_ok = config.scoop_min_ahead_m <= ahead_m <= ahead_limit_m
     is_lateral_ok = abs(lateral_m) <= lateral_limit_m
     return is_ahead_ok and is_lateral_ok
 
@@ -181,14 +211,55 @@ def is_cube_missing_or_behind_scoop(
     *,
     config: StateMachineConfig,
 ) -> bool:
-    """Returns True when a pushed cube vanished or froze behind the robot scoop."""
+    """Returns True when a pushed cube vanished or froze directly behind the scoop."""
     if cube is None:
         return True
 
     dx = cube.x_m - robot_pose.x_m
     dy = cube.y_m - robot_pose.y_m
-    ahead_m = math.cos(robot_pose.theta_rad) * dx + math.sin(robot_pose.theta_rad) * dy
-    return ahead_m < config.scoop_min_ahead_m
+    cos_theta = math.cos(robot_pose.theta_rad)
+    sin_theta = math.sin(robot_pose.theta_rad)
+    ahead_m = cos_theta * dx + sin_theta * dy
+    lateral_m = -sin_theta * dx + cos_theta * dy
+    return ahead_m < config.scoop_min_ahead_m and abs(lateral_m) <= (
+        config.deliver_scoop_max_lateral_m
+    )
+
+
+def compute_cross_track_error_m(
+    point_xy: Point2D,
+    line_start_xy: Point2D,
+    line_end_xy: Point2D,
+) -> float:
+    """Returns signed perpendicular offset of point_xy to line_start_xy -> line_end_xy."""
+    dx = line_end_xy[0] - line_start_xy[0]
+    dy = line_end_xy[1] - line_start_xy[1]
+    seg_len = math.hypot(
+        dx,
+        dy,
+    )
+    if seg_len <= POINT_EPSILON_M:
+        return 0.0
+
+    ux = dx / seg_len
+    uy = dy / seg_len
+    px = point_xy[0] - line_start_xy[0]
+    py = point_xy[1] - line_start_xy[1]
+    return -uy * px + ux * py
+
+
+def compute_obstacle_retreat_cmd(
+    nearest_bearing_rad: float,
+    *,
+    retreat_speed_mps: float = DEFAULT_OBSTACLE_RETREAT_SPEED_MPS,
+) -> VelocityCmd:
+    """Returns a slow linear velocity strictly opposite to nearest_bearing_rad."""
+    escape_dir_rad = wrap_angle(nearest_bearing_rad + math.pi)
+    return VelocityCmd(
+        vx_mps=retreat_speed_mps * math.cos(escape_dir_rad),
+        vy_mps=retreat_speed_mps * math.sin(escape_dir_rad),
+        wz_radps=0.0,
+    )
 
 
 def apply_obstacle_guard(
@@ -199,9 +270,8 @@ def apply_obstacle_guard(
 ) -> VelocityCmd:
     """Applies overhead per_robot_obstacles SLOW/STOP warnings to hazardous motion.
 
-    Only restricts linear velocity aimed toward a RED_CUBE or ROBOT hazard so
-    pushing a target cube, delivering into the zone, or backing away from a
-    hazard remains permitted.
+    Allows rotations and lateral/diagonal/retreat motion that does not head
+    into a RED_CUBE or ROBOT hazard within OBSTACLE_HAZARD_CONE_RAD.
 
     Args:
         cmd: Desired body-frame VelocityCmd.
@@ -307,12 +377,16 @@ class CollectorStateMachine:
         self._target_cube_id: int | None = None
         self._last_cube_xy: Point2D | None = None
         self._push_plan: PushPlan | None = None
+        self._push_stage_start_xy: Point2D | None = None
         self._stage_idx: int = 0
         self._deliver_phase: DeliverPhase = DeliverPhase.STRAIGHT_PUSH
         self._deliver_backoff_start: Pose2D | None = None
         self._deliver_had_cube_in_scoop: bool = False
         self._deliver_occlusion_since_s: float | None = None
         self._scoop_lost_since_s: float | None = None
+        self._pose_lost_since_s: float | None = None
+        self._obstacle_stop_since_s: float | None = None
+        self._last_guard_log: tuple[str, str] | None = None
         self._recover_start_pose: Pose2D | None = None
         self._recover_retries: int = 0
         self._excluded_ids: set[int] = set()
@@ -336,6 +410,25 @@ class CollectorStateMachine:
         """Returns the active sub-phase inside PlannerState.DELIVER."""
         return self._deliver_phase
 
+    @property
+    def last_guard_event(self) -> tuple[str, str] | None:
+        """Returns the active (level, nearest_kind) when obstacle guard acts, else None."""
+        return self._last_guard_log
+
+    def pose_lost_duration_s(self, now_s: float) -> float:
+        """Returns continuous seconds spent without own overhead pose."""
+        if self._pose_lost_since_s is None:
+            return 0.0
+
+        return max(
+            0.0,
+            now_s - self._pose_lost_since_s,
+        )
+
+    def is_pose_lost(self, now_s: float) -> bool:
+        """Returns True once overhead pose has been missing >= pose_lost_report_s."""
+        return self.pose_lost_duration_s(now_s) >= self._config.pose_lost_report_s
+
     def step(
         self,
         world_model: WorldModel,
@@ -354,6 +447,7 @@ class CollectorStateMachine:
         if own_pose is None:
             return self._handle_camera_loss(inputs.now_s)
 
+        self._pose_lost_since_s = None
         if inputs.line_detected:
             return self._handle_line_escape(
                 own_pose,
@@ -393,16 +487,27 @@ class CollectorStateMachine:
     ) -> CycleOutput:
         """Filters commanded velocity using fresh overhead obstacle radar warnings."""
         if output.allow_line_escape:
+            self._obstacle_stop_since_s = None
+            self._last_guard_log = None
             return output
 
+        obstacles = world_model.own_obstacles(now_s)
         guarded_cmd = apply_obstacle_guard(
             output.cmd,
-            world_model.own_obstacles(now_s),
+            obstacles,
             slow_scale=self._config.obstacle_slow_scale,
         )
-        if guarded_cmd == output.cmd:
+        if guarded_cmd == output.cmd or obstacles is None:
+            self._obstacle_stop_since_s = None
+            self._last_guard_log = None
             return output
 
+        guarded_cmd = self._apply_stop_retreat_timeout(
+            guarded_cmd,
+            obstacles=obstacles,
+            now_s=now_s,
+        )
+        self._log_guard_event(obstacles)
         self._last_cmd = guarded_cmd
         return CycleOutput(
             state=output.state,
@@ -412,6 +517,51 @@ class CollectorStateMachine:
             release_zone=output.release_zone,
             delivered_color=output.delivered_color,
             plan=output.plan,
+        )
+
+    def _apply_stop_retreat_timeout(
+        self,
+        guarded_cmd: VelocityCmd,
+        *,
+        obstacles: RobotObstacles,
+        now_s: float,
+    ) -> VelocityCmd:
+        """Breaks prolonged STOP freezes by retreating slowly away from nearest hazard."""
+        is_stopped_by_guard = (
+            obstacles.level == ObstacleLevel.STOP and guarded_cmd == ZERO_VELOCITY_CMD
+        )
+        if not is_stopped_by_guard:
+            self._obstacle_stop_since_s = None
+            return guarded_cmd
+
+        if self._obstacle_stop_since_s is None:
+            self._obstacle_stop_since_s = now_s
+            return guarded_cmd
+
+        elapsed_s = now_s - self._obstacle_stop_since_s
+        if elapsed_s < self._config.obstacle_stop_timeout_s:
+            return guarded_cmd
+
+        return compute_obstacle_retreat_cmd(
+            obstacles.nearest_bearing_rad,
+            retreat_speed_mps=self._config.obstacle_retreat_speed_mps,
+        )
+
+    def _log_guard_event(self, obstacles: RobotObstacles) -> None:
+        """Logs obstacle guard interventions without flooding identical ticks."""
+        event = (
+            obstacles.level.value,
+            obstacles.nearest_kind,
+        )
+        if self._last_guard_log == event:
+            return
+
+        self._last_guard_log = event
+        LOGGER.warning(
+            "Obstacle guard active: level=%s kind=%s dist=%.3fm",
+            obstacles.level.value,
+            obstacles.nearest_kind,
+            obstacles.nearest_dist_m,
         )
 
     def _dispatch_state(
@@ -440,6 +590,10 @@ class CollectorStateMachine:
 
     def _handle_camera_loss(self, now_s: float) -> CycleOutput:
         """Stops immediately when overhead pose is missing or stale (> 0.5 s)."""
+        if self._pose_lost_since_s is None:
+            self._pose_lost_since_s = now_s
+        self._obstacle_stop_since_s = None
+        self._last_guard_log = None
         self._controller.reset()
         self._state = PlannerState.STOPPED
         return self._make_output(
@@ -502,6 +656,9 @@ class CollectorStateMachine:
             self._state = self._resume_state
 
         if inputs.traffic_evasion_cmd is not None:
+            if self._state == PlannerState.REQUEST_ZONE:
+                return None
+
             self._last_target_pose = own_pose
             return self._make_output(
                 cmd=inputs.traffic_evasion_cmd,
@@ -652,6 +809,10 @@ class CollectorStateMachine:
         )
         if is_aligned_with_cube:
             self._scoop_lost_since_s = None
+            self._push_stage_start_xy = (
+                cube.x_m,
+                cube.y_m,
+            )
             self._state = PlannerState.PUSH
             return self._step_push(
                 own_pose,
@@ -664,6 +825,13 @@ class CollectorStateMachine:
             approach_pose,
             world_model=world_model,
             inputs=inputs,
+            extra_obstacles=(
+                (
+                    cube.x_m,
+                    cube.y_m,
+                    self._config.navigation.red_transit_radius_m,
+                ),
+            ),
         )
         return self._make_output(
             cmd=cmd,
@@ -716,6 +884,7 @@ class CollectorStateMachine:
         )
         if not is_final_stage and dist_to_stage <= self._config.stage_arrival_m:
             self._stage_idx += 1
+            self._push_stage_start_xy = None
             self._controller.reset()
             self._state = PlannerState.GO_TO_APPROACH
             return self._make_output(
@@ -723,16 +892,32 @@ class CollectorStateMachine:
                 now_s=inputs.now_s,
             )
 
-        heading = wrap_angle(
-            math.atan2(
-                stage_goal[1] - own_pose.y_m,
-                stage_goal[0] - own_pose.x_m,
+        if self._push_stage_start_xy is None:
+            self._push_stage_start_xy = (
+                cube.x_m,
+                cube.y_m,
             )
+
+        cte_m = compute_cross_track_error_m(
+            (cube.x_m, cube.y_m),
+            self._push_stage_start_xy,
+            stage_goal,
         )
-        target_pose = Pose2D(
-            x_m=stage_goal[0],
-            y_m=stage_goal[1],
-            theta_rad=heading,
+        if abs(cte_m) > self._config.push_max_cross_track_m:
+            self._push_plan = None
+            self._push_stage_start_xy = None
+            self._controller.reset()
+            self._state = PlannerState.GO_TO_APPROACH
+            return self._step_go_to_approach(
+                own_pose,
+                world_model,
+                inputs,
+            )
+
+        target_pose = self._compute_cube_steered_pose(
+            cube,
+            stage_goal,
+            cte_m=cte_m,
         )
         self._last_target_pose = target_pose
         self._last_path = (
@@ -747,6 +932,32 @@ class CollectorStateMachine:
         return self._make_output(
             cmd=cmd,
             now_s=inputs.now_s,
+        )
+
+    def _compute_cube_steered_pose(
+        self,
+        cube: CubeObservation,
+        stage_goal: Point2D,
+        *,
+        cte_m: float,
+    ) -> Pose2D:
+        """Steers PUSH from cube -> stage_goal, correcting cross-track cube drift."""
+        cube_heading = wrap_angle(
+            math.atan2(
+                stage_goal[1] - cube.y_m,
+                stage_goal[0] - cube.x_m,
+            )
+        )
+        cte_corr_rad = clamp(
+            self._config.push_cte_gain_rad_per_m * cte_m,
+            -self._config.push_max_cte_corr_rad,
+            self._config.push_max_cte_corr_rad,
+        )
+        steer_heading = wrap_angle(cube_heading - cte_corr_rad)
+        return Pose2D(
+            x_m=stage_goal[0],
+            y_m=stage_goal[1],
+            theta_rad=steer_heading,
         )
 
     def _step_request_zone(
@@ -772,7 +983,7 @@ class CollectorStateMachine:
                 cube,
                 inputs=inputs,
             )
-            return self._step_deliver(
+            return self._dispatch_state(
                 own_pose,
                 world_model,
                 inputs,
@@ -785,6 +996,58 @@ class CollectorStateMachine:
             want_zone=inputs.zone_ready,
         )
 
+    def _is_deliver_point_safe(self, point_xy: Point2D) -> bool:
+        """Returns True when point_xy stays inside the 0.15 m margin or zone notch."""
+        return is_inside_virtual_margin(
+            point_xy,
+            margin_m=self._config.navigation.border_margin_m,
+            allow_zone_entry=True,
+        )
+
+    def _is_cube_deep_in_zone(self, cube: CubeObservation) -> bool:
+        """Returns True when the observed cube sits past the green line, not on the border."""
+        is_deep_x = cube.x_m >= ZONE_GREEN_LINE_X_M + self._config.deliver_cube_depth_m
+        is_within_y = ZONE_MIN_Y_M <= cube.y_m <= ZONE_MAX_Y_M
+        return is_deep_x and is_within_y
+
+    def _can_realign_safely(
+        self,
+        own_pose: Pose2D,
+        cube: CubeObservation,
+        slot_xy: Point2D,
+    ) -> bool:
+        """Returns True when both DELIVER backoff and approach stay inside safe margin."""
+        backoff_xy = (
+            own_pose.x_m - self._config.recover_backup_m * math.cos(own_pose.theta_rad),
+            own_pose.y_m - self._config.recover_backup_m * math.sin(own_pose.theta_rad),
+        )
+        approach_pose = compute_approach_pose(
+            (cube.x_m, cube.y_m),
+            slot_xy,
+            offset_m=self._config.navigation.approach_offset_m,
+        )
+        return self._is_deliver_point_safe(backoff_xy) and self._is_deliver_point_safe(
+            (approach_pose.x_m, approach_pose.y_m)
+        )
+
+    def _abort_deliver_to_leave(
+        self,
+        own_pose: Pose2D,
+        world_model: WorldModel,
+        inputs: CycleInputs,
+        *,
+        delivered_ok: bool = False,
+    ) -> CycleOutput:
+        """Ends DELIVER cleanly into LEAVE while keeping Perry's lease until clear."""
+        self._delivered_ok = delivered_ok
+        self._controller.reset()
+        self._state = PlannerState.LEAVE
+        return self._step_leave(
+            own_pose,
+            world_model,
+            inputs,
+        )
+
     def _enter_deliver(
         self,
         own_pose: Pose2D,
@@ -792,12 +1055,12 @@ class CollectorStateMachine:
         *,
         inputs: CycleInputs,
     ) -> None:
-        """Enters DELIVER, scheduling cube-free realignment if misaligned with slot."""
-        slot_x, slot_y = self._resolve_delivery_slot(inputs)
+        """Enters DELIVER, keeping 0.15 m border margin in realignment and push."""
+        slot_xy = self._resolve_delivery_slot(inputs)
         slot_heading = wrap_angle(
             math.atan2(
-                slot_y - cube.y_m,
-                slot_x - cube.x_m,
+                slot_xy[1] - cube.y_m,
+                slot_xy[0] - cube.x_m,
             )
         )
         heading_err_rad = abs(wrap_angle(slot_heading - own_pose.theta_rad))
@@ -805,19 +1068,37 @@ class CollectorStateMachine:
         self._deliver_occlusion_since_s = None
         self._controller.reset()
         self._last_cmd = ZERO_VELOCITY_CMD
+        in_scoop = is_cube_in_scoop(
+            own_pose,
+            cube,
+            config=self._config,
+            max_lateral_m=self._config.deliver_scoop_max_lateral_m,
+        )
         if heading_err_rad > self._config.deliver_realign_rad:
-            self._deliver_phase = DeliverPhase.ALIGN_BACKOFF
-            self._deliver_backoff_start = own_pose
-            self._deliver_had_cube_in_scoop = False
-        else:
+            if self._can_realign_safely(own_pose, cube, slot_xy):
+                self._deliver_phase = DeliverPhase.ALIGN_BACKOFF
+                self._deliver_backoff_start = own_pose
+                self._deliver_had_cube_in_scoop = False
+                self._state = PlannerState.DELIVER
+                return
+
+            if heading_err_rad <= self._config.deliver_curve_max_rad and in_scoop:
+                self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+                self._deliver_backoff_start = None
+                self._deliver_had_cube_in_scoop = True
+                self._state = PlannerState.DELIVER
+                return
+
+            self._delivered_ok = False
             self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
             self._deliver_backoff_start = None
-            self._deliver_had_cube_in_scoop = is_cube_in_scoop(
-                own_pose,
-                cube,
-                config=self._config,
-                max_lateral_m=self._config.deliver_scoop_max_lateral_m,
-            )
+            self._deliver_had_cube_in_scoop = False
+            self._state = PlannerState.LEAVE
+            return
+
+        self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+        self._deliver_backoff_start = None
+        self._deliver_had_cube_in_scoop = in_scoop
         self._state = PlannerState.DELIVER
 
     def _resolve_delivery_slot(self, inputs: CycleInputs) -> Point2D:
@@ -844,19 +1125,17 @@ class CollectorStateMachine:
         world_model: WorldModel,
         inputs: CycleInputs,
     ) -> CycleOutput:
-        """Aligns without the cube if needed, then pushes straight into the slot."""
+        """Aligns within safe margin if needed, then pushes cube into the slot."""
         cube = self._current_cube(
             world_model,
             inputs.now_s,
         )
-        if cube is not None and is_cube_in_delivery_zone(cube):
-            self._delivered_ok = True
-            self._controller.reset()
-            self._state = PlannerState.LEAVE
-            return self._step_leave(
+        if cube is not None and self._is_cube_deep_in_zone(cube):
+            return self._abort_deliver_to_leave(
                 own_pose,
                 world_model,
                 inputs,
+                delivered_ok=True,
             )
 
         slot_xy = self._resolve_delivery_slot(inputs)
@@ -874,17 +1153,19 @@ class CollectorStateMachine:
                     inputs=inputs,
                 )
 
-            self._delivered_ok = False
-            self._state = PlannerState.LEAVE
-            return self._step_leave(
+            return self._abort_deliver_to_leave(
                 own_pose,
                 world_model,
                 inputs,
+                delivered_ok=False,
             )
 
         if self._deliver_phase == DeliverPhase.ALIGN_BACKOFF:
             return self._step_deliver_backoff(
                 own_pose,
+                cube,
+                slot_xy=slot_xy,
+                world_model=world_model,
                 inputs=inputs,
             )
 
@@ -908,18 +1189,42 @@ class CollectorStateMachine:
     def _step_deliver_backoff(
         self,
         own_pose: Pose2D,
+        cube: CubeObservation,
         *,
+        slot_xy: Point2D,
+        world_model: WorldModel,
         inputs: CycleInputs,
     ) -> CycleOutput:
-        """Backs straight away from the cube before rotating toward the slot."""
+        """Backs straight away from the cube while staying inside border_margin_m."""
         if self._deliver_backoff_start is None:
             self._deliver_backoff_start = own_pose
+
+        if not self._is_deliver_point_safe((own_pose.x_m, own_pose.y_m)):
+            return self._abort_deliver_to_leave(
+                own_pose,
+                world_model,
+                inputs,
+                delivered_ok=False,
+            )
 
         backed_m = math.hypot(
             own_pose.x_m - self._deliver_backoff_start.x_m,
             own_pose.y_m - self._deliver_backoff_start.y_m,
         )
         if backed_m >= self._config.recover_backup_m:
+            approach_pose = compute_approach_pose(
+                (cube.x_m, cube.y_m),
+                slot_xy,
+                offset_m=self._config.navigation.approach_offset_m,
+            )
+            if not self._is_deliver_point_safe((approach_pose.x_m, approach_pose.y_m)):
+                return self._abort_deliver_to_leave(
+                    own_pose,
+                    world_model,
+                    inputs,
+                    delivered_ok=False,
+                )
+
             self._deliver_backoff_start = None
             self._controller.reset()
             self._deliver_phase = DeliverPhase.ALIGN_APPROACH
@@ -951,12 +1256,20 @@ class CollectorStateMachine:
         world_model: WorldModel,
         inputs: CycleInputs,
     ) -> CycleOutput:
-        """Moves behind the cube along the slot heading without carrying it."""
+        """Moves behind the cube along the slot heading without leaving border_margin_m."""
         approach_pose = compute_approach_pose(
             (cube.x_m, cube.y_m),
             slot_xy,
             offset_m=self._config.navigation.approach_offset_m,
         )
+        if not self._is_deliver_point_safe((approach_pose.x_m, approach_pose.y_m)):
+            return self._abort_deliver_to_leave(
+                own_pose,
+                world_model,
+                inputs,
+                delivered_ok=False,
+            )
+
         is_aligned = is_at_pose(
             own_pose,
             approach_pose,
@@ -987,6 +1300,13 @@ class CollectorStateMachine:
             approach_pose,
             world_model=world_model,
             inputs=inputs,
+            extra_obstacles=(
+                (
+                    cube.x_m,
+                    cube.y_m,
+                    self._config.navigation.red_transit_radius_m,
+                ),
+            ),
         )
         return self._make_output(
             cmd=cmd,
@@ -1005,13 +1325,19 @@ class CollectorStateMachine:
     ) -> CycleOutput:
         """Pushes the cube straight to push_end_x, tolerating overhead occlusion."""
         if own_pose.x_m >= self._deliver_push_end_x(slot_xy):
-            self._delivered_ok = self._deliver_had_cube_in_scoop
-            self._controller.reset()
-            self._state = PlannerState.LEAVE
-            return self._step_leave(
+            return self._abort_deliver_to_leave(
                 own_pose,
                 world_model,
                 inputs,
+                delivered_ok=self._deliver_had_cube_in_scoop,
+            )
+
+        if not self._is_deliver_point_safe((own_pose.x_m, own_pose.y_m)):
+            return self._abort_deliver_to_leave(
+                own_pose,
+                world_model,
+                inputs,
+                delivered_ok=False,
             )
 
         early_out = self._check_deliver_scoop_status(
@@ -1079,6 +1405,7 @@ class CollectorStateMachine:
             cube,
             config=self._config,
             max_lateral_m=self._config.deliver_scoop_max_lateral_m,
+            max_ahead_m=self._config.deliver_scoop_max_ahead_m,
         )
         if in_scoop:
             self._deliver_had_cube_in_scoop = True
@@ -1097,16 +1424,17 @@ class CollectorStateMachine:
 
             occluded_s = inputs.now_s - self._deliver_occlusion_since_s
             if occluded_s >= self._config.deliver_occlusion_timeout_s:
-                self._delivered_ok = False
-                self._controller.reset()
-                self._state = PlannerState.LEAVE
-                return self._step_leave(
+                return self._abort_deliver_to_leave(
                     own_pose,
                     world_model,
                     inputs,
+                    delivered_ok=False,
                 )
 
             return None
+
+        if cube is not None:
+            self._deliver_had_cube_in_scoop = False
 
         return self._handle_scoop_loss(
             own_pose,
@@ -1136,6 +1464,7 @@ class CollectorStateMachine:
             self._target_cube_id = None
             self._last_cube_xy = None
             self._push_plan = None
+            self._push_stage_start_xy = None
             self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
             self._deliver_backoff_start = None
             self._deliver_had_cube_in_scoop = False
@@ -1240,6 +1569,7 @@ class CollectorStateMachine:
     ) -> CycleOutput:
         """Starts a recovery backup after a cube slips off the scoop."""
         self._controller.reset()
+        self._push_stage_start_xy = None
         self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
         self._deliver_backoff_start = None
         self._deliver_had_cube_in_scoop = False
@@ -1258,6 +1588,7 @@ class CollectorStateMachine:
         self._target_cube_id = None
         self._last_cube_xy = None
         self._push_plan = None
+        self._push_stage_start_xy = None
         self._stage_idx = 0
         self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
         self._deliver_backoff_start = None
@@ -1343,9 +1674,13 @@ class CollectorStateMachine:
                 (red.x_m, red.y_m)
                 for red in world_model.cubes_by_color(CubeColor.RED, now_s)
             )
+            goal_xy = push_goal_for_cube(
+                (cube.x_m, cube.y_m),
+                self._config.mission,
+            )
             self._push_plan = plan_push(
                 (cube.x_m, cube.y_m),
-                self._config.mission.pre_zone_goal_xy,
+                goal_xy,
                 red_positions,
                 config=self._config.navigation,
             )
@@ -1379,8 +1714,9 @@ class CollectorStateMachine:
         *,
         world_model: WorldModel,
         inputs: CycleInputs,
+        extra_obstacles: tuple[CircularObstacle, ...] = (),
     ) -> VelocityCmd:
-        """Plans red- and peer-free transit waypoints and steps the holonomic controller."""
+        """Plans red-, cube-, and peer-free transit waypoints and steps the controller."""
         obstacles = [
             (
                 red.x_m,
@@ -1389,13 +1725,14 @@ class CollectorStateMachine:
             )
             for red in world_model.cubes_by_color(CubeColor.RED, inputs.now_s)
         ]
+        obstacles.extend(extra_obstacles)
         peer_pose = world_model.peer_pose(inputs.now_s)
         if peer_pose is not None:
             obstacles.append(
                 (
                     peer_pose.x_m,
                     peer_pose.y_m,
-                    self._config.navigation.red_transit_radius_m * 2.0,
+                    ROBOT_SAFETY_RADIUS_M,
                 )
             )
         waypoints = plan_transit_waypoints(

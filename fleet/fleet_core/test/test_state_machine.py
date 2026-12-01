@@ -4,6 +4,8 @@ import math
 
 import pytest
 from fleet_core.constants import (
+    DEFAULT_PRE_ZONE_LOWER_Y_M,
+    DEFAULT_PRE_ZONE_UPPER_Y_M,
     CubeColor,
     DeliverPhase,
     ObstacleKind,
@@ -136,22 +138,23 @@ def test_should_command_inward_non_forward_escape_when_line_is_detected() -> Non
 def test_should_complete_full_delivery_cycle_when_nominal() -> None:
     model = _make_world_model()
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
+    lane_y = DEFAULT_PRE_ZONE_UPPER_Y_M
 
     # 1) IDLE -> GO_TO_APPROACH
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.20, 0.45, 0.0),
-        cubes=(CubeObservation(7, CubeColor.BLUE, 0.50, 0.45, 0.95),),
+        robot_pose=Pose2D(0.20, lane_y, 0.0),
+        cubes=(CubeObservation(7, CubeColor.BLUE, 0.50, lane_y, 0.95),),
     )
     out_approach = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
 
-    # 2) At approach pose A=(0.36, 0.45, 0.0) -> PUSH
+    # 2) At approach pose A=(0.36, lane_y, 0.0) -> PUSH
     _update_scene(
         model,
         now_s=2.0,
-        robot_pose=Pose2D(0.36, 0.45, 0.0),
-        cubes=(CubeObservation(7, CubeColor.BLUE, 0.50, 0.45, 0.95),),
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(7, CubeColor.BLUE, 0.50, lane_y, 0.95),),
     )
     out_push = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
 
@@ -159,8 +162,8 @@ def test_should_complete_full_delivery_cycle_when_nominal() -> None:
     _update_scene(
         model,
         now_s=3.0,
-        robot_pose=Pose2D(0.73, 0.45, 0.0),
-        cubes=(CubeObservation(7, CubeColor.BLUE, 0.85, 0.45, 0.95),),
+        robot_pose=Pose2D(0.73, lane_y, 0.0),
+        cubes=(CubeObservation(7, CubeColor.BLUE, 0.85, lane_y, 0.95),),
     )
     out_req = fsm.step(
         model,
@@ -173,7 +176,7 @@ def test_should_complete_full_delivery_cycle_when_nominal() -> None:
         CycleInputs(now_s=3.1, dt_s=0.05, line_detected=False, zone_granted=True),
     )
 
-    # 5) Cube crosses green line -> LEAVE (straight reverse, no rotation)
+    # 5) Cube crosses green line deeply (>= 1.19 m) -> LEAVE (straight reverse, no rotation)
     _update_scene(
         model,
         now_s=4.0,
@@ -217,13 +220,14 @@ def test_should_complete_full_delivery_cycle_when_nominal() -> None:
 def test_should_recover_and_retry_when_cube_slips_off_scoop() -> None:
     model = _make_world_model()
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
+    lane_y = DEFAULT_PRE_ZONE_UPPER_Y_M
 
     # Enter PUSH at approach pose
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.36, 0.45, 0.0),
-        cubes=(CubeObservation(3, CubeColor.BLUE, 0.50, 0.45, 0.95),),
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(3, CubeColor.BLUE, 0.50, lane_y, 0.95),),
     )
     fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
 
@@ -231,15 +235,15 @@ def test_should_recover_and_retry_when_cube_slips_off_scoop() -> None:
     _update_scene(
         model,
         now_s=1.1,
-        robot_pose=Pose2D(0.38, 0.45, 0.0),
-        cubes=(CubeObservation(3, CubeColor.BLUE, 0.50, 0.60, 0.95),),
+        robot_pose=Pose2D(0.38, lane_y, 0.0),
+        cubes=(CubeObservation(3, CubeColor.BLUE, 0.50, lane_y + 0.15, 0.95),),
     )
     out_debouncing = fsm.step(model, CycleInputs(now_s=1.1, dt_s=0.05, line_detected=False))
     _update_scene(
         model,
         now_s=1.5,
-        robot_pose=Pose2D(0.38, 0.45, 0.0),
-        cubes=(CubeObservation(3, CubeColor.BLUE, 0.50, 0.60, 0.95),),
+        robot_pose=Pose2D(0.38, lane_y, 0.0),
+        cubes=(CubeObservation(3, CubeColor.BLUE, 0.50, lane_y + 0.15, 0.95),),
     )
     out_slip = fsm.step(model, CycleInputs(now_s=1.5, dt_s=0.05, line_detected=False))
     out_backing = fsm.step(model, CycleInputs(now_s=1.55, dt_s=0.05, line_detected=False))
@@ -248,8 +252,8 @@ def test_should_recover_and_retry_when_cube_slips_off_scoop() -> None:
     _update_scene(
         model,
         now_s=2.0,
-        robot_pose=Pose2D(0.25, 0.45, 0.0),
-        cubes=(CubeObservation(3, CubeColor.BLUE, 0.50, 0.60, 0.95),),
+        robot_pose=Pose2D(0.25, lane_y, 0.0),
+        cubes=(CubeObservation(3, CubeColor.BLUE, 0.50, lane_y + 0.15, 0.95),),
     )
     out_recovered = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
 
@@ -268,22 +272,28 @@ def test_should_realign_without_cube_in_deliver_when_heading_50deg_off_slot() ->
     fsm = CollectorStateMachine(cfg)
     slot_xy = (1.205, 0.355)
 
-    # 1) Ferb arrives at approach pose and pushes a yellow cube diagonally to pre-zone
+    # 1) Ferb arrives at cube-aligned approach pose and starts pushing toward pre-zone
+    start_cube = CubeObservation(35, CubeColor.YELLOW, 0.77, 0.38, 0.95)
+    start_approach = compute_approach_pose(
+        (start_cube.x_m, start_cube.y_m),
+        cfg.mission.pre_zone_goal_xy,
+        offset_m=cfg.navigation.approach_offset_m,
+    )
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.69, 0.48, -0.95),
-        cubes=(CubeObservation(35, CubeColor.YELLOW, 0.77, 0.36, 0.95),),
+        robot_pose=start_approach,
+        cubes=(start_cube,),
         robot_name=RobotName.FERB.value,
     )
     fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
 
-    # 2) Pre-zone reached at heading -0.95 rad (~54 deg off horizontal slot heading)
-    cube_at_pre_zone = CubeObservation(35, CubeColor.YELLOW, 0.84, 0.25, 0.95)
+    # 2) Pre-zone reached inside zone y range with robot heading -0.95 rad (~54 deg off slot)
+    cube_at_pre_zone = CubeObservation(35, CubeColor.YELLOW, 0.85, 0.30, 0.95)
     _update_scene(
         model,
         now_s=2.0,
-        robot_pose=Pose2D(0.77, 0.35, -0.95),
+        robot_pose=Pose2D(0.76, 0.39, -0.95),
         cubes=(cube_at_pre_zone,),
         robot_name=RobotName.FERB.value,
     )
@@ -298,7 +308,7 @@ def test_should_realign_without_cube_in_deliver_when_heading_50deg_off_slot() ->
         ),
     )
 
-    # 3) Perry grants zone -> DELIVER starts ALIGN_BACKOFF (no RECOVER, keeps zone lease)
+    # 3) Perry grants zone -> DELIVER starts ALIGN_BACKOFF (keeps 0.15 m margin & lease)
     out_backoff = fsm.step(
         model,
         CycleInputs(
@@ -315,7 +325,7 @@ def test_should_realign_without_cube_in_deliver_when_heading_50deg_off_slot() ->
     _update_scene(
         model,
         now_s=3.0,
-        robot_pose=Pose2D(0.70, 0.45, -0.95),
+        robot_pose=Pose2D(0.69, 0.49, -0.95),
         cubes=(cube_at_pre_zone,),
         robot_name=RobotName.FERB.value,
     )
@@ -376,20 +386,21 @@ def test_should_push_straight_with_zero_wz_when_aligned_with_delivery_slot() -> 
     model = _make_world_model()
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
     slot_xy = (1.205, 0.355)
+    lane_y = DEFAULT_PRE_ZONE_UPPER_Y_M
 
     # 1) Enter PUSH behind blue cube, then reach pre-zone aligned with slot
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.36, 0.45, 0.0),
-        cubes=(CubeObservation(10, CubeColor.BLUE, 0.50, 0.45, 0.95),),
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(10, CubeColor.BLUE, 0.50, lane_y, 0.95),),
     )
     fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
     _update_scene(
         model,
         now_s=1.5,
-        robot_pose=Pose2D(0.73, 0.36, 0.0),
-        cubes=(CubeObservation(10, CubeColor.BLUE, 0.85, 0.36, 0.95),),
+        robot_pose=Pose2D(0.73, lane_y, 0.0),
+        cubes=(CubeObservation(10, CubeColor.BLUE, 0.85, lane_y, 0.95),),
     )
     fsm.step(
         model,
@@ -443,20 +454,21 @@ def test_should_debounce_scoop_check_in_deliver_before_recovering() -> None:
     model = _make_world_model()
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
     slot_xy = (1.205, 0.355)
+    lane_y = DEFAULT_PRE_ZONE_UPPER_Y_M
 
     # Enter PUSH -> REQUEST_ZONE -> DELIVER in STRAIGHT_PUSH
     _update_scene(
         model,
         now_s=0.9,
-        robot_pose=Pose2D(0.36, 0.45, 0.0),
-        cubes=(CubeObservation(11, CubeColor.BLUE, 0.50, 0.45, 0.95),),
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(11, CubeColor.BLUE, 0.50, lane_y, 0.95),),
     )
     fsm.step(model, CycleInputs(now_s=0.9, dt_s=0.05, line_detected=False))
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.73, 0.36, 0.0),
-        cubes=(CubeObservation(11, CubeColor.BLUE, 0.85, 0.36, 0.95),),
+        robot_pose=Pose2D(0.73, lane_y, 0.0),
+        cubes=(CubeObservation(11, CubeColor.BLUE, 0.85, lane_y, 0.95),),
     )
     fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
     fsm.step(
@@ -571,12 +583,13 @@ def test_should_reidentify_same_color_cube_when_overhead_changes_id() -> None:
         peer_name=RobotName.PHINEAS.value,
     )
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    lane_y = DEFAULT_PRE_ZONE_LOWER_Y_M
 
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.36, 0.25, 0.0),
-        cubes=(CubeObservation(35, CubeColor.YELLOW, 0.50, 0.25, 0.95),),
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(35, CubeColor.YELLOW, 0.50, lane_y, 0.95),),
         robot_name=RobotName.FERB.value,
     )
     out_push = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
@@ -585,8 +598,8 @@ def test_should_reidentify_same_color_cube_when_overhead_changes_id() -> None:
     _update_scene(
         model,
         now_s=1.1,
-        robot_pose=Pose2D(0.39, 0.25, 0.0),
-        cubes=(CubeObservation(59, CubeColor.YELLOW, 0.52, 0.26, 0.95),),
+        robot_pose=Pose2D(0.39, lane_y, 0.0),
+        cubes=(CubeObservation(59, CubeColor.YELLOW, 0.52, lane_y + 0.01, 0.95),),
         robot_name=RobotName.FERB.value,
     )
     out_reid = fsm.step(model, CycleInputs(now_s=1.1, dt_s=0.05, line_detected=False))
@@ -603,13 +616,14 @@ def test_should_deliver_when_cube_is_occluded_or_behind_scoop_and_robot_reaches_
     )
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
     slot_xy = (1.205, 0.355)
+    lane_y = DEFAULT_PRE_ZONE_LOWER_Y_M
 
     # 1) Ferb pushes yellow cube 361 to pre-zone and enters DELIVER in STRAIGHT_PUSH
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.36, 0.25, 0.0),
-        cubes=(CubeObservation(361, CubeColor.YELLOW, 0.50, 0.25, 0.95),),
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(361, CubeColor.YELLOW, 0.50, lane_y, 0.95),),
         robot_name=RobotName.FERB.value,
     )
     fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
@@ -670,11 +684,11 @@ def test_should_deliver_when_cube_is_occluded_or_behind_scoop_and_robot_reaches_
         ),
     )
 
-    # 4) Robot reaches push_end_x (~1.065 m) -> LEAVE with delivered_ok=True
+    # 4) Robot reaches push_end_x (1.12 m) -> LEAVE with delivered_ok=True
     _update_scene(
         model,
         now_s=4.0,
-        robot_pose=Pose2D(1.07, 0.35, 0.0),
+        robot_pose=Pose2D(1.12, 0.35, 0.0),
         cubes=(),
         robot_name=RobotName.FERB.value,
     )
@@ -723,27 +737,28 @@ def test_should_deliver_when_cube_is_occluded_or_behind_scoop_and_robot_reaches_
 def test_should_not_enter_push_when_cube_has_large_lateral_error_at_approach() -> None:
     model = _make_world_model()
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
+    lane_y = DEFAULT_PRE_ZONE_UPPER_Y_M
 
-    # Select cube at (0.50, 0.45) -> approach is (0.36, 0.45, 0.0)
+    # Select cube at (0.50, lane_y) -> approach is (0.36, lane_y, 0.0)
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.20, 0.45, 0.0),
-        cubes=(CubeObservation(40, CubeColor.BLUE, 0.50, 0.45, 0.95),),
+        robot_pose=Pose2D(0.20, lane_y, 0.0),
+        cubes=(CubeObservation(40, CubeColor.BLUE, 0.50, lane_y, 0.95),),
     )
     fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
 
-    # Robot reaches old approach (0.36, 0.45, 0.0) but cube shifted 18 cm laterally
+    # Robot reaches old approach (0.36, lane_y, 0.0) but cube shifted 18 cm laterally
     _update_scene(
         model,
         now_s=2.0,
-        robot_pose=Pose2D(0.36, 0.45, 0.0),
-        cubes=(CubeObservation(40, CubeColor.BLUE, 0.50, 0.27, 0.95),),
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(40, CubeColor.BLUE, 0.50, 0.22, 0.95),),
     )
     out = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
 
     assert out.state == PlannerState.GO_TO_APPROACH
-    assert out.plan.target_pose.y_m < 0.35
+    assert out.plan.target_pose.y_m < 0.30
 
 
 def test_should_apply_obstacle_slow_and_stop_only_toward_hazards() -> None:
@@ -815,3 +830,320 @@ def test_should_park_when_no_own_cubes_remain_and_pause_on_traffic_wait() -> Non
     assert out_wait.state == PlannerState.WAIT
     assert out_wait.cmd == ZERO_VELOCITY_CMD
     assert out_resume.state == PlannerState.PARKED
+
+
+def test_should_replan_push_when_cube_cross_track_drift_exceeds_5cm() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    lane_y = DEFAULT_PRE_ZONE_LOWER_Y_M
+
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(21, CubeColor.YELLOW, 0.50, lane_y, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    out_push = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+
+    # Cube drifts 7 cm sideways off the push line while still inside scoop envelope
+    _update_scene(
+        model,
+        now_s=1.4,
+        robot_pose=Pose2D(0.45, lane_y - 0.05, 0.0),
+        cubes=(CubeObservation(21, CubeColor.YELLOW, 0.59, lane_y - 0.07, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    out_replan = fsm.step(model, CycleInputs(now_s=1.4, dt_s=0.05, line_detected=False))
+
+    assert out_push.state == PlannerState.PUSH
+    assert out_replan.state == PlannerState.GO_TO_APPROACH
+
+
+def test_should_keep_15cm_border_margin_in_deliver_realign_and_abort_safely() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    lane_y = DEFAULT_PRE_ZONE_LOWER_Y_M
+    slot_xy = (1.205, 0.355)
+
+    # 1) Enter PUSH then REQUEST_ZONE inside safe bounds
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(21, CubeColor.YELLOW, 0.50, lane_y, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+    _update_scene(
+        model,
+        now_s=2.0,
+        robot_pose=Pose2D(0.73, lane_y, 0.0),
+        cubes=(CubeObservation(21, CubeColor.YELLOW, 0.85, lane_y, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(
+        model,
+        CycleInputs(
+            now_s=2.0,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=False,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    # 2) Cube is near bottom border at (0.85, 0.14) while heading is >20 deg off slot
+    # Approach pose (0.71, 0.07) violates 0.15 m margin -> abort safely to LEAVE
+    _update_scene(
+        model,
+        now_s=2.1,
+        robot_pose=Pose2D(0.73, 0.30, -0.1),
+        cubes=(CubeObservation(21, CubeColor.YELLOW, 0.85, 0.14, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    out_abort = fsm.step(
+        model,
+        CycleInputs(
+            now_s=2.1,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=True,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    assert out_abort.state == PlannerState.IDLE
+    assert out_abort.release_zone is True
+    assert out_abort.delivered_color is None
+
+
+def test_should_clear_deliver_scoop_flag_after_visible_sideways_slip() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    lane_y = DEFAULT_PRE_ZONE_LOWER_Y_M
+    slot_xy = (1.205, 0.355)
+
+    # 1) Enter DELIVER aligned with cube in scoop
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(22, CubeColor.YELLOW, 0.50, lane_y, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+    _update_scene(
+        model,
+        now_s=2.0,
+        robot_pose=Pose2D(0.74, 0.34, 0.0),
+        cubes=(CubeObservation(22, CubeColor.YELLOW, 0.86, 0.34, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
+    fsm.step(
+        model,
+        CycleInputs(
+            now_s=2.1,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=True,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    # 2) Cube visibly slips sideways -> clears _deliver_had_cube_in_scoop immediately
+    _update_scene(
+        model,
+        now_s=2.2,
+        robot_pose=Pose2D(0.80, 0.34, 0.0),
+        cubes=(CubeObservation(22, CubeColor.YELLOW, 0.90, 0.54, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(
+        model,
+        CycleInputs(
+            now_s=2.2,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=True,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    # 3) Cube then disappears completely -> must LEAVE with delivered=False, not True
+    _update_scene(
+        model,
+        now_s=2.3,
+        robot_pose=Pose2D(1.13, 0.34, 0.0),
+        cubes=(),
+        robot_name=RobotName.FERB.value,
+    )
+    out_leave = fsm.step(
+        model,
+        CycleInputs(
+            now_s=2.3,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=True,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+    _update_scene(
+        model,
+        now_s=2.4,
+        robot_pose=Pose2D(0.88, 0.34, 0.0),
+        cubes=(),
+        events=(VirtualSensorEvent.LEFT_ZONE.value,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_done = fsm.step(
+        model,
+        CycleInputs(
+            now_s=2.4,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=True,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    assert out_leave.state == PlannerState.LEAVE
+    assert out_done.release_zone is True
+    assert out_done.delivered_color is None
+
+
+def test_should_allow_diagonal_retreat_and_recover_after_obstacle_stop_timeout() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    red_bearing_cmd = VelocityCmd(vx_mps=0.12, vy_mps=0.0, wz_radps=0.0)
+    diagonal_away_cmd = VelocityCmd(vx_mps=0.0, vy_mps=0.12, wz_radps=0.0)
+    stop_red = RobotObstacles(
+        name=RobotName.FERB.value,
+        sectors_m=(0.08, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5),
+        level=ObstacleLevel.STOP,
+        time_to_collision_s=0.3,
+        nearest_kind=ObstacleKind.RED_CUBE.value,
+        nearest_dist_m=0.08,
+        nearest_bearing_rad=0.0,
+    )
+
+    # Diagonal command (>= 60 deg from bearing=0) and rotation pass unblocked
+    assert apply_obstacle_guard(diagonal_away_cmd, stop_red) == diagonal_away_cmd
+    assert apply_obstacle_guard(VelocityCmd(0.0, 0.0, 0.5), stop_red) == VelocityCmd(0.0, 0.0, 0.5)
+    assert apply_obstacle_guard(red_bearing_cmd, stop_red) == ZERO_VELOCITY_CMD
+
+    # In FSM, holding STOP for >= 2.0 s triggers slow retreat opposite nearest_bearing
+    model.update_world(
+        WorldSnapshot(
+            received_at_s=1.0,
+            cubes=(),
+            robots=(RobotObservation(RobotName.FERB.value, 0.72, 0.46, 0.0, 0.95),),
+        )
+    )
+    model.update_sensors(
+        VirtualSensorsSnapshot(
+            received_at_s=1.0,
+            robot_distance_m=-1.0,
+            robots_in_zone=(),
+            per_robot={},
+            per_robot_obstacles={
+                RobotName.FERB.value: RobotObstacles(
+                    name=RobotName.FERB.value,
+                    sectors_m=(0.5, 0.5, 0.5, 0.08, 0.5, 0.5, 0.5, 0.5),
+                    level=ObstacleLevel.STOP,
+                    time_to_collision_s=0.3,
+                    nearest_kind=ObstacleKind.RED_CUBE.value,
+                    nearest_dist_m=0.08,
+                    nearest_bearing_rad=-2.6,
+                ),
+            },
+        )
+    )
+    out_t0 = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+    guard_event = fsm.last_guard_event
+
+    model.update_world(
+        WorldSnapshot(
+            received_at_s=3.2,
+            cubes=(),
+            robots=(RobotObservation(RobotName.FERB.value, 0.72, 0.46, 0.0, 0.95),),
+        )
+    )
+    model.update_sensors(
+        VirtualSensorsSnapshot(
+            received_at_s=3.2,
+            robot_distance_m=-1.0,
+            robots_in_zone=(),
+            per_robot={},
+            per_robot_obstacles={
+                RobotName.FERB.value: RobotObstacles(
+                    name=RobotName.FERB.value,
+                    sectors_m=(0.5, 0.5, 0.5, 0.08, 0.5, 0.5, 0.5, 0.5),
+                    level=ObstacleLevel.STOP,
+                    time_to_collision_s=0.3,
+                    nearest_kind=ObstacleKind.RED_CUBE.value,
+                    nearest_dist_m=0.08,
+                    nearest_bearing_rad=-2.6,
+                ),
+            },
+        )
+    )
+    out_timeout = fsm.step(model, CycleInputs(now_s=3.2, dt_s=0.05, line_detected=False))
+
+    assert out_t0.cmd == ZERO_VELOCITY_CMD
+    assert guard_event == (ObstacleLevel.STOP.value, ObstacleKind.RED_CUBE.value)
+    assert out_timeout.cmd.vx_mps > 0.0 or out_timeout.cmd.vy_mps > 0.0
+
+
+def test_should_report_pose_lost_after_3s_and_resume_cleanly_when_pose_returns() -> None:
+    model = _make_world_model()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
+    lane_y = DEFAULT_PRE_ZONE_UPPER_Y_M
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.25, lane_y, 0.0),
+        cubes=(CubeObservation(5, CubeColor.BLUE, 0.50, lane_y, 0.95),),
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+
+    # Pose vanishes from world state at t=2.0 and stays lost at t=5.1 (> 3 s)
+    model.update_world(WorldSnapshot(received_at_s=2.0, cubes=(), robots=()))
+    out_short = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
+    short_lost = fsm.is_pose_lost(2.0)
+
+    model.update_world(WorldSnapshot(received_at_s=5.1, cubes=(), robots=()))
+    out_long = fsm.step(model, CycleInputs(now_s=5.1, dt_s=0.05, line_detected=False))
+    long_lost = fsm.is_pose_lost(5.1)
+    lost_dur = fsm.pose_lost_duration_s(5.1)
+
+    # Pose comes back at t=5.2 -> resumes cleanly and clears pose_lost flag
+    _update_scene(
+        model,
+        now_s=5.2,
+        robot_pose=Pose2D(0.25, lane_y, 0.0),
+        cubes=(CubeObservation(5, CubeColor.BLUE, 0.50, lane_y, 0.95),),
+    )
+    out_resumed = fsm.step(model, CycleInputs(now_s=5.2, dt_s=0.05, line_detected=False))
+
+    assert out_short.state == PlannerState.STOPPED
+    assert short_lost is False
+    assert out_long.state == PlannerState.STOPPED
+    assert out_long.cmd == ZERO_VELOCITY_CMD
+    assert long_lost is True
+    assert lost_dur >= 3.0
+    assert out_resumed.state == PlannerState.GO_TO_APPROACH
+    assert fsm.is_pose_lost(5.2) is False
