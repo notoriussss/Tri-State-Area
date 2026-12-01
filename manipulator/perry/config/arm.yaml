@@ -22,7 +22,7 @@ joints:
   # Calibrada por tramos con puntos tocados de verdad (20-10); no es lineal (~11 us/° a la derecha,
   # menos a la izquierda). -36.6° = esquina cercana derecha, +36.6° = esquina cercana izquierda.
   # 31-10: puntos -15/0/+15 corregidos con la prueba de precisión (la base se quedaba corta hasta 2,9° a la izquierda)
-  base:   {channel: 0,  cal: [[-36.6, 1915], [-15, 1672], [0, 1491], [15, 1317], [36.6, 1121]], min: 520, max: 2150, backlash_us: 100}   # 06-11: la Maestro corta en 496; 496 solo daba ~3 mm más
+  base:   {channel: 0,  cal: [[-36.6, 1915], [-15, 1672], [0, 1491], [15, 1317], [36.6, 1121]], min: 480, max: 2550, backlash_us: 100}   # 06-11: la Maestro corta en 496; 496 solo daba ~3 mm más
   # hombro/codo/muneca: la cal es PROVISORIA (fotos, ±3°). Para ir a un punto se usa la tabla `reach`.
   # hombro: bajar pulso = hacia adelante, ~6,5 us/° según las fotos de perfil del 20-10
   hombro: {channel: 2,  cal: [[110, 1500], [56, 1200]], min: 500, max: 2500}
@@ -177,10 +177,10 @@ poses:
   # derecha). Se suelta desde la pose de traslado (brazo alto); solo cambia la base. Antes:
   #   amarillo: {base: 865,  hombro: 1244, codo: 737, muneca: 2496, giro: 2059}  (izquierda)
   #   verde:    {base: 2079, hombro: 1244, codo: 737, muneca: 2496, giro: 952}   (derecha)
-  amarillo: {base: 2150, hombro: 1325, codo: 1100, muneca: 2000, giro: 1447}   # caja derecha (re-enseñada al alejarla); base en su tope
+  amarillo: {base: 2500, hombro: 1325, codo: 1100, muneca: 2000, giro: 1447}   # caja derecha (01-12: movida ~14,5 cm atrás y 5 a la derecha; base 2500 tras subir el Max de la Maestro a 2608) | recalibrada desde el panel 2026-12-01
   # 06-11: se volvió a soltar ABAJO (desde arriba los cubos podían rebotar fuera). Punta ~1-2 cm sobre el borde,
   # centrada en la caja; enseñada viendo con DroidCam de frente y con Ignacio al lado.
-  verde:    {base: 880, hombro: 1310, codo: 1100, muneca: 2000, giro: 1447}   # caja izquierda (re-enseñada al alejarla ~4,5 cm)
+  verde:    {base: 480, hombro: 1310, codo: 1100, muneca: 2000, giro: 1447}   # caja izquierda (01-12: base 480, Min de la Maestro bajado a 400) | recalibrada desde el panel 2026-12-01
   # descarte de cubos sin caja (rojos), sobre la mesa más allá de la caja verde, con la base en el tope
   # izquierdo. Las posturas salen de sort.discard_rs (05-11: a 16 cm, hombro 1330, verificado a mano).
   # 06-11: giro 2247 (~80°): los dedos abren a lo largo del brazo y no hacia la caja verde. Con 1447 el dedo
