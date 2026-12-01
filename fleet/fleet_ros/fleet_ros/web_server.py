@@ -1,4 +1,4 @@
-"""Embedded HTTP web controller and live telemetry dashboard for collector_node."""
+"""Embedded HTTP web controller and live arena map dashboard for collector_node."""
 
 import json
 import threading
@@ -22,15 +22,16 @@ INDEX_HTML: str = """<!DOCTYPE html>
 <style>
   body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0;
          margin: 0; padding: 16px; display: flex; flex-direction: column;
-         align-items: center; gap: 16px; }
+         align-items: center; gap: 14px; }
   .card { background: #1e293b; border-radius: 12px; padding: 16px; width: 100%;
-          max-width: 440px; box-shadow: 0 4px 16px rgba(0,0,0,0.35); }
-  h1 { margin: 0 0 8px 0; font-size: 1.25rem; display: flex;
-       justify-content: space-between; align-items: center; }
+          max-width: 460px; box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+          box-sizing: border-box; }
+  h1, h2 { margin: 0 0 8px 0; font-size: 1.15rem; display: flex;
+           justify-content: space-between; align-items: center; }
+  h2 { font-size: 1rem; color: #cbd5e1; }
   .badge { font-size: 0.8rem; padding: 4px 10px; border-radius: 999px;
            background: #334155; font-weight: 700; }
   .badge.auto { background: #16a34a; color: #fff; }
-  .badge.line { background: #dc2626; color: #fff; }
   .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
   button { padding: 16px 8px; border: none; border-radius: 10px; font-size: 1rem;
            font-weight: 700; cursor: pointer; background: #334155; color: #f8fafc;
@@ -42,6 +43,19 @@ INDEX_HTML: str = """<!DOCTYPE html>
   .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; font-size: 0.9rem; }
   .k { color: #94a3b8; }
   .v { font-family: monospace; text-align: right; }
+  .angle-wrap { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+  .arrow { display: inline-block; font-size: 1.1rem; color: #38bdf8;
+           transition: transform 0.1s linear; }
+  canvas { width: 100%; height: auto; background: #020617; border-radius: 8px;
+           border: 1px solid #334155; display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.78rem;
+            color: #94a3b8; margin-top: 8px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+         margin-right: 4px; vertical-align: middle; }
+  .cubes-list { margin-top: 10px; font-family: monospace; font-size: 0.82rem;
+                max-height: 120px; overflow-y: auto; background: #0f172a;
+                border-radius: 8px; padding: 8px; border: 1px solid #334155; }
+  .cube-row { display: flex; justify-content: space-between; padding: 2px 0; }
 </style>
 </head>
 <body>
@@ -51,12 +65,32 @@ INDEX_HTML: str = """<!DOCTYPE html>
     <div class="k">HAL Mode</div><div class="v" id="halMode">-</div>
     <div class="k">FSM State</div><div class="v" id="fsmState">-</div>
     <div class="k">Line Sensor</div><div class="v" id="lineVal">-</div>
-    <div class="k">World Pose</div><div class="v" id="poseVal">-</div>
+    <div class="k">Heading (&theta;)</div>
+    <div class="v angle-wrap">
+      <span id="angleArrow" class="arrow">&#10148;</span>
+      <span id="angleVal">-</span>
+    </div>
+    <div class="k">Position (x, y)</div><div class="v" id="poseVal">-</div>
     <div class="k">Camera Age</div><div class="v" id="camAge">-</div>
     <div class="k">Target Cube</div><div class="v" id="cubeId">-</div>
   </div>
-  <button id="toggleAuto" class="mode">Switch to AUTO</button>
+  <button id="toggleAuto" class="mode">Start AUTO</button>
 </div>
+
+<div class="card">
+  <h2><span>Arena Map, Path &amp; Cubes</span><span id="cubeCount" class="badge">0 cubes</span></h2>
+  <canvas id="arenaCanvas" width="428" height="260"></canvas>
+  <div class="legend">
+    <span><i class="dot" style="background:#22c55e"></i>Robot</span>
+    <span><i class="dot" style="background:#a855f7"></i>Peer</span>
+    <span><i class="dot" style="background:#38bdf8"></i>Path</span>
+    <span><i class="dot" style="background:#3b82f6"></i>Blue</span>
+    <span><i class="dot" style="background:#eab308"></i>Yellow</span>
+    <span><i class="dot" style="background:#ef4444"></i>Red</span>
+  </div>
+  <div id="cubesList" class="cubes-list">No cubes received from camera.</div>
+</div>
+
 <div class="card">
   <div style="font-size:0.85rem;color:#94a3b8">
     Hold buttons or keyboard: W/S forward/back, A/D strafe, Q/E rotate, Space stop
@@ -73,13 +107,21 @@ INDEX_HTML: str = """<!DOCTYPE html>
     <div></div>
   </div>
 </div>
+
 <script>
 let activeCmd = null;
 let autoEnabled = false;
+const canvas = document.getElementById('arenaCanvas');
+const ctx = canvas.getContext('2d');
+const cubeColors = { blue: '#3b82f6', yellow: '#eab308', red: '#ef4444' };
+
 async function postJson(url, body) {
   try {
-    await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
-                      body: JSON.stringify(body)});
+    await fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
   } catch (e) {}
 }
 function sendStop() {
@@ -125,6 +167,126 @@ setInterval(() => {
   }
   if (cmd && !autoEnabled) postJson('/api/cmd', cmd);
 }, 100);
+
+function drawArena(s) {
+  const a = s.arena || {width_m:1.165, height_m:0.7, zone_max_x_m:1.28,
+                        zone_min_y_m:0.27, zone_max_y_m:0.44};
+  const pad = 22;
+  const scale = Math.min((canvas.width - pad * 2) / a.zone_max_x_m,
+                         (canvas.height - pad * 2) / a.height_m);
+  const toX = (x) => pad + x * scale;
+  const toY = (y) => canvas.height - pad - y * scale;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Main arena floor and border
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(toX(0), toY(a.height_m), a.width_m * scale, a.height_m * scale);
+
+  // Pre-zone dashed line (x = 0.85 m)
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = '#475569';
+  ctx.beginPath();
+  ctx.moveTo(toX(0.85), toY(0));
+  ctx.lineTo(toX(0.85), toY(a.height_m));
+  ctx.stroke();
+  ctx.restore();
+
+  // Delivery notch and green entry line
+  ctx.fillStyle = 'rgba(14, 165, 233, 0.2)';
+  ctx.fillRect(toX(a.width_m), toY(a.zone_max_y_m),
+               (a.zone_max_x_m - a.width_m) * scale,
+               (a.zone_max_y_m - a.zone_min_y_m) * scale);
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(toX(a.width_m), toY(a.zone_min_y_m));
+  ctx.lineTo(toX(a.width_m), toY(a.zone_max_y_m));
+  ctx.stroke();
+
+  // Planned path polyline
+  if (s.path && s.path.length > 1) {
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(toX(s.path[0][0]), toY(s.path[0][1]));
+    for (let i = 1; i < s.path.length; i++) {
+      ctx.lineTo(toX(s.path[i][0]), toY(s.path[i][1]));
+    }
+    ctx.stroke();
+  }
+
+  // Target pose marker
+  if (s.target_pose && (s.target_pose.x || s.target_pose.y)) {
+    const tx = toX(s.target_pose.x), ty = toY(s.target_pose.y);
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(tx - 6, ty); ctx.lineTo(tx + 6, ty);
+    ctx.moveTo(tx, ty - 6); ctx.lineTo(tx, ty + 6);
+    ctx.stroke();
+  }
+
+  // Cubes from overhead camera
+  (s.cubes || []).forEach(c => {
+    const cx = toX(c.x), cy = toY(c.y);
+    ctx.fillStyle = cubeColors[c.color] || '#cbd5e1';
+    ctx.fillRect(cx - 5, cy - 5, 10, 10);
+    if (c.id === s.target_cube_id) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(cx - 7, cy - 7, 14, 14);
+    }
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '10px monospace';
+    ctx.fillText('#' + c.id, cx + 7, cy + 3);
+  });
+
+  // Draw robot helper (position + heading arrow)
+  function drawBot(p, color, label) {
+    if (!p) return;
+    const rx = toX(p.x), ry = toY(p.y);
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(rx, ry, 11, 0, Math.PI * 2);
+    ctx.stroke();
+    const ax = rx + Math.cos(p.theta_rad) * 18;
+    const ay = ry - Math.sin(p.theta_rad) * 18;
+    ctx.beginPath();
+    ctx.moveTo(rx, ry);
+    ctx.lineTo(ax, ay);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(ax, ay, 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '10px sans-serif';
+    ctx.fillText(label, rx - 14, ry - 14);
+  }
+  drawBot(s.peer_pose, '#a855f7', 'peer');
+  drawBot(s.own_pose, '#22c55e', s.robot_name);
+}
+
+function renderCubesList(cubes, targetId) {
+  const el = document.getElementById('cubesList');
+  document.getElementById('cubeCount').textContent = (cubes ? cubes.length : 0) + ' cubes';
+  if (!cubes || !cubes.length) {
+    el.textContent = 'No cubes received from camera.';
+    return;
+  }
+  el.innerHTML = cubes.map(c => {
+    const col = cubeColors[c.color] || '#cbd5e1';
+    const star = c.id === targetId ? ' *' : '';
+    return '<div class="cube-row">'
+      + '<span><i class="dot" style="background:' + col + '"></i>#' + c.id
+      + ' ' + c.color + star + '</span>'
+      + '<span>(' + c.x.toFixed(2) + ' m, ' + c.y.toFixed(2) + ' m)</span></div>';
+  }).join('');
+}
+
 setInterval(async () => {
   try {
     const r = await fetch('/api/status');
@@ -140,9 +302,19 @@ setInterval(async () => {
     document.getElementById('halMode').textContent = s.hal_mode;
     document.getElementById('fsmState').textContent = s.fsm_state;
     document.getElementById('lineVal').textContent = s.line_detected ? 'BLACK' : 'white';
+    document.getElementById('angleVal').textContent = s.angle_text || '-';
+    const arrow = document.getElementById('angleArrow');
+    if (s.own_pose) {
+      arrow.style.transform = 'rotate(' + (-s.own_pose.theta_deg) + 'deg)';
+      arrow.style.opacity = '1';
+    } else {
+      arrow.style.opacity = '0.3';
+    }
     document.getElementById('poseVal').textContent = s.pose_text;
     document.getElementById('camAge').textContent = s.camera_age_text;
     document.getElementById('cubeId').textContent = String(s.target_cube_id);
+    drawArena(s);
+    renderCubesList(s.cubes, s.target_cube_id);
   } catch (e) {}
 }, 250);
 </script>
@@ -152,7 +324,7 @@ setInterval(async () => {
 
 
 class CollectorWebServer:
-    """Runs a background HTTP server for manual teleop and live status monitoring."""
+    """Runs a background HTTP server for manual teleop and live arena monitoring."""
 
     def __init__(
         self,

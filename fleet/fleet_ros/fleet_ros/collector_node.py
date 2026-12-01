@@ -1,9 +1,12 @@
 """Thin ROS 2 node running onboard each collector Raspberry Pi 5 (Phineas / Ferb)."""
 
+import math
 import time
 
 import rclpy
 from fleet_core.constants import (
+    ARENA_HEIGHT_M,
+    ARENA_WIDTH_M,
     CONTROL_RATE_HZ,
     DEFAULT_BATTERY_V,
     DEFAULT_FL_CHANNELS,
@@ -40,6 +43,9 @@ from fleet_core.constants import (
     ZONE_CALL_TIMEOUT_S,
     ZONE_HEARTBEAT_TIMEOUT_S,
     ZONE_LEASE_RENEW_S,
+    ZONE_MAX_X_M,
+    ZONE_MAX_Y_M,
+    ZONE_MIN_Y_M,
     CubeColor,
     MotorDriverType,
     RobotName,
@@ -645,17 +651,58 @@ class CollectorNode(Node):
         self._hal.stop(time.monotonic())
 
     def _web_status_payload(self) -> dict[str, object]:
-        """Builds JSON status telemetry for the browser controller."""
+        """Builds JSON status, pose/angle, path, and cube coordinates for the web UI."""
         now_s = time.monotonic()
         status = self._hal.status(now_s)
         pose = self._world_model.own_pose(now_s)
+        peer = self._world_model.peer_pose(now_s)
         age_s = self._world_model.world_age_s(now_s)
+        cubes = self._world_model.all_cubes(now_s)
+
         pose_text = (
             f"({pose.x_m:.2f}, {pose.y_m:.2f}, {pose.theta_rad:.2f})"
             if pose is not None
             else "no camera"
         )
+        angle_text = (
+            f"{math.degrees(pose.theta_rad):.1f} deg ({pose.theta_rad:.2f} rad)"
+            if pose is not None
+            else "no camera"
+        )
         age_text = f"{age_s:.2f} s" if age_s is not None else "none"
+        own_pose_dict = (
+            {
+                "x": round(pose.x_m, 3),
+                "y": round(pose.y_m, 3),
+                "theta_rad": round(pose.theta_rad, 3),
+                "theta_deg": round(math.degrees(pose.theta_rad), 1),
+            }
+            if pose is not None
+            else None
+        )
+        peer_pose_dict = (
+            {
+                "x": round(peer.x_m, 3),
+                "y": round(peer.y_m, 3),
+                "theta_rad": round(peer.theta_rad, 3),
+            }
+            if peer is not None
+            else None
+        )
+        path_points = (
+            [[round(px, 3), round(py, 3)] for px, py in self._latest_plan.path]
+            if self._latest_plan is not None
+            else []
+        )
+        target_pose_dict = (
+            {
+                "x": round(self._latest_plan.target_pose.x_m, 3),
+                "y": round(self._latest_plan.target_pose.y_m, 3),
+                "theta_rad": round(self._latest_plan.target_pose.theta_rad, 3),
+            }
+            if self._latest_plan is not None
+            else None
+        )
         return {
             "robot_name": self._robot_name,
             "auto_enabled": self._manual.auto_enabled,
@@ -663,8 +710,29 @@ class CollectorNode(Node):
             "fsm_state": self._fsm.state.value,
             "line_detected": status.line_detected,
             "pose_text": pose_text,
+            "angle_text": angle_text,
             "camera_age_text": age_text,
             "target_cube_id": self._fsm.target_cube_id or 0,
+            "own_pose": own_pose_dict,
+            "peer_pose": peer_pose_dict,
+            "path": path_points,
+            "target_pose": target_pose_dict,
+            "cubes": [
+                {
+                    "id": cube.cube_id,
+                    "color": cube.color.value,
+                    "x": round(cube.x_m, 3),
+                    "y": round(cube.y_m, 3),
+                }
+                for cube in cubes
+            ],
+            "arena": {
+                "width_m": ARENA_WIDTH_M,
+                "height_m": ARENA_HEIGHT_M,
+                "zone_max_x_m": ZONE_MAX_X_M,
+                "zone_min_y_m": ZONE_MIN_Y_M,
+                "zone_max_y_m": ZONE_MAX_Y_M,
+            },
         }
 
     def shutdown_hal(self) -> None:
