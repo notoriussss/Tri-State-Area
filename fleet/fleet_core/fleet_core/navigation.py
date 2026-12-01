@@ -6,8 +6,11 @@ from dataclasses import dataclass
 from fleet_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
+    BORDER_PICKUP_MARGIN_M,
     BORDER_SWEEP_ANGLE_STEPS,
     DEFAULT_APPROACH_OFFSET_M,
+    DEFAULT_BORDER_APPROACH_OFFSET_M,
+    DEFAULT_BORDER_SCOOP_LATERAL_M,
     DEFAULT_BORDER_SWEEP_INWARD_M,
     DEFAULT_BREAK_FRACTIONS,
     DEFAULT_BREAK_OFFSETS_M,
@@ -23,7 +26,10 @@ from fleet_core.constants import (
     ZONE_MIN_Y_M,
     PushMode,
 )
-from fleet_core.math_utils import wrap_angle
+from fleet_core.math_utils import (
+    clamp,
+    wrap_angle,
+)
 from fleet_core.types import Pose2D
 
 Point2D = tuple[float, float]
@@ -40,9 +46,11 @@ class NavigationConfig:
     """
 
     border_margin_m: float = VIRTUAL_BORDER_MARGIN_M
+    border_pickup_margin_m: float = BORDER_PICKUP_MARGIN_M
     red_transit_radius_m: float = RED_TRANSIT_RADIUS_M
     corridor_half_width_m: float = DEFAULT_CORRIDOR_HALF_WIDTH_M
     approach_offset_m: float = DEFAULT_APPROACH_OFFSET_M
+    border_approach_offset_m: float = DEFAULT_BORDER_APPROACH_OFFSET_M
     break_offsets_m: tuple[float, ...] = DEFAULT_BREAK_OFFSETS_M
     break_fractions: tuple[float, ...] = DEFAULT_BREAK_FRACTIONS
     border_sweep_inward_m: float = DEFAULT_BORDER_SWEEP_INWARD_M
@@ -352,12 +360,48 @@ def _plan_border_sweep(
     red_obstacles: tuple[CircularObstacle, ...],
     config: NavigationConfig,
 ) -> PushPlan:
-    """Computes a cube-aligned two-stage push whose approach stays inside border_margin_m.
+    """Computes an inward border sweep even when approach nears the black tape."""
+    exact_plan = _find_border_sweep_candidate(
+        cube_xy,
+        goal_xy,
+        red_positions,
+        red_obstacles=red_obstacles,
+        config=config,
+        clamp_approach=False,
+    )
+    if exact_plan is not None:
+        return exact_plan
 
-    Skips cubes glued to the border by returning PushMode.UNREACHABLE when no
-    straight approach behind the cube fits inside the safe camera margin.
-    """
+    clamped_plan = _find_border_sweep_candidate(
+        cube_xy,
+        goal_xy,
+        red_positions,
+        red_obstacles=red_obstacles,
+        config=config,
+        clamp_approach=True,
+    )
+    if clamped_plan is not None:
+        return clamped_plan
+
+    return PushPlan(
+        mode=PushMode.UNREACHABLE,
+        approach_pose=None,
+        waypoints=(),
+    )
+
+
+def _find_border_sweep_candidate(
+    cube_xy: Point2D,
+    goal_xy: Point2D,
+    red_positions: tuple[Point2D, ...],
+    *,
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+    clamp_approach: bool,
+) -> PushPlan | None:
+    """Finds the best inward sweep candidate with optional border-clamped approach."""
     cx, cy = cube_xy
+    pickup_margin = config.border_pickup_margin_m
     best_plan: PushPlan | None = None
     best_cost = math.inf
 
@@ -367,17 +411,30 @@ def _plan_border_sweep(
             cx + config.border_sweep_inward_m * math.cos(angle_rad),
             cy + config.border_sweep_inward_m * math.sin(angle_rad),
         )
-        approach = compute_approach_pose(
+        raw_approach = compute_approach_pose(
             cube_xy,
             stage1_goal,
-            offset_m=config.approach_offset_m,
+            offset_m=config.border_approach_offset_m,
         )
+        approach = (
+            _clamp_border_approach(
+                raw_approach,
+                cube_xy,
+                stage1_goal=stage1_goal,
+                pickup_margin_m=pickup_margin,
+            )
+            if clamp_approach
+            else raw_approach
+        )
+        if approach is None:
+            continue
+
         approach_xy = (
             approach.x_m,
             approach.y_m,
         )
         is_valid = (
-            is_inside_virtual_margin(approach_xy, margin_m=config.border_margin_m)
+            is_inside_virtual_margin(approach_xy, margin_m=pickup_margin)
             and is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
             and is_point_clear_of_obstacles(approach_xy, red_obstacles)
             and is_corridor_clear(
@@ -405,13 +462,43 @@ def _plan_border_sweep(
                 ),
             )
 
-    if best_plan is not None:
-        return best_plan
+    return best_plan
 
-    return PushPlan(
-        mode=PushMode.UNREACHABLE,
-        approach_pose=None,
-        waypoints=(),
+
+def _clamp_border_approach(
+    approach: Pose2D,
+    cube_xy: Point2D,
+    *,
+    stage1_goal: Point2D,
+    pickup_margin_m: float,
+) -> Pose2D | None:
+    """Clamps a border approach inside pickup_margin_m if cube stays within scoop."""
+    clamped_x = clamp(
+        approach.x_m,
+        pickup_margin_m,
+        ARENA_WIDTH_M - pickup_margin_m,
+    )
+    clamped_y = clamp(
+        approach.y_m,
+        pickup_margin_m,
+        ARENA_HEIGHT_M - pickup_margin_m,
+    )
+    dx = cube_xy[0] - clamped_x
+    dy = cube_xy[1] - clamped_y
+    heading = wrap_angle(
+        math.atan2(
+            stage1_goal[1] - clamped_y,
+            stage1_goal[0] - clamped_x,
+        )
+    )
+    lateral_m = abs(-math.sin(heading) * dx + math.cos(heading) * dy)
+    if lateral_m > DEFAULT_BORDER_SCOOP_LATERAL_M:
+        return None
+
+    return Pose2D(
+        x_m=clamped_x,
+        y_m=clamped_y,
+        theta_rad=heading,
     )
 
 

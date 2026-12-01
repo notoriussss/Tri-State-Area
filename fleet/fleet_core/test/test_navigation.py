@@ -90,16 +90,18 @@ def test_should_select_border_sweep_when_direct_approach_falls_outside_margin() 
     assert lateral_m == pytest.approx(0.0, abs=1e-6)
 
 
-def test_should_skip_border_cube_when_no_approach_fits_inside_safe_margin() -> None:
+def test_should_plan_border_sweep_with_pickup_margin_when_cube_near_black_tape() -> None:
     goal_xy = (0.85, 0.25)
 
     bottom_tape_plan = plan_push((0.60, 0.01), goal_xy, red_positions=())
     top_border_plan = plan_push((0.44, 0.67), goal_xy, red_positions=())
 
-    assert bottom_tape_plan.mode == PushMode.UNREACHABLE
-    assert bottom_tape_plan.approach_pose is None
-    assert top_border_plan.mode == PushMode.UNREACHABLE
-    assert top_border_plan.approach_pose is None
+    assert bottom_tape_plan.mode == PushMode.BORDER_SWEEP
+    assert bottom_tape_plan.approach_pose is not None
+    assert bottom_tape_plan.approach_pose.y_m >= NavigationConfig().border_pickup_margin_m
+    assert top_border_plan.mode == PushMode.BORDER_SWEEP
+    assert top_border_plan.approach_pose is not None
+    assert top_border_plan.approach_pose.y_m <= 0.70 - NavigationConfig().border_pickup_margin_m
 
 
 def test_should_differentiate_d7_radii_when_red_cube_is_14cm_from_approach() -> None:

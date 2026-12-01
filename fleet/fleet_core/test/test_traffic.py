@@ -110,9 +110,9 @@ def test_should_wait_instead_of_sidestep_when_red_cube_blocks_starboard() -> Non
 def test_should_reverse_after_deadlock_timeout_on_ferb_before_phineas() -> None:
     ferb_coord = TrafficCoordinator(TrafficConfig(robot_name=RobotName.FERB.value))
     phineas_coord = TrafficCoordinator(TrafficConfig(robot_name=RobotName.PHINEAS.value))
-    own = Pose2D(x_m=0.50, y_m=0.20, theta_rad=0.0)
-    peer = Pose2D(x_m=0.72, y_m=0.20, theta_rad=math.pi)
-    # Starboard (-y) hits bottom border margin (y = 0.02 < 0.11).
+    own = Pose2D(x_m=0.50, y_m=0.14, theta_rad=0.0)
+    peer = Pose2D(x_m=0.72, y_m=0.14, theta_rad=math.pi)
+    # Starboard (-y) hits bottom border margin (y = 0.05 < 0.10).
 
     ferb_t0 = ferb_coord.evaluate(
         own,

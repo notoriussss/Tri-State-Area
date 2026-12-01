@@ -399,8 +399,8 @@ def test_should_push_straight_with_zero_wz_when_aligned_with_delivery_slot() -> 
     _update_scene(
         model,
         now_s=1.5,
-        robot_pose=Pose2D(0.73, lane_y, 0.0),
-        cubes=(CubeObservation(10, CubeColor.BLUE, 0.85, lane_y, 0.95),),
+        robot_pose=Pose2D(0.73, 0.36, 0.0),
+        cubes=(CubeObservation(10, CubeColor.BLUE, 0.85, 0.36, 0.95),),
     )
     fsm.step(
         model,
@@ -684,11 +684,11 @@ def test_should_deliver_when_cube_is_occluded_or_behind_scoop_and_robot_reaches_
         ),
     )
 
-    # 4) Robot reaches push_end_x (1.12 m) -> LEAVE with delivered_ok=True
+    # 4) Robot reaches push_end_x (> 1.160 m) -> LEAVE with delivered_ok=True
     _update_scene(
         model,
         now_s=4.0,
-        robot_pose=Pose2D(1.12, 0.35, 0.0),
+        robot_pose=Pose2D(1.162, 0.35, 0.0),
         cubes=(),
         robot_name=RobotName.FERB.value,
     )
@@ -1147,3 +1147,82 @@ def test_should_report_pose_lost_after_3s_and_resume_cleanly_when_pose_returns()
     assert lost_dur >= 3.0
     assert out_resumed.state == PlannerState.GO_TO_APPROACH
     assert fsm.is_pose_lost(5.2) is False
+
+
+def test_should_not_abort_or_stop_at_zone_mouth_when_slightly_off_notch_or_guard_stop() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    lane_y = DEFAULT_PRE_ZONE_LOWER_Y_M
+    slot_xy = (1.205, 0.355)
+
+    # 1) Reach pre-zone and enter DELIVER
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.36, lane_y, 0.0),
+        cubes=(CubeObservation(90, CubeColor.YELLOW, 0.50, lane_y, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+    _update_scene(
+        model,
+        now_s=2.0,
+        robot_pose=Pose2D(0.75, 0.26, 0.0),
+        cubes=(CubeObservation(90, CubeColor.YELLOW, 0.87, 0.26, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(
+        model,
+        CycleInputs(
+            now_s=2.0,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=False,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    # 2) Crossing x=1.05 at y=0.26 (< ZONE_MIN_Y_M=0.27) WITH spurious RED_CUBE STOP keeps pushing!
+    model.update_world(
+        WorldSnapshot(
+            received_at_s=3.0,
+            cubes=(CubeObservation(90, CubeColor.YELLOW, 1.15, 0.29, 0.95),),
+            robots=(RobotObservation(RobotName.FERB.value, 1.05, 0.26, 0.10, 0.95),),
+        )
+    )
+    model.update_sensors(
+        VirtualSensorsSnapshot(
+            received_at_s=3.0,
+            robot_distance_m=-1.0,
+            robots_in_zone=(),
+            per_robot={},
+            per_robot_obstacles={
+                RobotName.FERB.value: RobotObstacles(
+                    name=RobotName.FERB.value,
+                    sectors_m=(0.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5),
+                    level=ObstacleLevel.STOP,
+                    time_to_collision_s=0.0,
+                    nearest_kind=ObstacleKind.RED_CUBE.value,
+                    nearest_dist_m=0.0,
+                    nearest_bearing_rad=0.0,
+                ),
+            },
+        )
+    )
+    out_pushing = fsm.step(
+        model,
+        CycleInputs(
+            now_s=3.0,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=True,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    assert out_pushing.state == PlannerState.DELIVER
+    assert out_pushing.cmd.vx_mps > 0.0
+    assert out_pushing.want_zone is True

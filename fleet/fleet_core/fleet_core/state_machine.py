@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from fleet_core.constants import (
     ARENA_CENTER_X_M,
     ARENA_CENTER_Y_M,
+    ARENA_HEIGHT_M,
     DEFAULT_CUBE_REID_RADIUS_M,
     DEFAULT_DELIVER_CUBE_DEPTH_M,
     DEFAULT_DELIVER_CURVE_MAX_RAD,
@@ -18,6 +19,7 @@ from fleet_core.constants import (
     DEFAULT_DELIVER_SCOOP_MAX_AHEAD_M,
     DEFAULT_DELIVER_SCOOP_MAX_LATERAL_M,
     DEFAULT_DELIVER_SCOOP_REACH_M,
+    DEFAULT_DELIVER_SIDE_WALL_MARGIN_M,
     DEFAULT_DELIVER_SLOT_X_M,
     DEFAULT_DELIVER_SLOT_Y_M,
     DEFAULT_DELIVER_STRAIGHT_TOL_RAD,
@@ -38,6 +40,7 @@ from fleet_core.constants import (
     DEFAULT_SCOOP_MAX_LATERAL_M,
     DEFAULT_SCOOP_MIN_AHEAD_M,
     DEFAULT_STAGE_ARRIVAL_M,
+    DELIVER_REALIGN_MARGIN_M,
     OBSTACLE_HAZARD_CONE_RAD,
     POINT_EPSILON_M,
     POSE_LOST_REPORT_S,
@@ -121,6 +124,8 @@ class StateMachineConfig:
     obstacle_retreat_speed_mps: float = DEFAULT_OBSTACLE_RETREAT_SPEED_MPS
     pose_lost_report_s: float = POSE_LOST_REPORT_S
     deliver_realign_rad: float = DEFAULT_DELIVER_REALIGN_RAD
+    deliver_realign_margin_m: float = DELIVER_REALIGN_MARGIN_M
+    deliver_side_wall_margin_m: float = DEFAULT_DELIVER_SIDE_WALL_MARGIN_M
     deliver_curve_max_rad: float = DEFAULT_DELIVER_CURVE_MAX_RAD
     deliver_straight_tol_rad: float = DEFAULT_DELIVER_STRAIGHT_TOL_RAD
     deliver_push_speed_mps: float = DEFAULT_DELIVER_PUSH_SPEED_MPS
@@ -492,6 +497,18 @@ class CollectorStateMachine:
             return output
 
         obstacles = world_model.own_obstacles(now_s)
+        if output.state == PlannerState.DELIVER and obstacles is not None:
+            if obstacles.level == ObstacleLevel.STOP:
+                obstacles = RobotObstacles(
+                    name=obstacles.name,
+                    sectors_m=obstacles.sectors_m,
+                    level=ObstacleLevel.SLOW,
+                    time_to_collision_s=obstacles.time_to_collision_s,
+                    nearest_kind=obstacles.nearest_kind,
+                    nearest_dist_m=obstacles.nearest_dist_m,
+                    nearest_bearing_rad=obstacles.nearest_bearing_rad,
+                )
+
         guarded_cmd = apply_obstacle_guard(
             output.cmd,
             obstacles,
@@ -773,9 +790,14 @@ class CollectorStateMachine:
             cube,
             stage_goal,
         )
+        approach_margin = (
+            self._config.navigation.border_pickup_margin_m
+            if self._is_border_sweep_stage0()
+            else self._config.navigation.border_margin_m
+        )
         if not is_inside_virtual_margin(
             (approach_pose.x_m, approach_pose.y_m),
-            margin_m=self._config.navigation.border_margin_m,
+            margin_m=approach_margin,
         ):
             self._push_plan = None
             stage_goal = self._active_stage_goal(
@@ -791,9 +813,14 @@ class CollectorStateMachine:
                 cube,
                 stage_goal,
             )
+            retry_margin = (
+                self._config.navigation.border_pickup_margin_m
+                if self._is_border_sweep_stage0()
+                else self._config.navigation.border_margin_m
+            )
             if not is_inside_virtual_margin(
                 (approach_pose.x_m, approach_pose.y_m),
-                margin_m=self._config.navigation.border_margin_m,
+                margin_m=retry_margin,
             ):
                 self._excluded_ids.add(cube.cube_id)
                 return self._reset_to_idle(inputs.now_s)
@@ -997,12 +1024,18 @@ class CollectorStateMachine:
         )
 
     def _is_deliver_point_safe(self, point_xy: Point2D) -> bool:
-        """Returns True when point_xy stays inside the 0.15 m margin or zone notch."""
+        """Returns True when point_xy stays inside realignment border margin or zone."""
         return is_inside_virtual_margin(
             point_xy,
-            margin_m=self._config.navigation.border_margin_m,
+            margin_m=self._config.deliver_realign_margin_m,
             allow_zone_entry=True,
         )
+
+    def _is_deliver_corridor_safe(self, own_pose: Pose2D) -> bool:
+        """Returns True while pushing toward the open delivery slot without wall collision."""
+        min_y = self._config.deliver_side_wall_margin_m
+        max_y = ARENA_HEIGHT_M - self._config.deliver_side_wall_margin_m
+        return own_pose.x_m < ZONE_MAX_X_M and min_y <= own_pose.y_m <= max_y
 
     def _is_cube_deep_in_zone(self, cube: CubeObservation) -> bool:
         """Returns True when the observed cube sits past the green line, not on the border."""
@@ -1199,7 +1232,7 @@ class CollectorStateMachine:
         if self._deliver_backoff_start is None:
             self._deliver_backoff_start = own_pose
 
-        if not self._is_deliver_point_safe((own_pose.x_m, own_pose.y_m)):
+        if not self._is_deliver_corridor_safe(own_pose):
             return self._abort_deliver_to_leave(
                 own_pose,
                 world_model,
@@ -1332,7 +1365,7 @@ class CollectorStateMachine:
                 delivered_ok=self._deliver_had_cube_in_scoop,
             )
 
-        if not self._is_deliver_point_safe((own_pose.x_m, own_pose.y_m)):
+        if not self._is_deliver_corridor_safe(own_pose):
             return self._abort_deliver_to_leave(
                 own_pose,
                 world_model,
@@ -1695,12 +1728,37 @@ class CollectorStateMachine:
         )
         return self._push_plan.waypoints[clamped_idx]
 
+    def _is_border_sweep_stage0(self) -> bool:
+        """Returns True during the initial inward sweep stage of a border pickup."""
+        return (
+            self._push_plan is not None
+            and self._push_plan.mode == PushMode.BORDER_SWEEP
+            and self._stage_idx == 0
+            and self._push_plan.approach_pose is not None
+        )
+
     def _active_approach_pose(
         self,
         cube: CubeObservation,
         stage_goal: Point2D,
     ) -> Pose2D:
-        """Recomputes the cube-aligned approach pose from the live cube position."""
+        """Recomputes the cube-aligned approach pose or preserves clamped border sweep."""
+        if self._is_border_sweep_stage0() and self._push_plan is not None:
+            sweep_pose = self._push_plan.approach_pose
+            if sweep_pose is not None:
+                direct = compute_approach_pose(
+                    (cube.x_m, cube.y_m),
+                    stage_goal,
+                    offset_m=self._config.navigation.border_approach_offset_m,
+                )
+                if is_inside_virtual_margin(
+                    (direct.x_m, direct.y_m),
+                    margin_m=self._config.navigation.border_pickup_margin_m,
+                ):
+                    return direct
+
+                return sweep_pose
+
         return compute_approach_pose(
             (cube.x_m, cube.y_m),
             stage_goal,
