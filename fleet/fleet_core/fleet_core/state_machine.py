@@ -6,14 +6,21 @@ from dataclasses import dataclass, field
 from fleet_core.constants import (
     ARENA_CENTER_X_M,
     ARENA_CENTER_Y_M,
+    DEFAULT_CUBE_REID_RADIUS_M,
+    DEFAULT_DELIVER_MAX_ANGULAR_RADPS,
+    DEFAULT_DELIVER_PUSH_SPEED_MPS,
+    DEFAULT_DELIVER_REALIGN_RAD,
+    DEFAULT_DELIVER_SCOOP_MAX_LATERAL_M,
     DEFAULT_DELIVER_SLOT_X_M,
     DEFAULT_DELIVER_SLOT_Y_M,
+    DEFAULT_DELIVER_STRAIGHT_TOL_RAD,
     DEFAULT_LEAVE_CLEAR_X_M,
     DEFAULT_LEAVE_SPEED_MPS,
     DEFAULT_LINE_ESCAPE_SPEED_MPS,
     DEFAULT_MAX_RECOVER_RETRIES,
     DEFAULT_PRE_ZONE_TOLERANCE_M,
     DEFAULT_RECOVER_BACKUP_M,
+    DEFAULT_SCOOP_LOST_TIMEOUT_S,
     DEFAULT_SCOOP_MAX_AHEAD_M,
     DEFAULT_SCOOP_MAX_LATERAL_M,
     DEFAULT_SCOOP_MIN_AHEAD_M,
@@ -22,6 +29,7 @@ from fleet_core.constants import (
     PRE_ZONE_X_M,
     ZONE_MAX_X_M,
     CubeColor,
+    DeliverPhase,
     PlannerState,
     PushMode,
     VirtualSensorEvent,
@@ -30,8 +38,12 @@ from fleet_core.controller import (
     ControllerConfig,
     PoseController,
     is_at_pose,
+    ramp_velocity,
 )
-from fleet_core.math_utils import wrap_angle
+from fleet_core.math_utils import (
+    clamp,
+    wrap_angle,
+)
 from fleet_core.mission import (
     MissionConfig,
     default_mission_config,
@@ -64,8 +76,15 @@ class StateMachineConfig:
     controller: ControllerConfig = field(default_factory=ControllerConfig)
     navigation: NavigationConfig = field(default_factory=NavigationConfig)
     scoop_max_lateral_m: float = DEFAULT_SCOOP_MAX_LATERAL_M
+    deliver_scoop_max_lateral_m: float = DEFAULT_DELIVER_SCOOP_MAX_LATERAL_M
     scoop_max_ahead_m: float = DEFAULT_SCOOP_MAX_AHEAD_M
     scoop_min_ahead_m: float = DEFAULT_SCOOP_MIN_AHEAD_M
+    scoop_lost_timeout_s: float = DEFAULT_SCOOP_LOST_TIMEOUT_S
+    cube_reid_radius_m: float = DEFAULT_CUBE_REID_RADIUS_M
+    deliver_realign_rad: float = DEFAULT_DELIVER_REALIGN_RAD
+    deliver_straight_tol_rad: float = DEFAULT_DELIVER_STRAIGHT_TOL_RAD
+    deliver_push_speed_mps: float = DEFAULT_DELIVER_PUSH_SPEED_MPS
+    deliver_max_angular_radps: float = DEFAULT_DELIVER_MAX_ANGULAR_RADPS
     recover_backup_m: float = DEFAULT_RECOVER_BACKUP_M
     max_recover_retries: int = DEFAULT_MAX_RECOVER_RETRIES
     stage_arrival_m: float = DEFAULT_STAGE_ARRIVAL_M
@@ -117,6 +136,7 @@ def is_cube_in_scoop(
     cube: CubeObservation,
     *,
     config: StateMachineConfig,
+    max_lateral_m: float | None = None,
 ) -> bool:
     """Returns True when the target cube stays aligned ahead of the robot scoop.
 
@@ -124,6 +144,7 @@ def is_cube_in_scoop(
         robot_pose: Current robot pose in arena coordinates.
         cube: Observed position of the pursued cube.
         config: Scoop tracking envelope thresholds.
+        max_lateral_m: Optional lateral bound override in meters.
 
     Returns:
         True if the cube is within longitudinal and lateral scoop bounds.
@@ -134,9 +155,10 @@ def is_cube_in_scoop(
     sin_theta = math.sin(robot_pose.theta_rad)
     ahead_m = cos_theta * dx + sin_theta * dy
     lateral_m = -sin_theta * dx + cos_theta * dy
+    lateral_limit_m = config.scoop_max_lateral_m if max_lateral_m is None else max_lateral_m
 
     is_ahead_ok = config.scoop_min_ahead_m <= ahead_m <= config.scoop_max_ahead_m
-    is_lateral_ok = abs(lateral_m) <= config.scoop_max_lateral_m
+    is_lateral_ok = abs(lateral_m) <= lateral_limit_m
     return is_ahead_ok and is_lateral_ok
 
 
@@ -194,8 +216,12 @@ class CollectorStateMachine:
         self._state: PlannerState = PlannerState.IDLE
         self._resume_state: PlannerState = PlannerState.IDLE
         self._target_cube_id: int | None = None
+        self._last_cube_xy: Point2D | None = None
         self._push_plan: PushPlan | None = None
         self._stage_idx: int = 0
+        self._deliver_phase: DeliverPhase = DeliverPhase.STRAIGHT_PUSH
+        self._deliver_backoff_start: Pose2D | None = None
+        self._scoop_lost_since_s: float | None = None
         self._recover_start_pose: Pose2D | None = None
         self._recover_retries: int = 0
         self._excluded_ids: set[int] = set()
@@ -213,6 +239,11 @@ class CollectorStateMachine:
     def target_cube_id(self) -> int | None:
         """Returns the currently pursued cube ID, or None."""
         return self._target_cube_id
+
+    @property
+    def deliver_phase(self) -> DeliverPhase:
+        """Returns the active sub-phase inside PlannerState.DELIVER."""
+        return self._deliver_phase
 
     def step(
         self,
@@ -378,8 +409,13 @@ class CollectorStateMachine:
             )
 
         self._target_cube_id = decision.target_cube.cube_id
+        self._last_cube_xy = (
+            decision.target_cube.x_m,
+            decision.target_cube.y_m,
+        )
         self._push_plan = decision.push_plan
         self._stage_idx = 0
+        self._scoop_lost_since_s = None
         self._recover_retries = 0
         self._delivered_ok = False
         self._state = PlannerState.GO_TO_APPROACH
@@ -417,8 +453,8 @@ class CollectorStateMachine:
         cmd = self._drive_transit(
             own_pose,
             park_pose,
-            world_model,
-            inputs,
+            world_model=world_model,
+            inputs=inputs,
         )
         return self._make_output(
             cmd=cmd,
@@ -452,6 +488,7 @@ class CollectorStateMachine:
             stage_goal,
         )
         if is_at_pose(own_pose, approach_pose, self._config.controller):
+            self._scoop_lost_since_s = None
             self._state = PlannerState.PUSH
             return self._step_push(
                 own_pose,
@@ -462,8 +499,8 @@ class CollectorStateMachine:
         cmd = self._drive_transit(
             own_pose,
             approach_pose,
-            world_model,
-            inputs,
+            world_model=world_model,
+            inputs=inputs,
         )
         return self._make_output(
             cmd=cmd,
@@ -481,17 +518,14 @@ class CollectorStateMachine:
             world_model,
             inputs.now_s,
         )
-        if cube is None:
-            return self._enter_recover(
+        if cube is None or not is_cube_in_scoop(own_pose, cube, config=self._config):
+            return self._handle_scoop_loss(
                 own_pose,
                 inputs.now_s,
+                want_zone=False,
             )
 
-        if not is_cube_in_scoop(own_pose, cube, config=self._config):
-            return self._enter_recover(
-                own_pose,
-                inputs.now_s,
-            )
+        self._scoop_lost_since_s = None
 
         stage_goal = self._active_stage_goal(
             cube,
@@ -570,7 +604,11 @@ class CollectorStateMachine:
         self._last_path = ((own_pose.x_m, own_pose.y_m),)
 
         if inputs.zone_ready and inputs.zone_granted:
-            self._state = PlannerState.DELIVER
+            self._enter_deliver(
+                own_pose,
+                cube,
+                inputs=inputs,
+            )
             return self._step_deliver(
                 own_pose,
                 world_model,
@@ -584,13 +622,51 @@ class CollectorStateMachine:
             want_zone=inputs.zone_ready,
         )
 
+    def _enter_deliver(
+        self,
+        own_pose: Pose2D,
+        cube: CubeObservation,
+        *,
+        inputs: CycleInputs,
+    ) -> None:
+        """Enters DELIVER, scheduling cube-free realignment if misaligned with slot."""
+        slot_x, slot_y = self._resolve_delivery_slot(inputs)
+        slot_heading = wrap_angle(
+            math.atan2(
+                slot_y - cube.y_m,
+                slot_x - cube.x_m,
+            )
+        )
+        heading_err_rad = abs(wrap_angle(slot_heading - own_pose.theta_rad))
+        self._scoop_lost_since_s = None
+        self._controller.reset()
+        self._last_cmd = ZERO_VELOCITY_CMD
+        if heading_err_rad > self._config.deliver_realign_rad:
+            self._deliver_phase = DeliverPhase.ALIGN_BACKOFF
+            self._deliver_backoff_start = own_pose
+        else:
+            self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+            self._deliver_backoff_start = None
+        self._state = PlannerState.DELIVER
+
+    def _resolve_delivery_slot(self, inputs: CycleInputs) -> Point2D:
+        """Returns the target delivery slot clamped to ZONE_MAX_X_M."""
+        raw_slot = inputs.delivery_slot_xy or self._config.default_delivery_slot
+        return (
+            min(
+                raw_slot[0],
+                ZONE_MAX_X_M,
+            ),
+            raw_slot[1],
+        )
+
     def _step_deliver(
         self,
         own_pose: Pose2D,
         world_model: WorldModel,
         inputs: CycleInputs,
     ) -> CycleOutput:
-        """Pushes the cube across the green line into a free slot respecting x_max."""
+        """Aligns without the cube if needed, then pushes straight into the slot."""
         cube = self._current_cube(
             world_model,
             inputs.now_s,
@@ -614,18 +690,131 @@ class CollectorStateMachine:
                 inputs,
             )
 
-        if not is_cube_in_scoop(own_pose, cube, config=self._config):
-            return self._enter_recover(
+        slot_xy = self._resolve_delivery_slot(inputs)
+        if self._deliver_phase == DeliverPhase.ALIGN_BACKOFF:
+            return self._step_deliver_backoff(
                 own_pose,
-                inputs.now_s,
+                inputs=inputs,
             )
 
-        raw_slot = inputs.delivery_slot_xy or self._config.default_delivery_slot
-        slot_x = min(
-            raw_slot[0],
-            ZONE_MAX_X_M,
+        if self._deliver_phase == DeliverPhase.ALIGN_APPROACH:
+            return self._step_deliver_approach(
+                own_pose,
+                cube,
+                slot_xy=slot_xy,
+                world_model=world_model,
+                inputs=inputs,
+            )
+
+        return self._step_deliver_straight_push(
+            own_pose,
+            cube,
+            slot_xy=slot_xy,
+            world_model=world_model,
+            inputs=inputs,
         )
-        slot_y = raw_slot[1]
+
+    def _step_deliver_backoff(
+        self,
+        own_pose: Pose2D,
+        *,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        """Backs straight away from the cube before rotating toward the slot."""
+        if self._deliver_backoff_start is None:
+            self._deliver_backoff_start = own_pose
+
+        backed_m = math.hypot(
+            own_pose.x_m - self._deliver_backoff_start.x_m,
+            own_pose.y_m - self._deliver_backoff_start.y_m,
+        )
+        if backed_m >= self._config.recover_backup_m:
+            self._deliver_backoff_start = None
+            self._controller.reset()
+            self._deliver_phase = DeliverPhase.ALIGN_APPROACH
+            return self._make_output(
+                cmd=ZERO_VELOCITY_CMD,
+                now_s=inputs.now_s,
+                want_zone=True,
+            )
+
+        reverse_cmd = VelocityCmd(
+            vx_mps=-self._config.leave_speed_mps,
+            vy_mps=0.0,
+            wz_radps=0.0,
+        )
+        self._last_target_pose = own_pose
+        self._last_path = ((own_pose.x_m, own_pose.y_m),)
+        return self._make_output(
+            cmd=reverse_cmd,
+            now_s=inputs.now_s,
+            want_zone=True,
+        )
+
+    def _step_deliver_approach(
+        self,
+        own_pose: Pose2D,
+        cube: CubeObservation,
+        *,
+        slot_xy: Point2D,
+        world_model: WorldModel,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        """Moves behind the cube along the slot heading without carrying it."""
+        approach_pose = compute_approach_pose(
+            (cube.x_m, cube.y_m),
+            slot_xy,
+            offset_m=self._config.navigation.approach_offset_m,
+        )
+        if is_at_pose(own_pose, approach_pose, self._config.controller):
+            self._scoop_lost_since_s = None
+            self._controller.reset()
+            self._last_cmd = ZERO_VELOCITY_CMD
+            self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+            return self._step_deliver_straight_push(
+                own_pose,
+                cube,
+                slot_xy=slot_xy,
+                world_model=world_model,
+                inputs=inputs,
+            )
+
+        cmd = self._drive_transit(
+            own_pose,
+            approach_pose,
+            world_model=world_model,
+            inputs=inputs,
+        )
+        return self._make_output(
+            cmd=cmd,
+            now_s=inputs.now_s,
+            want_zone=True,
+        )
+
+    def _step_deliver_straight_push(
+        self,
+        own_pose: Pose2D,
+        cube: CubeObservation,
+        *,
+        slot_xy: Point2D,
+        world_model: WorldModel,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        """Pushes the cube straight into the delivery slot with debounced scoop check."""
+        in_scoop = is_cube_in_scoop(
+            own_pose,
+            cube,
+            config=self._config,
+            max_lateral_m=self._config.deliver_scoop_max_lateral_m,
+        )
+        if not in_scoop:
+            return self._handle_scoop_loss(
+                own_pose,
+                inputs.now_s,
+                want_zone=True,
+            )
+
+        self._scoop_lost_since_s = None
         if own_pose.x_m >= ZONE_MAX_X_M:
             self._delivered_ok = False
             self._state = PlannerState.LEAVE
@@ -635,26 +824,41 @@ class CollectorStateMachine:
                 inputs,
             )
 
-        heading = wrap_angle(
+        slot_heading = wrap_angle(
             math.atan2(
-                slot_y - own_pose.y_m,
-                slot_x - own_pose.x_m,
+                slot_xy[1] - own_pose.y_m,
+                slot_xy[0] - own_pose.x_m,
             )
         )
-        target_pose = Pose2D(
-            x_m=slot_x,
-            y_m=slot_y,
-            theta_rad=heading,
+        heading_err_rad = wrap_angle(slot_heading - own_pose.theta_rad)
+        wz_radps = (
+            0.0
+            if abs(heading_err_rad) <= self._config.deliver_straight_tol_rad
+            else clamp(
+                self._config.controller.kp_angular * heading_err_rad,
+                -self._config.deliver_max_angular_radps,
+                self._config.deliver_max_angular_radps,
+            )
         )
-        self._last_target_pose = target_pose
+        desired_cmd = VelocityCmd(
+            vx_mps=self._config.deliver_push_speed_mps,
+            vy_mps=0.0,
+            wz_radps=wz_radps,
+        )
+        cmd = ramp_velocity(
+            self._last_cmd,
+            desired_cmd,
+            dt_s=inputs.dt_s,
+            config=self._config.controller,
+        )
+        self._last_target_pose = Pose2D(
+            x_m=slot_xy[0],
+            y_m=slot_xy[1],
+            theta_rad=slot_heading,
+        )
         self._last_path = (
             (own_pose.x_m, own_pose.y_m),
-            (slot_x, slot_y),
-        )
-        cmd = self._controller.step(
-            own_pose,
-            target_pose,
-            inputs.dt_s,
+            slot_xy,
         )
         return self._make_output(
             cmd=cmd,
@@ -682,7 +886,11 @@ class CollectorStateMachine:
                 self._config.mission.target_color if self._delivered_ok else None
             )
             self._target_cube_id = None
+            self._last_cube_xy = None
             self._push_plan = None
+            self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+            self._deliver_backoff_start = None
+            self._scoop_lost_since_s = None
             self._delivered_ok = False
             self._controller.reset()
             self._state = PlannerState.IDLE
@@ -751,6 +959,30 @@ class CollectorStateMachine:
             now_s=inputs.now_s,
         )
 
+    def _handle_scoop_loss(
+        self,
+        own_pose: Pose2D,
+        now_s: float,
+        *,
+        want_zone: bool,
+    ) -> CycleOutput:
+        """Debounces scoop-loss detection before transitioning to RECOVER."""
+        if self._scoop_lost_since_s is None:
+            self._scoop_lost_since_s = now_s
+
+        elapsed_s = now_s - self._scoop_lost_since_s
+        if elapsed_s >= self._config.scoop_lost_timeout_s:
+            return self._enter_recover(
+                own_pose,
+                now_s,
+            )
+
+        return self._make_output(
+            cmd=ZERO_VELOCITY_CMD,
+            now_s=now_s,
+            want_zone=want_zone,
+        )
+
     def _enter_recover(
         self,
         own_pose: Pose2D,
@@ -758,6 +990,9 @@ class CollectorStateMachine:
     ) -> CycleOutput:
         """Starts a recovery backup after a cube slips off the scoop."""
         self._controller.reset()
+        self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+        self._deliver_backoff_start = None
+        self._scoop_lost_since_s = None
         self._recover_start_pose = own_pose
         self._recover_retries += 1
         self._state = PlannerState.RECOVER
@@ -769,8 +1004,12 @@ class CollectorStateMachine:
     def _reset_to_idle(self, now_s: float) -> CycleOutput:
         """Clears the current target cube and returns to IDLE."""
         self._target_cube_id = None
+        self._last_cube_xy = None
         self._push_plan = None
         self._stage_idx = 0
+        self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+        self._deliver_backoff_start = None
+        self._scoop_lost_since_s = None
         self._recover_start_pose = None
         self._controller.reset()
         self._state = PlannerState.IDLE
@@ -784,14 +1023,59 @@ class CollectorStateMachine:
         world_model: WorldModel,
         now_s: float,
     ) -> CubeObservation | None:
-        """Looks up the currently pursued cube ID in WorldModel."""
+        """Looks up the pursued cube ID, falling back to nearest same-color re-ID."""
         if self._target_cube_id is None:
             return None
 
-        return world_model.cube_by_id(
+        cube = world_model.cube_by_id(
             self._target_cube_id,
             now_s,
         )
+        if cube is not None:
+            self._last_cube_xy = (
+                cube.x_m,
+                cube.y_m,
+            )
+            return cube
+
+        reidentified = self._find_reidentified_cube(
+            world_model,
+            now_s,
+        )
+        if reidentified is not None:
+            self._target_cube_id = reidentified.cube_id
+            self._last_cube_xy = (
+                reidentified.x_m,
+                reidentified.y_m,
+            )
+        return reidentified
+
+    def _find_reidentified_cube(
+        self,
+        world_model: WorldModel,
+        now_s: float,
+    ) -> CubeObservation | None:
+        """Finds the nearest same-color cube within cube_reid_radius_m of last position."""
+        if self._last_cube_xy is None:
+            return None
+
+        last_x, last_y = self._last_cube_xy
+        candidates = world_model.cubes_by_color(
+            self._config.mission.target_color,
+            now_s,
+        )
+        best_cube: CubeObservation | None = None
+        best_dist = self._config.cube_reid_radius_m
+        for candidate in candidates:
+            dist_m = math.hypot(
+                candidate.x_m - last_x,
+                candidate.y_m - last_y,
+            )
+            if dist_m <= best_dist:
+                best_dist = dist_m
+                best_cube = candidate
+
+        return best_cube
 
     def _active_stage_goal(
         self,
@@ -847,6 +1131,7 @@ class CollectorStateMachine:
         self,
         own_pose: Pose2D,
         goal_pose: Pose2D,
+        *,
         world_model: WorldModel,
         inputs: CycleInputs,
     ) -> VelocityCmd:

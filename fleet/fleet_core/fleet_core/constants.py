@@ -141,8 +141,10 @@ DEFAULT_KP_LINEAR: float = 1.2
 DEFAULT_KP_ANGULAR: float = 1.8
 DEFAULT_MAX_LINEAR_MPS: float = 0.16
 DEFAULT_MAX_ANGULAR_RADPS: float = 0.9
-DEFAULT_POS_DEADBAND_M: float = 0.02
-DEFAULT_ANGLE_DEADBAND_RAD: float = math.radians(5.0)
+DEFAULT_MIN_LINEAR_MPS: float = 0.075
+DEFAULT_MIN_ANGULAR_RADPS: float = 0.55
+DEFAULT_POS_DEADBAND_M: float = 0.03
+DEFAULT_ANGLE_DEADBAND_RAD: float = math.radians(8.0)
 DEFAULT_LINEAR_ACCEL_MPS2: float = 0.45
 DEFAULT_ANGULAR_ACCEL_RADPS2: float = 2.5
 
@@ -183,8 +185,15 @@ DEFAULT_PEER_CROSS_THRESHOLD_M: float = 0.22
 
 # Unified state machine, scoop tracking, and recovery constants
 DEFAULT_SCOOP_MAX_LATERAL_M: float = 0.08
+DEFAULT_DELIVER_SCOOP_MAX_LATERAL_M: float = 0.11
 DEFAULT_SCOOP_MAX_AHEAD_M: float = 0.22
 DEFAULT_SCOOP_MIN_AHEAD_M: float = 0.02
+DEFAULT_SCOOP_LOST_TIMEOUT_S: float = 0.35
+DEFAULT_CUBE_REID_RADIUS_M: float = 0.12
+DEFAULT_DELIVER_REALIGN_RAD: float = math.radians(20.0)
+DEFAULT_DELIVER_STRAIGHT_TOL_RAD: float = math.radians(10.0)
+DEFAULT_DELIVER_PUSH_SPEED_MPS: float = 0.12
+DEFAULT_DELIVER_MAX_ANGULAR_RADPS: float = 0.25
 DEFAULT_RECOVER_BACKUP_M: float = 0.12
 DEFAULT_MAX_RECOVER_RETRIES: int = 2
 DEFAULT_STAGE_ARRIVAL_M: float = 0.05
@@ -249,6 +258,14 @@ class PushMode(StrEnum):
     TWO_STAGE = "two_stage"
     BORDER_SWEEP = "border_sweep"
     UNREACHABLE = "unreachable"
+
+
+class DeliverPhase(StrEnum):
+    """Internal sub-phases of DELIVER so the robot never rotates sharply with a cube."""
+
+    STRAIGHT_PUSH = "straight_push"
+    ALIGN_BACKOFF = "align_backoff"
+    ALIGN_APPROACH = "align_approach"
 
 
 class CubeColor(StrEnum):

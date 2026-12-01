@@ -87,3 +87,17 @@ def test_should_reset_ramp_state_when_pose_controller_resets() -> None:
 
     assert second.vx_mps > first.vx_mps
     assert after_reset.vx_mps == pytest.approx(first.vx_mps)
+
+
+def test_should_enforce_minimum_breakaway_speeds_when_error_just_outside_deadband() -> None:
+    cfg = ControllerConfig()
+    current_pos = Pose2D(x_m=0.50, y_m=0.35, theta_rad=0.0)
+    target_pos = Pose2D(x_m=0.535, y_m=0.35, theta_rad=0.0)
+    current_ang = Pose2D(x_m=0.50, y_m=0.35, theta_rad=0.0)
+    target_ang = Pose2D(x_m=0.50, y_m=0.35, theta_rad=math.radians(9.0))
+
+    pos_cmd = compute_go_to_pose(current_pos, target_pos, cfg)
+    ang_cmd = compute_go_to_pose(current_ang, target_ang, cfg)
+
+    assert pos_cmd.vx_mps == pytest.approx(cfg.min_linear_mps)
+    assert ang_cmd.wz_radps == pytest.approx(cfg.min_angular_radps)

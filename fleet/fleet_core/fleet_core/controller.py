@@ -11,6 +11,8 @@ from fleet_core.constants import (
     DEFAULT_LINEAR_ACCEL_MPS2,
     DEFAULT_MAX_ANGULAR_RADPS,
     DEFAULT_MAX_LINEAR_MPS,
+    DEFAULT_MIN_ANGULAR_RADPS,
+    DEFAULT_MIN_LINEAR_MPS,
     DEFAULT_POS_DEADBAND_M,
 )
 from fleet_core.math_utils import (
@@ -32,6 +34,8 @@ class ControllerConfig:
     kp_angular: float = DEFAULT_KP_ANGULAR
     max_linear_mps: float = DEFAULT_MAX_LINEAR_MPS
     max_angular_radps: float = DEFAULT_MAX_ANGULAR_RADPS
+    min_linear_mps: float = DEFAULT_MIN_LINEAR_MPS
+    min_angular_radps: float = DEFAULT_MIN_ANGULAR_RADPS
     pos_deadband_m: float = DEFAULT_POS_DEADBAND_M
     angle_deadband_rad: float = DEFAULT_ANGLE_DEADBAND_RAD
     max_linear_accel_mps2: float = DEFAULT_LINEAR_ACCEL_MPS2
@@ -98,20 +102,28 @@ def compute_go_to_pose(
         sin_theta = math.sin(current.theta_rad)
         ex_body = cos_theta * dx_m + sin_theta * dy_m
         ey_body = -sin_theta * dx_m + cos_theta * dy_m
-        vx_mps, vy_mps = _saturate_linear(
+        vx_mps, vy_mps = _bound_linear(
             cfg.kp_linear * ex_body,
             cfg.kp_linear * ey_body,
-            cfg.max_linear_mps,
+            min_linear_mps=cfg.min_linear_mps,
+            max_linear_mps=cfg.max_linear_mps,
         )
 
     angle_err_rad = wrap_angle(target.theta_rad - current.theta_rad)
     wz_radps = 0.0
     if abs(angle_err_rad) > cfg.angle_deadband_rad:
-        wz_radps = clamp(
+        raw_wz = clamp(
             cfg.kp_angular * angle_err_rad,
             -cfg.max_angular_radps,
             cfg.max_angular_radps,
         )
+        if abs(raw_wz) < cfg.min_angular_radps:
+            wz_radps = math.copysign(
+                min(cfg.min_angular_radps, cfg.max_angular_radps),
+                angle_err_rad,
+            )
+        else:
+            wz_radps = raw_wz
 
     return VelocityCmd(
         vx_mps=vx_mps,
@@ -212,18 +224,31 @@ class PoseController:
         return ramped
 
 
-def _saturate_linear(
+def _bound_linear(
     vx_mps: float,
     vy_mps: float,
+    *,
+    min_linear_mps: float,
     max_linear_mps: float,
 ) -> tuple[float, float]:
-    """Scales (vx, vy) jointly so speed never exceeds max_linear_mps."""
+    """Scales (vx, vy) jointly to stay within [min_linear_mps, max_linear_mps]."""
     speed_mps = math.hypot(
         vx_mps,
         vy_mps,
     )
-    if speed_mps <= max_linear_mps or speed_mps == 0.0:
-        return vx_mps, vy_mps
+    if speed_mps == 0.0:
+        return 0.0, 0.0
 
-    scale = max_linear_mps / speed_mps
-    return vx_mps * scale, vy_mps * scale
+    effective_min = min(
+        min_linear_mps,
+        max_linear_mps,
+    )
+    if speed_mps > max_linear_mps:
+        scale = max_linear_mps / speed_mps
+        return vx_mps * scale, vy_mps * scale
+
+    if speed_mps < effective_min:
+        scale = effective_min / speed_mps
+        return vx_mps * scale, vy_mps * scale
+
+    return vx_mps, vy_mps
