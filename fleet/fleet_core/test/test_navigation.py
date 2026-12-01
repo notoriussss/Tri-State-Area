@@ -129,3 +129,34 @@ def test_should_detour_around_red_obstacle_when_planning_transit_waypoints() -> 
     detour = waypoints[0]
     assert math.hypot(detour[0] - 0.52, detour[1] - 0.35) >= RED_TRANSIT_RADIUS_M
     assert distance_point_to_segment((0.52, 0.35), start_xy, detour) >= RED_TRANSIT_RADIUS_M
+
+
+def test_should_plan_cubes_near_the_border_when_margin_is_default() -> None:
+    goal_xy = (0.85, 0.25)
+    near_cubes_xy = (
+        (0.60, 0.15),
+        (0.64, 0.58),
+        (0.14, 0.31),
+    )
+
+    for cube_xy in near_cubes_xy:
+        plan = plan_push(
+            cube_xy,
+            goal_xy,
+            (),
+        )
+
+        assert plan.mode != PushMode.UNREACHABLE
+        assert plan.approach_pose is not None
+
+
+def test_should_mark_cube_unreachable_when_it_is_closer_to_the_wall_than_the_robot_half_width() -> (
+    None
+):
+    plan = plan_push(
+        (0.60, 0.05),
+        (0.85, 0.25),
+        (),
+    )
+
+    assert plan.mode == PushMode.UNREACHABLE

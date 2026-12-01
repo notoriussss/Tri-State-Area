@@ -8,7 +8,12 @@ ARENA_WIDTH_M: float = 1.165
 ARENA_HEIGHT_M: float = 0.70
 ARENA_CENTER_X_M: float = ARENA_WIDTH_M / 2.0
 ARENA_CENTER_Y_M: float = ARENA_HEIGHT_M / 2.0
-VIRTUAL_BORDER_MARGIN_M: float = 0.15
+# Keep-out band along the black border for robot centres. 0.15 m discarded cubes that sit up to
+# 0.15 m from a wall (seen on the real arena: a cube at 0.15 m from the bottom wall and one at
+# 0.12 m from the top wall were skipped, so was any cube at 0.14 m from the left wall). A robot is
+# 0.161 m wide (half width 0.081 m), so 0.11 m keeps the body off the tape; the rear triangle stays
+# inside the camera image down to y = -0.03 m.
+VIRTUAL_BORDER_MARGIN_M: float = 0.11
 PRE_ZONE_X_M: float = 0.85
 ZONE_GREEN_LINE_X_M: float = 1.165
 ZONE_MAX_X_M: float = 1.28
