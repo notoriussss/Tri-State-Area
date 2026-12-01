@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass
 
-from overhead_core.constants import ROBOT_HOLD_S
+from overhead_core.constants import (
+    ROBOT_HOLD_MIN_CONFIDENCE,
+    ROBOT_HOLD_S,
+)
 from overhead_core.types import RobotPose
 
 
@@ -23,15 +26,18 @@ class RobotHoldFilter:
         expected_names: tuple[str, ...],
         *,
         hold_s: float = ROBOT_HOLD_S,
+        min_confidence: float = ROBOT_HOLD_MIN_CONFIDENCE,
     ) -> None:
         """Initializes the lost robot hold filter.
 
         Args:
             expected_names: Names of robots expected in the arena.
             hold_s: Maximum duration in seconds to hold an unseen robot pose.
+            min_confidence: Minimum confidence scale factor at the end of hold_s.
         """
         self._expected_names: tuple[str, ...] = tuple(dict.fromkeys(expected_names))
         self._hold_s = hold_s
+        self._min_confidence = max(0.0, min(1.0, min_confidence))
         self._last_seen_pose: dict[str, RobotPose] = {}
         self._last_seen_time_s: dict[str, float] = {}
 
@@ -53,7 +59,11 @@ class RobotHoldFilter:
             del self._last_seen_time_s[name]
             return None
 
-        decay_ratio = max(0.0, 1.0 - (held_age_s / self._hold_s))
+        age_ratio = min(1.0, held_age_s / self._hold_s)
+        decay_ratio = max(
+            self._min_confidence,
+            1.0 - (1.0 - self._min_confidence) * age_ratio,
+        )
         return RobotPose(
             name=last_pose.name,
             x=last_pose.x,

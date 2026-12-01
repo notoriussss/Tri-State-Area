@@ -3,6 +3,7 @@
 import math
 
 from overhead_core.constants import (
+    ROBOT_HOLD_MIN_CONFIDENCE,
     ROBOT_HOLD_S,
     RobotName,
 )
@@ -67,7 +68,7 @@ def test_should_pass_seen_robots_through_unchanged_when_all_expected_are_present
     assert result.is_all_seen is True
 
 
-def test_should_hold_missing_robot_with_half_confidence_when_at_half_hold_time() -> None:
+def test_should_hold_missing_robot_with_midpoint_confidence_when_at_half_hold_time() -> None:
     expected_names = (
         RobotName.PHINEAS.value,
         RobotName.FERB.value,
@@ -103,6 +104,7 @@ def test_should_hold_missing_robot_with_half_confidence_when_at_half_hold_time()
         now_s=1.0 + (ROBOT_HOLD_S / 2),
     )
 
+    expected_scale = (1.0 + ROBOT_HOLD_MIN_CONFIDENCE) / 2
     assert result.is_all_seen is False
     assert result.lost_names == (RobotName.PHINEAS.value,)
     assert len(result.poses) == 2
@@ -114,7 +116,7 @@ def test_should_hold_missing_robot_with_half_confidence_when_at_half_hold_time()
     assert held_phineas.theta == phineas_pose.theta
     assert math.isclose(
         held_phineas.confidence,
-        0.5 * phineas_pose.confidence,
+        expected_scale * phineas_pose.confidence,
     )
 
 
@@ -180,6 +182,7 @@ def test_should_reset_hold_state_when_lost_robot_reappears() -> None:
         now_s=1.25,
     )
 
+    expected_scale = (1.0 + ROBOT_HOLD_MIN_CONFIDENCE) / 2
     assert reappeared_result.poses == [reappeared_pose]
     assert reappeared_result.lost_names == ()
     assert reappeared_result.is_all_seen is True
@@ -189,7 +192,7 @@ def test_should_reset_hold_state_when_lost_robot_reappears() -> None:
     assert held_again_result.poses[0].x == reappeared_pose.x
     assert math.isclose(
         held_again_result.poses[0].confidence,
-        0.5 * reappeared_pose.confidence,
+        expected_scale * reappeared_pose.confidence,
     )
 
 
@@ -288,3 +291,51 @@ def test_should_report_all_seen_false_when_any_robot_is_lost() -> None:
     assert all_seen_result.is_all_seen is True
     assert held_result.is_all_seen is False
     assert dropped_result.is_all_seen is False
+
+
+def test_should_decay_confidence_linearly_to_min_confidence_and_drop_after_hold_s() -> None:
+    hold_filter = RobotHoldFilter((RobotName.PHINEAS.value,))
+    phineas_pose = _make_pose(
+        RobotName.PHINEAS.value,
+        confidence=1.0,
+    )
+
+    hold_filter.update(
+        {RobotName.PHINEAS.value: phineas_pose},
+        now_s=0.0,
+    )
+    at_start_result = hold_filter.update(
+        {},
+        now_s=0.0,
+    )
+    at_midpoint_result = hold_filter.update(
+        {},
+        now_s=0.4,
+    )
+    at_end_result = hold_filter.update(
+        {},
+        now_s=ROBOT_HOLD_S,
+    )
+    after_hold_result = hold_filter.update(
+        {},
+        now_s=ROBOT_HOLD_S + 0.05,
+    )
+
+    assert len(at_start_result.poses) == 1
+    assert math.isclose(
+        at_start_result.poses[0].confidence,
+        1.0,
+    )
+    assert len(at_midpoint_result.poses) == 1
+    assert math.isclose(
+        at_midpoint_result.poses[0].confidence,
+        0.775,
+    )
+    assert len(at_end_result.poses) == 1
+    assert math.isclose(
+        at_end_result.poses[0].confidence,
+        ROBOT_HOLD_MIN_CONFIDENCE,
+    )
+    assert after_hold_result.poses == []
+    assert after_hold_result.lost_names == (RobotName.PHINEAS.value,)
+    assert after_hold_result.is_all_seen is False

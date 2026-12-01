@@ -2,6 +2,10 @@
 
 import math
 
+from overhead_core.constants import (
+    CUBE_OCCLUDED_MIN_CONFIDENCE,
+    CubeColor,
+)
 from overhead_core.tracker import CubeTracker
 
 
@@ -92,3 +96,100 @@ def test_should_increment_ids_when_new_cubes_appear():
 
     assigned_ids = [t[0] for t in tracks]
     assert assigned_ids == [1, 2]
+
+
+def test_should_keep_id_when_cube_reappears_within_expanded_association_distance():
+    tracker = CubeTracker()
+    initial_dets = [(CubeColor.BLUE.value, 0.30, 0.30, 0.9)]
+    reappearing_dets = [(CubeColor.BLUE.value, 0.45, 0.30, 0.9)]
+
+    tracks_t0 = tracker.update(
+        initial_dets,
+        now_s=0.0,
+    )
+    tracks_t1 = tracker.update(
+        reappearing_dets,
+        now_s=0.8,
+    )
+
+    assert len(tracks_t1) == 1
+    assert tracks_t1[0][0] == tracks_t0[0][0]
+    assert math.isclose(
+        tracks_t1[0][2],
+        0.45,
+    )
+
+
+def test_should_assign_new_id_when_cube_reappears_beyond_max_assoc_distance():
+    tracker = CubeTracker()
+    initial_dets = [(CubeColor.BLUE.value, 0.30, 0.30, 0.9)]
+    far_dets = [(CubeColor.BLUE.value, 0.70, 0.30, 0.9)]
+
+    tracks_t0 = tracker.update(
+        initial_dets,
+        now_s=0.0,
+    )
+    tracks_t1 = tracker.update(
+        far_dets,
+        now_s=0.8,
+    )
+
+    assert len(tracks_t1) == 2
+    assert tracks_t1[0][0] == tracks_t0[0][0]
+    assert tracks_t1[1][0] == 2
+    assert math.isclose(
+        tracks_t1[1][2],
+        0.70,
+    )
+
+
+def test_should_survive_extended_grace_with_floored_confidence_when_near_occluder():
+    tracker = CubeTracker()
+    initial_dets = [(CubeColor.YELLOW.value, 0.50, 0.35, 0.9)]
+    reappearing_dets = [(CubeColor.YELLOW.value, 0.58, 0.35, 0.95)]
+    occluders = [(0.55, 0.35)]
+
+    tracks_t0 = tracker.update(
+        initial_dets,
+        now_s=0.0,
+        occluders=occluders,
+    )
+    tracks_t6 = tracker.update(
+        [],
+        now_s=6.0,
+        occluders=occluders,
+    )
+    tracks_reappeared = tracker.update(
+        reappearing_dets,
+        now_s=6.5,
+        occluders=occluders,
+    )
+
+    assert len(tracks_t6) == 1
+    assert tracks_t6[0][0] == tracks_t0[0][0]
+    assert tracks_t6[0][4] >= CUBE_OCCLUDED_MIN_CONFIDENCE
+    assert len(tracks_reappeared) == 1
+    assert tracks_reappeared[0][0] == tracks_t0[0][0]
+    assert math.isclose(
+        tracks_reappeared[0][2],
+        0.58,
+    )
+
+
+def test_should_drop_track_after_normal_grace_when_far_from_occluder():
+    tracker = CubeTracker()
+    initial_dets = [(CubeColor.YELLOW.value, 0.50, 0.35, 0.9)]
+    occluders = [(0.90, 0.35)]
+
+    tracker.update(
+        initial_dets,
+        now_s=0.0,
+        occluders=occluders,
+    )
+    tracks_t6 = tracker.update(
+        [],
+        now_s=6.0,
+        occluders=occluders,
+    )
+
+    assert len(tracks_t6) == 0

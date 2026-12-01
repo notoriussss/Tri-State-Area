@@ -1,6 +1,7 @@
 """Pure world-frame vision pipeline extracting tracked cubes and robot poses."""
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -211,6 +212,7 @@ def process_cubes(
     tracker: CubeTracker,
     now_s: float,
     config: WorldFrameConfig | None = None,
+    occluders: Sequence[tuple[float, float]] = (),
 ) -> list[tuple[int, str, float, float, float]]:
     """Detects cubes, projects them to parallax-corrected world meters, and updates tracks.
 
@@ -220,6 +222,8 @@ def process_cubes(
         tracker: Stateful CubeTracker maintaining persistent cube track IDs.
         now_s: Current monotonic timestamp in seconds.
         config: Optional vision and geometry configuration.
+        occluders: Optional sequence of (x_m, y_m) robot positions in world meters
+            that may occlude nearby cube tracks.
 
     Returns:
         List of active tracked cubes as (track_id, color, x_m, y_m, confidence).
@@ -258,6 +262,7 @@ def process_cubes(
     return tracker.update(
         floor_dets,
         now_s,
+        occluders=occluders,
     )
 
 

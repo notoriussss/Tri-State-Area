@@ -25,6 +25,13 @@ APPROX_EPSILON_GROWTH: float = 1.2
 # Cube tracker parameters
 DEFAULT_MAX_JUMP_M: float = 0.05
 DEFAULT_GRACE_S: float = 2.0
+# Robots push cubes at most 0.24 m/s, so 0.35 m/s gives margin for pose jitter.
+CUBE_MAX_SPEED_MPS: float = 0.35
+CUBE_MAX_ASSOC_DISTANCE_M: float = 0.30
+CUBE_OCCLUSION_RADIUS_M: float = 0.25
+CUBE_OCCLUDED_GRACE_S: float = 10.0
+# Fleet requires >= 0.5 confidence, so occluded cubes keep their target id while pushed or carried.
+CUBE_OCCLUDED_MIN_CONFIDENCE: float = 0.7
 
 # Detection parameters
 DEFAULT_MIN_AREA_PX: int = 150
@@ -244,8 +251,11 @@ ARENA_ASPECT_TOLERANCE_RATIO: float = 0.15
 NO_FRAME_TIMEOUT_S: float = 0.5
 CAMERA_RETRY_S: float = 1.0
 
-# Lost robot hold timing default
-ROBOT_HOLD_S: float = 0.5
+# Lost robot hold timing and confidence decay defaults.
+# Fleet world_model.py requires MIN_OBSERVATION_CONFIDENCE = 0.5, so holding from 1.0 down to
+# 0.55 over 0.8 s keeps the pose usable for the full hold window instead of dropping at 0.25 s.
+ROBOT_HOLD_S: float = 0.8
+ROBOT_HOLD_MIN_CONFIDENCE: float = 0.55
 
 # Velocity estimation defaults
 VELOCITY_SMOOTHING_ALPHA: float = 0.5

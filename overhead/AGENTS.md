@@ -148,8 +148,9 @@ Tests with synthetic images: good border accepted, cropped or skewed border reje
 **Status:** Done — implemented in `overhead_core/calibration.py` and `overhead_core/arena_calibration.py` with blank-photo ROS test.
 
 **O4. Lost robot handling.** When a triangle is not seen, keep the last pose for
-`ROBOT_HOLD_S = 0.5` with confidence falling linearly to 0, then drop it and enter `DEGRADED`.
-Pure helper in core, tested with fixed timestamps.
+`ROBOT_HOLD_S = 0.8` s with confidence falling linearly from 1.0 down to
+`ROBOT_HOLD_MIN_CONFIDENCE = 0.55` (just above the fleet `MIN_OBSERVATION_CONFIDENCE = 0.5`
+threshold), then drop it and enter `DEGRADED`. Pure helper in core, tested with fixed timestamps.
 **Status:** Done — implemented in `overhead_core/robot_hold.py` and integrated into `overhead_core/world_pipeline.py`.
 
 **O5. Real-photo regression tests.** Add the arena photos (downscaled to 1280 × 720, JPEG,

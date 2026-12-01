@@ -98,13 +98,6 @@ class WorldPipeline:
             DetectionStepResult with active tracked cubes, raw seen robots,
             held robot poses, and whether all configured robots are visible.
         """
-        tracked_cubes = process_cubes(
-            frame,
-            homography=homography,
-            tracker=self._tracker,
-            now_s=now_s,
-            config=self._world_config,
-        )
         seen_robots = detect_robot_poses(
             frame,
             homography=homography,
@@ -113,6 +106,15 @@ class WorldPipeline:
         hold_result = self._robot_hold.update(
             seen_robots,
             now_s,
+        )
+        occluders = [(pose.x, pose.y) for pose in hold_result.poses]
+        tracked_cubes = process_cubes(
+            frame,
+            homography=homography,
+            tracker=self._tracker,
+            now_s=now_s,
+            config=self._world_config,
+            occluders=occluders,
         )
         return DetectionStepResult(
             tracked_cubes=tracked_cubes,
