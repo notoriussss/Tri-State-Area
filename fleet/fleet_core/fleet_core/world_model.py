@@ -12,8 +12,10 @@ from fleet_core.constants import (
 from fleet_core.math_utils import wrap_angle
 from fleet_core.types import (
     CubeObservation,
+    ObstacleObservation,
     Pose2D,
     RobotObservation,
+    RobotObstacles,
     VelocityCmd,
     VirtualSensorsSnapshot,
     WorldSnapshot,
@@ -250,3 +252,17 @@ class WorldModel:
             return False
 
         return self._config.robot_name in self._sensors.robots_in_zone
+
+    def own_obstacles(self, now_s: float) -> RobotObstacles | None:
+        """Returns fresh 8-sector obstacle radar data for own robot, or None."""
+        if not self.is_sensors_fresh(now_s) or self._sensors is None:
+            return None
+
+        return self._sensors.per_robot_obstacles.get(self._config.robot_name)
+
+    def obstacles(self, now_s: float) -> tuple[ObstacleObservation, ...]:
+        """Returns fresh arena obstacle circles published by overhead."""
+        if not self.is_sensors_fresh(now_s) or self._sensors is None:
+            return ()
+
+        return self._sensors.obstacles

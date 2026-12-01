@@ -4,16 +4,16 @@ import math
 from dataclasses import dataclass
 
 from fleet_core.constants import (
-    ARENA_CENTER_X_M,
-    ARENA_CENTER_Y_M,
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
+    BORDER_SWEEP_ANGLE_STEPS,
     DEFAULT_APPROACH_OFFSET_M,
     DEFAULT_BORDER_SWEEP_INWARD_M,
     DEFAULT_BREAK_FRACTIONS,
     DEFAULT_BREAK_OFFSETS_M,
     DEFAULT_CORRIDOR_HALF_WIDTH_M,
     DEFAULT_TRANSIT_DETOUR_MARGIN_M,
+    FULL_TURN_RAD,
     MAX_TRANSIT_SEGMENTS,
     POINT_EPSILON_M,
     RED_TRANSIT_RADIUS_M,
@@ -352,66 +352,61 @@ def _plan_border_sweep(
     red_obstacles: tuple[CircularObstacle, ...],
     config: NavigationConfig,
 ) -> PushPlan:
-    """Computes an angled inward sweep to unstick a cube near the black tape."""
-    cx, cy = cube_xy
-    to_center_x = ARENA_CENTER_X_M - cx
-    to_center_y = ARENA_CENTER_Y_M - cy
-    norm = math.hypot(
-        to_center_x,
-        to_center_y,
-    )
-    if norm <= POINT_EPSILON_M:
-        return PushPlan(
-            mode=PushMode.UNREACHABLE,
-            approach_pose=None,
-            waypoints=(),
-        )
+    """Computes a cube-aligned two-stage push whose approach stays inside border_margin_m.
 
-    ux = to_center_x / norm
-    uy = to_center_y / norm
-    inward_target = (
-        cx + ux * config.border_sweep_inward_m,
-        cy + uy * config.border_sweep_inward_m,
-    )
-    # Try sweeping from the side perpendicular to the wall toward the inward point.
-    perpendiculars = (
-        (-uy, ux),
-        (uy, -ux),
-    )
-    for px, py in perpendiculars:
-        sweep_start = (
-            cx + px * config.approach_offset_m + ux * (config.border_margin_m / 2.0),
-            cy + py * config.approach_offset_m + uy * (config.border_margin_m / 2.0),
+    Skips cubes glued to the border by returning PushMode.UNREACHABLE when no
+    straight approach behind the cube fits inside the safe camera margin.
+    """
+    cx, cy = cube_xy
+    best_plan: PushPlan | None = None
+    best_cost = math.inf
+
+    for step_idx in range(BORDER_SWEEP_ANGLE_STEPS):
+        angle_rad = (FULL_TURN_RAD * step_idx) / BORDER_SWEEP_ANGLE_STEPS
+        stage1_goal = (
+            cx + config.border_sweep_inward_m * math.cos(angle_rad),
+            cy + config.border_sweep_inward_m * math.sin(angle_rad),
+        )
+        approach = compute_approach_pose(
+            cube_xy,
+            stage1_goal,
+            offset_m=config.approach_offset_m,
+        )
+        approach_xy = (
+            approach.x_m,
+            approach.y_m,
         )
         is_valid = (
-            is_inside_virtual_margin(sweep_start, margin_m=config.border_margin_m)
-            and is_point_clear_of_obstacles(sweep_start, red_obstacles)
+            is_inside_virtual_margin(approach_xy, margin_m=config.border_margin_m)
+            and is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
+            and is_point_clear_of_obstacles(approach_xy, red_obstacles)
             and is_corridor_clear(
-                sweep_start,
-                inward_target,
+                approach_xy,
+                stage1_goal,
                 red_positions,
                 half_width_m=config.corridor_half_width_m,
             )
         )
-        if is_valid:
-            heading = wrap_angle(
-                math.atan2(
-                    inward_target[1] - sweep_start[1],
-                    inward_target[0] - sweep_start[0],
-                )
-            )
-            return PushPlan(
+        if not is_valid:
+            continue
+
+        remaining_m = math.hypot(
+            goal_xy[0] - stage1_goal[0],
+            goal_xy[1] - stage1_goal[1],
+        )
+        if remaining_m < best_cost:
+            best_cost = remaining_m
+            best_plan = PushPlan(
                 mode=PushMode.BORDER_SWEEP,
-                approach_pose=Pose2D(
-                    x_m=sweep_start[0],
-                    y_m=sweep_start[1],
-                    theta_rad=heading,
-                ),
+                approach_pose=approach,
                 waypoints=(
-                    inward_target,
+                    stage1_goal,
                     goal_xy,
                 ),
             )
+
+    if best_plan is not None:
+        return best_plan
 
     return PushPlan(
         mode=PushMode.UNREACHABLE,

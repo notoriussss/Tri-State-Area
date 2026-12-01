@@ -5,13 +5,17 @@ import math
 import pytest
 from fleet_core.constants import (
     CubeColor,
+    ObstacleKind,
+    ObstacleLevel,
     RobotName,
     VirtualSensorEvent,
 )
 from fleet_core.types import (
     CubeObservation,
+    ObstacleObservation,
     Pose2D,
     RobotObservation,
+    RobotObstacles,
     RobotSensors,
     VelocityCmd,
     VirtualSensorsSnapshot,
@@ -165,3 +169,46 @@ def test_should_expose_virtual_sensor_events_when_sensors_are_fresh() -> None:
     assert has_left is True
     assert in_zone is True
     assert dist_m == pytest.approx(0.28)
+
+
+def test_should_expose_fresh_per_robot_obstacles_and_arena_obstacles() -> None:
+    model = WorldModel(
+        WorldModelConfig(
+            robot_name=RobotName.FERB.value,
+            peer_name=RobotName.PHINEAS.value,
+        )
+    )
+    radar = RobotObstacles(
+        name=RobotName.FERB.value,
+        sectors_m=(0.14, 0.50, 0.60, 0.60, 0.60, 0.60, 0.60, 0.40),
+        level=ObstacleLevel.STOP,
+        time_to_collision_s=0.35,
+        nearest_kind=ObstacleKind.RED_CUBE.value,
+        nearest_dist_m=0.14,
+        nearest_bearing_rad=0.05,
+    )
+    red_obs = ObstacleObservation(
+        kind=ObstacleKind.RED_CUBE.value,
+        obstacle_id=9,
+        x_m=0.60,
+        y_m=0.35,
+        radius_m=0.113,
+    )
+    model.update_sensors(
+        VirtualSensorsSnapshot(
+            received_at_s=3.0,
+            robot_distance_m=-1.0,
+            robots_in_zone=(),
+            per_robot={},
+            obstacles=(red_obs,),
+            per_robot_obstacles={RobotName.FERB.value: radar},
+        )
+    )
+
+    fresh_radar = model.own_obstacles(now_s=3.1)
+    fresh_obs = model.obstacles(now_s=3.1)
+    stale_radar = model.own_obstacles(now_s=3.6)
+
+    assert fresh_radar == radar
+    assert fresh_obs == (red_obs,)
+    assert stale_radar is None

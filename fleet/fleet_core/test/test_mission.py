@@ -82,7 +82,7 @@ def test_should_prefer_direct_cube_over_red_blocked_cube_when_scoring() -> None:
     cubes = (
         CubeObservation(1, CubeColor.BLUE, 0.45, 0.45, 0.95),
         CubeObservation(2, CubeColor.RED, 0.65, 0.45, 0.95),
-        CubeObservation(3, CubeColor.BLUE, 0.48, 0.22, 0.95),
+        CubeObservation(3, CubeColor.BLUE, 0.48, 0.24, 0.95),
     )
 
     decision = select_target_cube(own_pose, cubes, now_s=1.0, config=cfg)

@@ -71,10 +71,10 @@ def test_should_select_two_stage_break_when_red_cube_blocks_push_corridor() -> N
 
 
 def test_should_select_border_sweep_when_direct_approach_falls_outside_margin() -> None:
-    cube_near_left_tape = (0.14, 0.35)
-    goal_xy = (0.85, 0.35)
+    cube_near_top_margin = (0.44, 0.54)
+    goal_xy = (0.85, 0.25)
 
-    plan = plan_push(cube_near_left_tape, goal_xy, red_positions=())
+    plan = plan_push(cube_near_top_margin, goal_xy, red_positions=())
 
     assert plan.mode == PushMode.BORDER_SWEEP
     assert plan.approach_pose is not None
@@ -82,6 +82,24 @@ def test_should_select_border_sweep_when_direct_approach_falls_outside_margin() 
         (plan.approach_pose.x_m, plan.approach_pose.y_m),
     )
     assert len(plan.waypoints) == 2
+    dx = cube_near_top_margin[0] - plan.approach_pose.x_m
+    dy = cube_near_top_margin[1] - plan.approach_pose.y_m
+    lateral_m = -math.sin(plan.approach_pose.theta_rad) * dx + (
+        math.cos(plan.approach_pose.theta_rad) * dy
+    )
+    assert lateral_m == pytest.approx(0.0, abs=1e-6)
+
+
+def test_should_skip_border_cube_when_no_approach_fits_inside_safe_margin() -> None:
+    goal_xy = (0.85, 0.25)
+
+    bottom_tape_plan = plan_push((0.60, 0.01), goal_xy, red_positions=())
+    top_border_plan = plan_push((0.44, 0.67), goal_xy, red_positions=())
+
+    assert bottom_tape_plan.mode == PushMode.UNREACHABLE
+    assert bottom_tape_plan.approach_pose is None
+    assert top_border_plan.mode == PushMode.UNREACHABLE
+    assert top_border_plan.approach_pose is None
 
 
 def test_should_differentiate_d7_radii_when_red_cube_is_14cm_from_approach() -> None:

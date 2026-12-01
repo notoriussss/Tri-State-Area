@@ -1,9 +1,13 @@
 """Shared immutable dataclasses and type definitions for fleet_core."""
 
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    field,
+)
 
 from fleet_core.constants import (
     CubeColor,
+    ObstacleLevel,
     PlannerState,
     RobotMode,
 )
@@ -85,6 +89,32 @@ class WorldSnapshot:
 
 
 @dataclass(frozen=True)
+class ObstacleObservation:
+    """Safety circle for one arena obstacle published in /world/sensors."""
+
+    kind: str
+    obstacle_id: int
+    x_m: float
+    y_m: float
+    radius_m: float
+    vx_mps: float = 0.0
+    vy_mps: float = 0.0
+
+
+@dataclass(frozen=True)
+class RobotObstacles:
+    """Eight-sector obstacle radar and collision warning for one robot."""
+
+    name: str
+    sectors_m: tuple[float, ...]
+    level: ObstacleLevel
+    time_to_collision_s: float = -1.0
+    nearest_kind: str = ""
+    nearest_dist_m: float = -1.0
+    nearest_bearing_rad: float = 0.0
+
+
+@dataclass(frozen=True)
 class VirtualSensorsSnapshot:
     """Virtual sensors tagged with the local reception timestamp in seconds."""
 
@@ -92,6 +122,8 @@ class VirtualSensorsSnapshot:
     robot_distance_m: float
     robots_in_zone: tuple[str, ...]
     per_robot: dict[str, RobotSensors]
+    obstacles: tuple[ObstacleObservation, ...] = ()
+    per_robot_obstacles: dict[str, RobotObstacles] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

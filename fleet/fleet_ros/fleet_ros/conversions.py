@@ -2,13 +2,16 @@
 
 from fleet_core.constants import (
     CubeColor,
+    ObstacleLevel,
     PlannerState,
 )
 from fleet_core.types import (
     CubeObservation,
+    ObstacleObservation,
     PlanSnapshot,
     Pose2D,
     RobotObservation,
+    RobotObstacles,
     RobotSensors,
     RobotStatusSnapshot,
     VirtualSensorsSnapshot,
@@ -31,6 +34,11 @@ VALID_COLORS: dict[str, CubeColor] = {
 VALID_STATES: dict[str, PlannerState] = {
     state.value: state
     for state in PlannerState
+}
+
+VALID_OBSTACLE_LEVELS: dict[str, ObstacleLevel] = {
+    level.value: level
+    for level in ObstacleLevel
 }
 
 
@@ -97,11 +105,40 @@ def from_virtual_sensors_msg(
         )
         for entry in msg.per_robot
     }
+    obstacles = tuple(
+        ObstacleObservation(
+            kind=str(obs.kind),
+            obstacle_id=int(obs.id),
+            x_m=float(obs.x),
+            y_m=float(obs.y),
+            radius_m=float(obs.radius),
+            vx_mps=float(obs.vx),
+            vy_mps=float(obs.vy),
+        )
+        for obs in getattr(msg, "obstacles", ())
+    )
+    per_robot_obstacles = {
+        str(entry.name): RobotObstacles(
+            name=str(entry.name),
+            sectors_m=tuple(float(dist) for dist in entry.sectors),
+            level=VALID_OBSTACLE_LEVELS.get(
+                str(entry.level),
+                ObstacleLevel.CLEAR,
+            ),
+            time_to_collision_s=float(entry.time_to_collision),
+            nearest_kind=str(entry.nearest_kind),
+            nearest_dist_m=float(entry.nearest_dist),
+            nearest_bearing_rad=float(entry.nearest_bearing),
+        )
+        for entry in getattr(msg, "per_robot_obstacles", ())
+    }
     return VirtualSensorsSnapshot(
         received_at_s=received_at_s,
         robot_distance_m=float(msg.robot_distance),
         robots_in_zone=tuple(str(name) for name in msg.robots_in_zone),
         per_robot=per_robot,
+        obstacles=obstacles,
+        per_robot_obstacles=per_robot_obstacles,
     )
 
 

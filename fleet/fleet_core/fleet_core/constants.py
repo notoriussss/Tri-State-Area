@@ -8,7 +8,7 @@ ARENA_WIDTH_M: float = 1.165
 ARENA_HEIGHT_M: float = 0.70
 ARENA_CENTER_X_M: float = ARENA_WIDTH_M / 2.0
 ARENA_CENTER_Y_M: float = ARENA_HEIGHT_M / 2.0
-VIRTUAL_BORDER_MARGIN_M: float = 0.11
+VIRTUAL_BORDER_MARGIN_M: float = 0.15
 PRE_ZONE_X_M: float = 0.85
 ZONE_GREEN_LINE_X_M: float = 1.165
 ZONE_MAX_X_M: float = 1.28
@@ -152,6 +152,7 @@ DEFAULT_ANGULAR_ACCEL_RADPS2: float = 2.5
 DEFAULT_APPROACH_OFFSET_M: float = 0.14
 DEFAULT_CORRIDOR_HALF_WIDTH_M: float = SCOOP_CORRIDOR_WIDTH_M / 2.0
 DEFAULT_BREAK_OFFSETS_M: tuple[float, ...] = (
+    0.12,
     0.14,
     0.18,
     0.22,
@@ -162,6 +163,7 @@ DEFAULT_BREAK_FRACTIONS: tuple[float, ...] = (
     0.75,
 )
 DEFAULT_BORDER_SWEEP_INWARD_M: float = 0.14
+BORDER_SWEEP_ANGLE_STEPS: int = 24
 DEFAULT_TRANSIT_DETOUR_MARGIN_M: float = 0.03
 MAX_TRANSIT_SEGMENTS: int = 3
 POINT_EPSILON_M: float = 1e-6
@@ -189,7 +191,13 @@ DEFAULT_DELIVER_SCOOP_MAX_LATERAL_M: float = 0.11
 DEFAULT_SCOOP_MAX_AHEAD_M: float = 0.22
 DEFAULT_SCOOP_MIN_AHEAD_M: float = 0.02
 DEFAULT_SCOOP_LOST_TIMEOUT_S: float = 0.35
+DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S: float = 3.0
+DEFAULT_DELIVER_SCOOP_REACH_M: float = 0.14
+DEFAULT_DELIVER_MAX_ROBOT_X_M: float = 1.12
 DEFAULT_CUBE_REID_RADIUS_M: float = 0.12
+DEFAULT_OBSTACLE_SLOW_SCALE: float = 0.5
+OBSTACLE_SECTOR_COUNT: int = 8
+OBSTACLE_HAZARD_CONE_RAD: float = math.pi / 2.0
 DEFAULT_DELIVER_REALIGN_RAD: float = math.radians(20.0)
 DEFAULT_DELIVER_STRAIGHT_TOL_RAD: float = math.radians(10.0)
 DEFAULT_DELIVER_PUSH_SPEED_MPS: float = 0.12
@@ -266,6 +274,24 @@ class DeliverPhase(StrEnum):
     STRAIGHT_PUSH = "straight_push"
     ALIGN_BACKOFF = "align_backoff"
     ALIGN_APPROACH = "align_approach"
+
+
+class ObstacleLevel(StrEnum):
+    """Collision warning levels published in /world/sensors per_robot_obstacles."""
+
+    CLEAR = "CLEAR"
+    SLOW = "SLOW"
+    STOP = "STOP"
+
+
+class ObstacleKind(StrEnum):
+    """Obstacle categories published in /world/sensors obstacles and radar."""
+
+    RED_CUBE = "RED_CUBE"
+    ROBOT = "ROBOT"
+    CUBE = "CUBE"
+    WALL = "WALL"
+    ZONE = "ZONE"
 
 
 class CubeColor(StrEnum):
