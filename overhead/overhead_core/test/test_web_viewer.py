@@ -1,5 +1,6 @@
 """Unit tests for the standalone ThreadingHTTPServer web viewer."""
 
+import http.client
 import json
 import threading
 import urllib.error
@@ -317,3 +318,26 @@ def test_should_return_service_unavailable_when_get_frame_before_capture():
 
     assert exc_info.value.code == 503
     assert MSG_NO_FRAME_AVAILABLE in exc_info.value.reason
+
+
+def test_should_reuse_one_connection_for_several_requests_when_client_keeps_alive(
+    tmp_path: Path,
+):
+    state = CameraViewerState(captures_dir=tmp_path)
+    state.update_from_frame(np.full((720, 1280, 3), 200, dtype=np.uint8))
+
+    with _running_server(state.get_snapshot) as server:
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        statuses = []
+        local_ports = []
+        for _ in range(3):
+            conn.request("GET", "/frame.jpg", headers={"Connection": "keep-alive"})
+            response = conn.getresponse()
+            response.read()
+            statuses.append(response.status)
+            local_ports.append(conn.sock.getsockname()[1])
+        conn.close()
+
+    assert statuses == [200, 200, 200]
+    assert len(set(local_ports)) == 1

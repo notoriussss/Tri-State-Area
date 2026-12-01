@@ -118,6 +118,11 @@ class OverheadRequestHandler(BaseHTTPRequestHandler):
 
     server: "OverheadWebServer"
 
+    # HTTP/1.1 keeps the connection open between requests, so the overhead node in WSL2 can
+    # poll /frame.jpg on one persistent connection instead of opening a new TCP connection each
+    # time (slow connection setups caused 0.5 to 3 s of missing frames on 2026-12-01).
+    protocol_version = "HTTP/1.1"
+
     def log_message(
         self,
         fmt: str,
@@ -352,6 +357,12 @@ class OverheadRequestHandler(BaseHTTPRequestHandler):
             "Cache-Control",
             CACHE_CONTROL_NO_CACHE,
         )
+        # The stream has no length, so the connection must close when it ends.
+        self.send_header(
+            "Connection",
+            "close",
+        )
+        self.close_connection = True
         self.end_headers()
 
         interval_s = 1.0 / max(
