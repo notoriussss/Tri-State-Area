@@ -92,6 +92,17 @@ class ViewerView(StrEnum):
 # Viewer pipeline geometry and detection defaults
 DEFAULT_DARK_THRESH: int = 70
 DEFAULT_ROBOT_MIN_AREA_PX: int = 1200
+# Measured hull areas: orange triangle 3600-4200 px, red triangle 5800-6100 px, hand and arm
+# 1500-6900 px. Hull area / minimum enclosing triangle: triangles 0.82-0.97, hand 0.63. Median
+# saturation: orange 201-231, red 143-198, hand 170 (so saturation cannot tell them apart and is
+# only a sanity floor). Median value: triangles 110-181, shaded hand 62-66.
+ROBOT_MARKER_MAX_AREA_PX: int = 9000
+ROBOT_MARKER_MIN_TRIANGLE_FILL: float = 0.75
+ROBOT_MARKER_MIN_SATURATION: int = 110
+ROBOT_MARKER_MIN_VALUE: int = 85
+# Rejected marker-colored blobs at least this big also hide cubes; a pile of five touching red
+# cubes is about 2250 px and must stay visible.
+ROBOT_MARKER_REJECT_EXCLUDE_MIN_AREA_PX: int = 3000
 ROBOT_HULL_DILATION_PX: int = 25
 DEFAULT_RECTIFY_PX_PER_M: float = 500.0
 HEADING_STEP_PX: float = 20.0
@@ -276,6 +287,13 @@ CAMERA_RETRY_S: float = 1.0
 # 0.55 over 0.8 s keeps the pose usable for the full hold window instead of dropping at 0.25 s.
 ROBOT_HOLD_S: float = 0.8
 ROBOT_HOLD_MIN_CONFIDENCE: float = 0.55
+
+# Temporal pose gate defaults (2026-12-01 clip: hand caused 20-55 cm, 130-180 deg jumps).
+# Rejects isolated jumps; accepts a relocated robot after 4 frames (~0.2 s at 20 Hz).
+ROBOT_GATE_MAX_JUMP_M: float = 0.20
+ROBOT_GATE_MAX_SPEED_MPS: float = 0.40
+ROBOT_GATE_CONFIRM_FRAMES: int = 4
+ROBOT_GATE_CONFIRM_TOLERANCE_M: float = 0.05
 
 # Velocity estimation defaults
 VELOCITY_SMOOTHING_ALPHA: float = 0.5
