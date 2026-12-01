@@ -50,7 +50,7 @@ command a robot, decide who yields or grant the zone, it is out of scope.
 | Cube detection by HSV and touching-cube clump splitting | `overhead_core/cubes.py`, `overhead_core/cube_clumps.py` | Done, tested on synthetic images and real arena photos |
 | Triangle pose (centroid + tip heading) | `overhead_core/triangle.py` | Done, tested on synthetic images and two-robot photo (heading and centre offsets pending calibration) |
 | ArUco robot marker detector | `overhead_core/aruco_robots.py` | Done, tested on synthetic images (not yet glued on a robot) |
-| Cube tracker with stable ids and occlusion grace | `overhead_core/tracker.py` | Done, tested |
+| Cube tracker with stable ids, occlusion grace, and carried-cube dead reckoning | `overhead_core/tracker.py`, `overhead_core/cube_carry.py` | Done, tested |
 | Lost robot hold filter with confidence decay | `overhead_core/robot_hold.py` | Done, tested |
 | Robot velocity estimation (exponential smoothing) | `overhead_core/velocity.py` | Done, tested |
 | Virtual sensors: robot distance, zone enter/leave, nearest red | `overhead_core/virtual_sensors.py` | Done, tested |
@@ -336,3 +336,4 @@ note the question in the PR.
   - `opposite_shortest_side`: points from the triangle centroid to the vertex opposite the
     shortest edge (for elongated isosceles markers as originally assumed in `docs/arena.md`).
 - `perry_sim_node` (`perry_sim`) probes `/zone/request` for `2.0 s` at startup and exits with an error if a real Perry (or `FakePerry`) is already on the ROS graph; never run it alongside the real arm.
+- **Carried-cube dead reckoning (`CubeTracker`, `cube_carry.py`):** on the real arena the zone side of the camera view ends at `x = 1.265 m` while the delivery zone rectangle extends to `1.30 m`, and a pushed cube is often hidden under or right in front of the robot body. When a cube last seen inside the scoop envelope (`CUBE_CARRY_*`) disappears, `CubeTracker` dead-reckons it in the remembered robot's frame until that robot reverses (`CUBE_CARRY_MAX_BACKWARD_STEP_M`), then freezes it in place with `CUBE_CARRIED_GRACE_S` (`30.0 s`) once `x >= CUBE_CARRIED_ZONE_X_M` (`1.165 m`).

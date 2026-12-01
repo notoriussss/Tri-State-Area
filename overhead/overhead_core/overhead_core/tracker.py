@@ -5,6 +5,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from overhead_core.constants import (
+    CUBE_CARRIED_GRACE_S,
+    CUBE_CARRIED_MIN_CONFIDENCE,
+    CUBE_CARRIED_ZONE_X_M,
     CUBE_MAX_ASSOC_DISTANCE_M,
     CUBE_MAX_SPEED_MPS,
     CUBE_OCCLUDED_GRACE_S,
@@ -13,6 +16,12 @@ from overhead_core.constants import (
     DEFAULT_GRACE_S,
     DEFAULT_MAX_JUMP_M,
 )
+from overhead_core.cube_carry import (
+    find_scoop_carrier,
+    is_robot_reversing,
+    robot_to_world,
+)
+from overhead_core.types import RobotPose
 
 
 @dataclass
@@ -26,6 +35,9 @@ class _Track:
     confidence: float
     initial_conf: float
     last_seen_s: float
+    carrier_name: str | None = None
+    carrier_offset: tuple[float, float] | None = None
+    was_carried: bool = False
 
 
 class CubeTracker:
@@ -62,6 +74,7 @@ class CubeTracker:
         self._occluded_min_confidence = occluded_min_confidence
         self._next_id = 1
         self._tracks: dict[int, _Track] = {}
+        self._prev_robots: dict[str, RobotPose] = {}
 
     def _allowed_assoc_distance_m(
         self,
@@ -152,6 +165,7 @@ class CubeTracker:
             track.confidence = float(det[3])
             track.initial_conf = float(det[3])
             track.last_seen_s = now_s
+            track.was_carried = False
 
         return matched_det_indices
 
@@ -177,6 +191,62 @@ class CubeTracker:
                 self._tracks[self._next_id] = new_track
                 self._next_id += 1
 
+    def _update_carried_tracks(
+        self,
+        now_s: float,
+        robots: Sequence[RobotPose],
+    ) -> None:
+        """Remembers scoop carriers on matched tracks and dead-reckons hidden ones."""
+        robots_by_name = {robot.name: robot for robot in robots}
+        for track in self._tracks.values():
+            if track.last_seen_s == now_s:
+                carrier = find_scoop_carrier(
+                    (track.x, track.y),
+                    robots,
+                )
+                if carrier is not None:
+                    track.carrier_name, track.carrier_offset = carrier
+                else:
+                    track.carrier_name = None
+                    track.carrier_offset = None
+                continue
+
+            if track.carrier_name is None or track.carrier_offset is None:
+                continue
+
+            robot = robots_by_name.get(track.carrier_name)
+            if robot is None:
+                continue
+
+            prev_robot = self._prev_robots.get(track.carrier_name)
+            if is_robot_reversing(prev_robot, robot):
+                track.carrier_name = None
+                track.carrier_offset = None
+                continue
+
+            track.x, track.y = robot_to_world(
+                (robot.x, robot.y, robot.theta),
+                track.carrier_offset,
+            )
+            track.was_carried = True
+
+    def _grace_and_floor(
+        self,
+        track: _Track,
+        occluders: Sequence[tuple[float, float]],
+    ) -> tuple[float, float]:
+        """Returns (effective_grace_s, confidence_floor) for an unobserved track."""
+        if track.was_carried:
+            grace_s = (
+                CUBE_CARRIED_GRACE_S if track.x >= CUBE_CARRIED_ZONE_X_M else self._occluded_grace_s
+            )
+            return grace_s, CUBE_CARRIED_MIN_CONFIDENCE
+
+        if self._is_near_occluder(track, occluders):
+            return self._occluded_grace_s, self._occluded_min_confidence
+
+        return self._grace_s, 0.0
+
     def _expire_tracks(
         self,
         now_s: float,
@@ -189,27 +259,16 @@ class CubeTracker:
             if dt_s <= 0.0:
                 continue
 
-            is_occluded = self._is_near_occluder(
+            effective_grace_s, conf_floor = self._grace_and_floor(
                 track,
                 occluders,
             )
-            effective_grace_s = self._occluded_grace_s if is_occluded else self._grace_s
             if dt_s > effective_grace_s:
                 expired_track_ids.append(track_id)
                 continue
 
-            decay_ratio = max(
-                0.0,
-                1.0 - (dt_s / effective_grace_s),
-            )
-            decayed_conf = track.initial_conf * decay_ratio
-            if is_occluded:
-                track.confidence = max(
-                    decayed_conf,
-                    self._occluded_min_confidence,
-                )
-            else:
-                track.confidence = decayed_conf
+            decay_ratio = max(0.0, 1.0 - (dt_s / effective_grace_s))
+            track.confidence = max(track.initial_conf * decay_ratio, conf_floor)
 
         for track_id in expired_track_ids:
             del self._tracks[track_id]
@@ -235,17 +294,20 @@ class CubeTracker:
         now_s: float,
         *,
         occluders: Sequence[tuple[float, float]] = (),
+        robots: Sequence[RobotPose] = (),
     ) -> list[tuple[int, str, float, float, float]]:
         """Updates tracks with a new batch of detections.
 
         Matches detections to tracks greedily per color. Unmatched tracks survive
-        for up to grace_s with decaying confidence, or up to occluded_grace_s with
-        a confidence floor when near an occluder. New cubes are assigned incrementing IDs.
+        for up to grace_s with decaying confidence, up to occluded_grace_s when near
+        an occluder, or follow their carrying robot via dead reckoning when hidden
+        inside its scoop envelope. New cubes are assigned incrementing IDs.
 
         Args:
             detections: List of detections as (color, x_m, y_m, confidence).
             now_s: Current timestamp in seconds.
             occluders: Optional (x_m, y_m) positions of occluders such as robots.
+            robots: Optional RobotPose objects used to dead-reckon carried cubes.
 
         Returns:
             List of active tracks as (track_id, color, x_m, y_m, confidence).
@@ -266,8 +328,13 @@ class CubeTracker:
                 now_s=now_s,
             )
 
+        self._update_carried_tracks(
+            now_s,
+            robots,
+        )
         self._expire_tracks(
             now_s,
             occluders,
         )
+        self._prev_robots = {robot.name: robot for robot in robots}
         return self._collect_active_tracks()

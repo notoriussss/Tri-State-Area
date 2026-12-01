@@ -213,6 +213,7 @@ def process_cubes(
     now_s: float,
     config: WorldFrameConfig | None = None,
     occluders: Sequence[tuple[float, float]] = (),
+    robots: Sequence[RobotPose] = (),
 ) -> list[tuple[int, str, float, float, float]]:
     """Detects cubes, projects them to parallax-corrected world meters, and updates tracks.
 
@@ -224,6 +225,8 @@ def process_cubes(
         config: Optional vision and geometry configuration.
         occluders: Optional sequence of (x_m, y_m) robot positions in world meters
             that may occlude nearby cube tracks.
+        robots: Optional sequence of RobotPose objects used to dead-reckon
+            carried cubes hidden inside a robot's scoop.
 
     Returns:
         List of active tracked cubes as (track_id, color, x_m, y_m, confidence).
@@ -263,6 +266,7 @@ def process_cubes(
         floor_dets,
         now_s,
         occluders=occluders,
+        robots=robots,
     )
 
 

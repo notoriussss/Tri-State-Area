@@ -115,6 +115,7 @@ class WorldPipeline:
             now_s=now_s,
             config=self._world_config,
             occluders=occluders,
+            robots=hold_result.poses,
         )
         return DetectionStepResult(
             tracked_cubes=tracked_cubes,

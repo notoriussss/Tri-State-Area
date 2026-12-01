@@ -32,6 +32,17 @@ CUBE_OCCLUSION_RADIUS_M: float = 0.25
 CUBE_OCCLUDED_GRACE_S: float = 10.0
 # Fleet requires >= 0.5 confidence, so occluded cubes keep their target id while pushed or carried.
 CUBE_OCCLUDED_MIN_CONFIDENCE: float = 0.7
+# Carried-cube dead reckoning (live Ferb AUTO measurement 2026-12-01, fleet commit ea65352):
+# camera zone edge ends at x=1.265 m (zone rect to 1.30 m), hiding pushed cubes before delivery.
+# Fleet is_cube_in_scoop accepts ahead in [0.02, 0.22] m and |lateral| <= 0.11 m;
+# is_cube_in_delivery_zone requires x >= 1.165 m and confidence >= 0.5.
+CUBE_CARRY_MIN_AHEAD_M: float = 0.04
+CUBE_CARRY_MAX_AHEAD_M: float = 0.28
+CUBE_CARRY_MAX_LATERAL_M: float = 0.12
+CUBE_CARRY_MAX_BACKWARD_STEP_M: float = 0.003
+CUBE_CARRIED_MIN_CONFIDENCE: float = 0.8
+CUBE_CARRIED_GRACE_S: float = 30.0
+CUBE_CARRIED_ZONE_X_M: float = 1.165
 
 # Detection parameters
 DEFAULT_MIN_AREA_PX: int = 150
