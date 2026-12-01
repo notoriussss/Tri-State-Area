@@ -5,6 +5,8 @@ import numpy as np
 from overhead_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
+    CUBE_OCCLUDED_MIN_CONFIDENCE,
+    DEFAULT_DETECTION_CONFIDENCE,
     ObstacleKind,
     RobotName,
     VirtualSensorEvent,
@@ -39,36 +41,36 @@ def _make_arena_scene(
     if include_phineas:
         phineas_pts = np.array(
             [
-                [340, 300],
-                [270, 270],
-                [270, 330],
+                [315, 300],
+                [255, 235],
+                [255, 365],
             ],
             dtype=np.int32,
         )
         cv2.fillPoly(
             frame,
             [phineas_pts],
-            (0, 255, 0),
+            (0, 0, 255),
         )
     if include_ferb:
         ferb_pts = np.array(
             [
-                [640, 300],
-                [570, 270],
-                [570, 330],
+                [615, 300],
+                [555, 235],
+                [555, 365],
             ],
             dtype=np.int32,
         )
         cv2.fillPoly(
             frame,
             [ferb_pts],
-            (255, 0, 255),
+            (0, 75, 255),
         )
     if include_red_cube:
         cv2.rectangle(
             frame,
-            (370, 285),
-            (400, 315),
+            (375, 290),
+            (395, 310),
             (0, 0, 255),
             -1,
         )
@@ -160,3 +162,34 @@ def test_should_evaluate_sensors_and_red_obstacles_when_safety_evaluated() -> No
     assert VirtualSensorEvent.ENTERED_ZONE.value in phineas_events
     assert len(evaluation.red_obstacles) == 1
     assert evaluation.red_obstacles[0].kind == ObstacleKind.RED_CUBE
+
+
+def test_should_preserve_cube_id_when_cube_is_occluded_by_detected_robot() -> None:
+    visible_frame, homography = _make_arena_scene()
+    hidden_frame, _ = _make_arena_scene(include_red_cube=False)
+    pipeline = WorldPipeline(WorldFrameConfig())
+
+    initial = pipeline.detect_and_track(
+        visible_frame,
+        homography=homography,
+        now_s=1.0,
+    )
+    hidden = pipeline.detect_and_track(
+        hidden_frame,
+        homography=homography,
+        now_s=4.0,
+    )
+    reappeared = pipeline.detect_and_track(
+        visible_frame,
+        homography=homography,
+        now_s=4.5,
+    )
+
+    assert len(initial.tracked_cubes) == 1
+    initial_cube_id = initial.tracked_cubes[0][0]
+    assert len(hidden.tracked_cubes) == 1
+    assert hidden.tracked_cubes[0][0] == initial_cube_id
+    assert hidden.tracked_cubes[0][4] >= CUBE_OCCLUDED_MIN_CONFIDENCE
+    assert len(reappeared.tracked_cubes) == 1
+    assert reappeared.tracked_cubes[0][0] == initial_cube_id
+    assert reappeared.tracked_cubes[0][4] == DEFAULT_DETECTION_CONFIDENCE

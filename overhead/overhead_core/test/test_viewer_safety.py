@@ -3,6 +3,7 @@
 import math
 
 from overhead_core.constants import (
+    ROBOT_HOLD_MIN_CONFIDENCE,
     ROBOT_HOLD_S,
     CollisionLevel,
     RobotName,
@@ -30,18 +31,18 @@ def _pose(
     )
 
 
-def test_should_report_stop_for_both_when_two_robots_face_each_other_half_meter_apart() -> None:
+def test_should_report_stop_for_both_when_two_robots_face_each_other_quarter_meter_apart() -> None:
     now_s = 1.0
     holder = ViewerSafety(clock=lambda: now_s)
     phineas = _pose(
         RobotName.PHINEAS.value,
-        0.30,
+        0.40,
         0.35,
         theta_rad=0.0,
     )
     ferb = _pose(
         RobotName.FERB.value,
-        0.80,
+        0.65,
         0.35,
         theta_rad=math.pi,
     )
@@ -96,7 +97,7 @@ def test_should_hold_then_drop_disappeared_robot_after_hold_duration() -> None:
     held_ferb = next(p for p in held.robot_poses if p.name == RobotName.FERB.value)
     assert math.isclose(
         held_ferb.confidence,
-        0.5,
+        (1.0 + ROBOT_HOLD_MIN_CONFIDENCE) / 2.0,
     )
     assert RobotName.FERB.value not in dropped.safety.per_robot
     assert [pose.name for pose in dropped.robot_poses] == [RobotName.PHINEAS.value]

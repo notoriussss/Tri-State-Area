@@ -1,5 +1,7 @@
 """Pure world-frame vision pipeline extracting tracked cubes and robot poses."""
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,17 +21,25 @@ from overhead_core.constants import (
     DEFAULT_CUBE_HSV_RANGES,
     DEFAULT_DETECTION_CONFIDENCE,
     DEFAULT_MIN_AREA_PX,
+    DEFAULT_ROBOT_HEADING_OFFSETS_RAD,
     DEFAULT_ROBOT_HSV_RANGES,
     DEFAULT_ROBOT_MIN_AREA_PX,
     DEFAULT_ROBOT_NAMES,
+    DEFAULT_ROBOT_POSITION_OFFSETS_M,
+    DEFAULT_TRIANGLE_HEADING_RULE,
     ERR_UNKNOWN_ROBOT_DETECTOR_FMT,
     HEADING_STEP_PX,
     MAX_CUBE_AREA_PX,
+    ROBOT_HULL_DILATION_PX,
     ROBOT_MARKER_HEIGHT_M,
     RobotDetector,
+    TriangleHeadingRule,
 )
 from overhead_core.cubes import detect_cubes
-from overhead_core.geometry import image_to_world
+from overhead_core.geometry import (
+    image_to_world,
+    wrap_angle_rad,
+)
 from overhead_core.parallax import correct_parallax
 from overhead_core.tracker import CubeTracker
 from overhead_core.triangle import heading_to_world, triangle_pose
@@ -58,6 +68,13 @@ class WorldFrameConfig:
     max_area_px: int = MAX_CUBE_AREA_PX
     robot_detector: RobotDetector = RobotDetector.TRIANGLE
     aruco: ArucoRobotConfig | None = None
+    robot_heading_offsets_rad: dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_ROBOT_HEADING_OFFSETS_RAD),
+    )
+    robot_position_offsets_m: dict[str, tuple[float, float]] = field(
+        default_factory=lambda: dict(DEFAULT_ROBOT_POSITION_OFFSETS_M),
+    )
+    triangle_heading_rule: TriangleHeadingRule = DEFAULT_TRIANGLE_HEADING_RULE
 
 
 def _build_hsv_mask(
@@ -89,6 +106,105 @@ def _build_hsv_mask(
     return mask
 
 
+def _detect_robot_triangle_hulls(
+    frame: np.ndarray,
+    config: WorldFrameConfig,
+) -> list[np.ndarray]:
+    """Returns convex hulls of detected robot triangles meeting robot_min_area_px."""
+    if frame is None or frame.size == 0:
+        return []
+
+    hsv_frame = cv2.cvtColor(
+        frame,
+        cv2.COLOR_BGR2HSV,
+    )
+    hulls: list[np.ndarray] = []
+    for robot_name in config.robot_names:
+        ranges = config.robot_hsv_ranges.get(robot_name)
+        if not ranges:
+            continue
+
+        robot_mask = _build_hsv_mask(
+            hsv_frame,
+            ranges,
+        )
+        contours, _ = cv2.findContours(
+            robot_mask,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+        if not contours:
+            continue
+
+        largest = max(
+            contours,
+            key=cv2.contourArea,
+        )
+        hull = cv2.convexHull(largest)
+        if cv2.contourArea(hull) < config.robot_min_area_px:
+            continue
+
+        hulls.append(hull)
+
+    return hulls
+
+
+def _is_inside_any_hull(
+    u_px: float,
+    v_px: float,
+    hulls: list[np.ndarray],
+    *,
+    dilation_px: int,
+) -> bool:
+    """Returns True when (u_px, v_px) lies within dilation_px of any convex hull."""
+    margin = -float(dilation_px)
+    return any(cv2.pointPolygonTest(hull, (u_px, v_px), True) >= margin for hull in hulls)
+
+
+def detect_filtered_cubes(
+    frame: np.ndarray,
+    *,
+    config: WorldFrameConfig,
+) -> list[tuple[str, float, float, float]]:
+    """Detects cubes in image pixels while discarding blobs inside dilated robot hulls.
+
+    Args:
+        frame: Input BGR camera frame.
+        config: Vision configuration containing cube/robot HSV bounds and area thresholds.
+
+    Returns:
+        List of raw cube detections formatted as (color, u_px, v_px, area_px).
+    """
+    raw_dets = detect_cubes(
+        frame,
+        None,
+        config.hsv_ranges,
+        min_area_px=config.min_area_px,
+        max_area_px=config.max_area_px,
+    )
+    if config.robot_detector != RobotDetector.TRIANGLE:
+        return raw_dets
+
+    robot_hulls = _detect_robot_triangle_hulls(
+        frame,
+        config,
+    )
+    if not robot_hulls:
+        return raw_dets
+
+    # Discard spurious color blobs on the robot roof marker (cubes cannot sit under it).
+    return [
+        det
+        for det in raw_dets
+        if not _is_inside_any_hull(
+            det[1],
+            det[2],
+            robot_hulls,
+            dilation_px=ROBOT_HULL_DILATION_PX,
+        )
+    ]
+
+
 def process_cubes(
     frame: np.ndarray,
     *,
@@ -96,6 +212,7 @@ def process_cubes(
     tracker: CubeTracker,
     now_s: float,
     config: WorldFrameConfig | None = None,
+    occluders: Sequence[tuple[float, float]] = (),
 ) -> list[tuple[int, str, float, float, float]]:
     """Detects cubes, projects them to parallax-corrected world meters, and updates tracks.
 
@@ -105,6 +222,8 @@ def process_cubes(
         tracker: Stateful CubeTracker maintaining persistent cube track IDs.
         now_s: Current monotonic timestamp in seconds.
         config: Optional vision and geometry configuration.
+        occluders: Optional sequence of (x_m, y_m) robot positions in world meters
+            that may occlude nearby cube tracks.
 
     Returns:
         List of active tracked cubes as (track_id, color, x_m, y_m, confidence).
@@ -114,12 +233,9 @@ def process_cubes(
         cfg.camera_center_world,
         dtype=np.float64,
     )
-    raw_dets = detect_cubes(
+    raw_dets = detect_filtered_cubes(
         frame,
-        None,
-        cfg.hsv_ranges,
-        min_area_px=cfg.min_area_px,
-        max_area_px=cfg.max_area_px,
+        config=cfg,
     )
 
     floor_dets: list[tuple[str, float, float, float]] = []
@@ -146,7 +262,26 @@ def process_cubes(
     return tracker.update(
         floor_dets,
         now_s,
+        occluders=occluders,
     )
+
+
+def _apply_robot_pose_offset(
+    x_m: float,
+    y_m: float,
+    theta_rad: float,
+    *,
+    heading_offset_rad: float,
+    position_offset_m: tuple[float, float],
+) -> tuple[float, float, float]:
+    """Applies per-robot heading and (forward_m, left_m) calibration offsets."""
+    final_theta = wrap_angle_rad(theta_rad + heading_offset_rad)
+    forward_m, left_m = position_offset_m
+    cos_theta = math.cos(final_theta)
+    sin_theta = math.sin(final_theta)
+    world_x = x_m + (forward_m * cos_theta - left_m * sin_theta)
+    world_y = y_m + (forward_m * sin_theta + left_m * cos_theta)
+    return world_x, world_y, final_theta
 
 
 def _detect_triangle_robot_poses(
@@ -178,6 +313,7 @@ def _detect_triangle_robot_poses(
         pose = triangle_pose(
             robot_mask,
             min_area_px=config.robot_min_area_px,
+            heading_rule=config.triangle_heading_rule,
         )
         if pose is None:
             continue
@@ -200,11 +336,24 @@ def _detect_triangle_robot_poses(
             theta_img=theta_img,
             step_px=HEADING_STEP_PX,
         )
+        world_x, world_y, final_theta = _apply_robot_pose_offset(
+            float(corrected_floor[0, 0]),
+            float(corrected_floor[0, 1]),
+            theta_world,
+            heading_offset_rad=config.robot_heading_offsets_rad.get(
+                robot_name,
+                0.0,
+            ),
+            position_offset_m=config.robot_position_offsets_m.get(
+                robot_name,
+                (0.0, 0.0),
+            ),
+        )
         poses[robot_name] = RobotPose(
             name=robot_name,
-            x=float(corrected_floor[0, 0]),
-            y=float(corrected_floor[0, 1]),
-            theta=theta_world,
+            x=world_x,
+            y=world_y,
+            theta=final_theta,
             confidence=DEFAULT_DETECTION_CONFIDENCE,
         )
 

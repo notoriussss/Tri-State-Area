@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Tri-State-Area Perry Simulator Panel</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      margin: 20px;
+      background: #141414;
+      color: #f0f0f0;
+    }
+    h1 {
+      margin: 0 0 12px 0;
+      font-size: 20px;
+      color: #d4d4d8;
+    }
+    .status-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 16px;
+      padding: 16px;
+      background: #1e1e22;
+      border: 1px solid #333;
+      border-radius: 8px;
+      margin-bottom: 16px;
+    }
+    .state-badge {
+      font-size: 28px;
+      font-weight: 700;
+      padding: 8px 16px;
+      border-radius: 6px;
+      background: #27272a;
+      letter-spacing: 0.04em;
+    }
+    .state-FREE { color: #4ade80; border: 1px solid #16a34a; }
+    .state-RECEIVING { color: #60a5fa; border: 1px solid #2563eb; }
+    .state-PICKING, .state-DROPPING { color: #fbbf24; border: 1px solid #d97706; }
+    .state-SCANNING { color: #22d3ee; border: 1px solid #0891b2; }
+    .state-STOP, .state-BLOCKED { color: #f87171; border: 1px solid #dc2626; }
+    .meta-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-family: monospace;
+      font-size: 14px;
+    }
+    .meta-item {
+      background: #26262b;
+      padding: 6px 10px;
+      border-radius: 4px;
+    }
+    .gate-open { color: #4ade80; font-weight: 700; }
+    .gate-closed { color: #f87171; font-weight: 700; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: #1e1e22;
+      border: 1px solid #333;
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .card h2 {
+      margin: 0 0 10px 0;
+      font-size: 14px;
+      text-transform: uppercase;
+      color: #a1a1aa;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    button {
+      padding: 8px 12px;
+      border: 1px solid #444;
+      background: #27272a;
+      color: #f0f0f0;
+      cursor: pointer;
+      border-radius: 4px;
+      font-size: 13px;
+    }
+    button:hover { background: #3f3f46; }
+    button.active {
+      background: #2563eb;
+      border-color: #3b82f6;
+      font-weight: 600;
+    }
+    button.danger {
+      border-color: #b91c1c;
+      background: #450a0a;
+    }
+    .cube-count {
+      font-size: 20px;
+      font-weight: 700;
+      font-family: monospace;
+      min-width: 32px;
+      text-align: center;
+    }
+    .error-banner {
+      display: none;
+      margin-bottom: 12px;
+      padding: 10px 14px;
+      background: #450a0a;
+      border: 1px solid #dc2626;
+      color: #fecaca;
+      border-radius: 6px;
+      font-size: 14px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: monospace;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid #2e2e33;
+    }
+    th { color: #a1a1aa; }
+  </style>
+</head>
+<body>
+  <h1>Perry Simulator Control Panel</h1>
+  <div id="error-banner" class="error-banner"></div>
+
+  <div class="status-header">
+    <div id="state-badge" class="state-badge state-FREE">FREE</div>
+    <div class="meta-grid">
+      <div class="meta-item">Mode: <strong id="meta-mode">auto</strong></div>
+      <div class="meta-item">Occupant: <strong id="meta-occupant">""</strong></div>
+      <div class="meta-item">Holder: <strong id="meta-holder">--</strong></div>
+      <div class="meta-item">Lease: <strong id="meta-lease">0.0 s</strong></div>
+      <div class="meta-item">Gate: <strong id="meta-gate" class="gate-open">OPEN</strong></div>
+      <div class="meta-item">Parked OK: <strong id="meta-parked">yes</strong></div>
+      <div class="meta-item">Carrying: <strong id="meta-carrying">no</strong></div>
+      <div class="meta-item">Queue: <strong id="meta-queue">[]</strong></div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Mode &amp; Park Sensor</h2>
+      <div class="btn-row">
+        <button id="btn-mode-auto" onclick="sendCmd('set_mode', {mode: 'auto'})">AUTO</button>
+        <button id="btn-mode-manual" onclick="sendCmd('set_mode', {mode: 'manual'})">MANUAL</button>
+        <button id="btn-parked-toggle" onclick="toggleParked()">Toggle Parked OK</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Perry State</h2>
+      <div class="btn-row" id="state-buttons">
+        <button data-state="STOP" onclick="setState('STOP')">STOP</button>
+        <button data-state="SCANNING" onclick="setState('SCANNING')">SCANNING</button>
+        <button data-state="FREE" onclick="setState('FREE')">FREE</button>
+        <button data-state="RECEIVING" onclick="setState('RECEIVING')">RECEIVING</button>
+        <button data-state="PICKING" onclick="setState('PICKING')">PICKING</button>
+        <button data-state="DROPPING" onclick="setState('DROPPING')">DROPPING</button>
+        <button data-state="BLOCKED" onclick="setState('BLOCKED')">BLOCKED</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Zone Cubes &amp; Turns</h2>
+      <div class="btn-row" style="margin-bottom: 10px;">
+        <button onclick="adjustCubes(-1)">-1 Cube</button>
+        <span id="zone-cubes-val" class="cube-count">0</span>
+        <button onclick="adjustCubes(1)">+1 Cube</button>
+      </div>
+      <div class="btn-row">
+        <button onclick="sendCmd('force_grant', {robot: 'phineas'})">Grant Phineas</button>
+        <button onclick="sendCmd('force_grant', {robot: 'ferb'})">Grant Ferb</button>
+        <button class="danger" onclick="sendCmd('force_release', {})">Force Release</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Deliveries (Total: <span id="delivered-total">0</span>)</h2>
+      <div class="btn-row" style="margin-bottom: 8px;">
+        <button onclick="sendCmd('add_delivery', {color: 'blue'})">+ Blue</button>
+        <button onclick="sendCmd('add_delivery', {color: 'yellow'})">+ Yellow</button>
+        <button onclick="sendCmd('add_delivery', {color: 'red'})">+ Red</button>
+      </div>
+      <div class="meta-grid">
+        <div class="meta-item">Blue: <strong id="count-blue">0</strong></div>
+        <div class="meta-item">Yellow: <strong id="count-yellow">0</strong></div>
+        <div class="meta-item">Red: <strong id="count-red">0</strong></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Recent Events (Last 30)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Timestamp (s)</th>
+          <th>Kind</th>
+          <th>Robot</th>
+          <th>Detail</th>
+        </tr>
+      </thead>
+      <tbody id="events-body"></tbody>
+    </table>
+  </div>
+
+  <script>
+    let latestState = {
+      zone_cubes: 0,
+      parked_ok: true,
+    };
+
+    function showError(message) {
+      const banner = document.getElementById("error-banner");
+      if (!message) {
+        banner.style.display = "none";
+        banner.textContent = "";
+        return;
+      }
+      banner.textContent = message;
+      banner.style.display = "block";
+    }
+
+    async function sendCmd(command, payload) {
+      try {
+        const resp = await fetch("/api/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.assign({ command: command }, payload)),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showError(data.error || "Command failed");
+          return;
+        }
+        showError("");
+        if (data.state) {
+          renderState(data.state);
+        } else {
+          await pollState();
+        }
+      } catch (err) {
+        showError("Network error: " + String(err));
+      }
+    }
+
+    function setState(stateName) {
+      sendCmd("set_state", { state: stateName });
+    }
+
+    function adjustCubes(delta) {
+      const next = Math.max(0, Number(latestState.zone_cubes || 0) + delta);
+      sendCmd("set_zone_cubes", { zone_cubes: next });
+    }
+
+    function toggleParked() {
+      sendCmd("set_parked_ok", { parked_ok: !Boolean(latestState.parked_ok) });
+    }
+
+    function renderEvents(events) {
+      const tbody = document.getElementById("events-body");
+      const items = Array.isArray(events) ? events.slice().reverse() : [];
+      const rows = items.map((ev) => {
+        const tr = document.createElement("tr");
+        const cells = [
+          Number(ev.timestamp || 0).toFixed(2),
+          String(ev.kind || ""),
+          String(ev.robot || "-"),
+          String(ev.detail || ""),
+        ];
+        for (const text of cells) {
+          const td = document.createElement("td");
+          td.textContent = text;
+          tr.appendChild(td);
+        }
+        return tr;
+      });
+      tbody.replaceChildren(...rows);
+    }
+
+    function renderState(s) {
+      latestState = s;
+      const badge = document.getElementById("state-badge");
+      badge.textContent = s.state;
+      badge.className = "state-badge state-" + s.state;
+
+      document.getElementById("meta-mode").textContent = s.mode;
+      document.getElementById("meta-occupant").textContent =
+        s.occupant_msg === "" ? '"" (free)' : s.occupant_msg;
+      document.getElementById("meta-holder").textContent = s.holder || "--";
+      document.getElementById("meta-lease").textContent =
+        Number(s.lease_remaining_s || 0).toFixed(1) + " s";
+
+      const gateEl = document.getElementById("meta-gate");
+      gateEl.textContent = s.gate_closed ? "CLOSED" : "OPEN";
+      gateEl.className = s.gate_closed ? "gate-closed" : "gate-open";
+
+      document.getElementById("meta-parked").textContent = s.parked_ok ? "yes" : "no";
+      document.getElementById("meta-carrying").textContent = s.carrying ? "yes" : "no";
+      document.getElementById("meta-queue").textContent = JSON.stringify(s.queue || []);
+      document.getElementById("zone-cubes-val").textContent = String(s.zone_cubes || 0);
+
+      document.getElementById("btn-mode-auto").classList.toggle("active", s.mode === "auto");
+      document.getElementById("btn-mode-manual").classList.toggle("active", s.mode === "manual");
+
+      const stateButtons = document.querySelectorAll("#state-buttons button");
+      for (const btn of stateButtons) {
+        btn.classList.toggle("active", btn.dataset.state === s.state);
+      }
+
+      const counts = s.delivered_by_color || {};
+      document.getElementById("delivered-total").textContent = String(s.delivered_total || 0);
+      document.getElementById("count-blue").textContent = String(counts.blue || 0);
+      document.getElementById("count-yellow").textContent = String(counts.yellow || 0);
+      document.getElementById("count-red").textContent = String(counts.red || 0);
+      renderEvents(s.events);
+    }
+
+    async function pollState() {
+      try {
+        const resp = await fetch("/api/state");
+        if (!resp.ok) {
+          return;
+        }
+        const data = await resp.json();
+        renderState(data);
+      } catch (_err) {}
+    }
+
+    setInterval(pollState, 500);
+    pollState();
+  </script>
+</body>
+</html>

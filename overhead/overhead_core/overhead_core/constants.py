@@ -25,6 +25,13 @@ APPROX_EPSILON_GROWTH: float = 1.2
 # Cube tracker parameters
 DEFAULT_MAX_JUMP_M: float = 0.05
 DEFAULT_GRACE_S: float = 2.0
+# Robots push cubes at most 0.24 m/s, so 0.35 m/s gives margin for pose jitter.
+CUBE_MAX_SPEED_MPS: float = 0.35
+CUBE_MAX_ASSOC_DISTANCE_M: float = 0.30
+CUBE_OCCLUSION_RADIUS_M: float = 0.25
+CUBE_OCCLUDED_GRACE_S: float = 10.0
+# Fleet requires >= 0.5 confidence, so occluded cubes keep their target id while pushed or carried.
+CUBE_OCCLUDED_MIN_CONFIDENCE: float = 0.7
 
 # Detection parameters
 DEFAULT_MIN_AREA_PX: int = 150
@@ -73,7 +80,8 @@ class ViewerView(StrEnum):
 
 # Viewer pipeline geometry and detection defaults
 DEFAULT_DARK_THRESH: int = 70
-DEFAULT_ROBOT_MIN_AREA_PX: int = 50
+DEFAULT_ROBOT_MIN_AREA_PX: int = 1200
+ROBOT_HULL_DILATION_PX: int = 25
 DEFAULT_RECTIFY_PX_PER_M: float = 500.0
 HEADING_STEP_PX: float = 20.0
 METERS_TO_CM: float = 100.0
@@ -87,27 +95,42 @@ DEFAULT_CUBE_HSV_RANGES: dict[
 ] = {
     # Lower hue 110 excludes the blue delivery-zone background (~101); cubes are 118-125
     CubeColor.BLUE.value: [
-        ((110, 80, 25), (135, 255, 255)),
+        ((110, 45, 25), (135, 255, 255)),
     ],
     CubeColor.YELLOW.value: [
         ((20, 100, 55), (35, 255, 255)),
     ],
     CubeColor.RED.value: [
-        ((0, 120, 55), (10, 255, 255)),
-        ((170, 120, 55), (180, 255, 255)),
+        ((0, 90, 55), (10, 255, 255)),
+        ((170, 90, 55), (180, 255, 255)),
     ],
 }
 
+# Provisional name-to-color mapping until the team confirms which robot wears which triangle.
 DEFAULT_ROBOT_HSV_RANGES: dict[
     str,
     list[tuple[tuple[int, int, int], tuple[int, int, int]]],
 ] = {
     RobotName.PHINEAS.value: [
-        ((40, 100, 100), (80, 255, 255)),
+        ((0, 100, 100), (4, 255, 255)),
+        ((170, 100, 100), (180, 255, 255)),
     ],
     RobotName.FERB.value: [
-        ((140, 100, 100), (165, 255, 255)),
+        ((6, 150, 60), (20, 255, 255)),
     ],
+}
+
+# Per-robot triangle marker calibration offsets (0.0 until measured on physical robots).
+DEFAULT_ROBOT_HEADING_OFFSETS_RAD: dict[str, float] = {
+    RobotName.PHINEAS.value: 0.0,
+    RobotName.FERB.value: 0.0,
+}
+
+# Robot-frame (forward_m, left_m) position offsets applied after heading offset.
+# Estimated from photos 2026-11-24, verify with a robot at a known position.
+DEFAULT_ROBOT_POSITION_OFFSETS_M: dict[str, tuple[float, float]] = {
+    RobotName.PHINEAS.value: (0.08, 0.0),
+    RobotName.FERB.value: (0.08, 0.0),
 }
 
 # Viewer drawing colors (BGR) and styles
@@ -167,7 +190,7 @@ VIEWER_TEXT_CALIBRATION_HINT: str = "Arena corners not detected"
 
 # Standalone web viewer server and CLI defaults
 DEFAULT_WEB_HOST: str = "0.0.0.0"
-DEFAULT_WEB_PORT: int = 8080
+DEFAULT_WEB_PORT: int = 8082
 DEFAULT_CAMERA_INDEX: int = 0
 DEFAULT_CAPTURE_WIDTH_PX: int = 1280
 DEFAULT_CAPTURE_HEIGHT_PX: int = 720
@@ -188,9 +211,29 @@ HTTP_PATH_INDEX: str = "/"
 HTTP_PATH_STREAM_PREFIX: str = "/stream/"
 HTTP_PATH_STREAM_SUFFIX: str = ".mjpg"
 HTTP_PATH_SNAPSHOT: str = "/snapshot.jpg"
+HTTP_PATH_FRAME: str = "/frame.jpg"
 HTTP_PATH_RECALIBRATE: str = "/recalibrate"
 HTTP_PATH_STATUS: str = "/status"
 HTTP_QUERY_VIEW_KEY: str = "view"
+MSG_NO_FRAME_AVAILABLE: str = "No frame captured yet"
+
+# HTTP frame source defaults and logging
+HTTP_URL_PREFIX: str = "http://"
+HTTPS_URL_PREFIX: str = "https://"
+HTTP_URL_PREFIXES: tuple[str, str] = (
+    HTTP_URL_PREFIX,
+    HTTPS_URL_PREFIX,
+)
+HTTP_FRAME_TIMEOUT_S: float = 1.0
+HTTP_ERROR_KEY_PREFIX: str = "http"
+URL_ERROR_KEY_PREFIX: str = "url"
+IO_ERROR_KEY_PREFIX: str = "io"
+HTTP_FRAME_EMPTY_ERROR_KEY: str = "empty"
+HTTP_FRAME_DECODE_ERROR_KEY: str = "decode"
+LOG_HTTP_FRAME_FETCH_FAILED_FMT: str = "Failed to fetch HTTP frame from %s: %s"
+LOG_HTTP_FRAME_EMPTY_FMT: str = "Received empty HTTP frame payload from %s."
+LOG_HTTP_FRAME_DECODE_FAILED_FMT: str = "Failed to decode HTTP JPEG frame from %s."
+LOG_HTTP_FRAME_RECOVERED_FMT: str = "Recovered HTTP frame stream from %s."
 
 MJPEG_BOUNDARY: str = "frame"
 CONTENT_TYPE_HTML: str = "text/html; charset=utf-8"
@@ -208,8 +251,11 @@ ARENA_ASPECT_TOLERANCE_RATIO: float = 0.15
 NO_FRAME_TIMEOUT_S: float = 0.5
 CAMERA_RETRY_S: float = 1.0
 
-# Lost robot hold timing default
-ROBOT_HOLD_S: float = 0.5
+# Lost robot hold timing and confidence decay defaults.
+# Fleet world_model.py requires MIN_OBSERVATION_CONFIDENCE = 0.5, so holding from 1.0 down to
+# 0.55 over 0.8 s keeps the pose usable for the full hold window instead of dropping at 0.25 s.
+ROBOT_HOLD_S: float = 0.8
+ROBOT_HOLD_MIN_CONFIDENCE: float = 0.55
 
 # Velocity estimation defaults
 VELOCITY_SMOOTHING_ALPHA: float = 0.5
@@ -217,9 +263,20 @@ MIN_VELOCITY_DT_S: float = 0.005
 VELOCITY_MAX_GAP_S: float = 0.5
 
 # Obstacle safety radii
-RED_CUBE_SAFETY_M: float = 0.17
-ROBOT_SAFETY_M: float = 0.17
-CUBE_SAFETY_M: float = 0.05
+# Red cube keep-out radius for the robot centre, built from measured geometry (photos 2026-11-24,
+# about 1.03 mm per pixel): the robot is 0.161 m wide, a cube is about 0.025 m wide, and the pose
+# estimate may be off by about 0.015 m (estimate; verify with a robot at a known position).
+# The scoop reaches 0.145 m ahead of the centre, further than this radius; the STOP distance
+# covers that direction.
+ROBOT_HALF_WIDTH_M: float = 0.0805
+CUBE_HALF_DIAGONAL_M: float = 0.0177
+POSE_ERROR_MARGIN_M: float = 0.015
+RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M
+# Robot keep-out radius against other robots: the scoop reaches 0.145 m ahead of the centre
+# (measured from the photos) plus half of the pose error margin, since both robots carry it.
+ROBOT_SCOOP_REACH_M: float = 0.145
+ROBOT_SAFETY_M: float = ROBOT_SCOOP_REACH_M + POSE_ERROR_MARGIN_M / 2
+CUBE_SAFETY_M: float = CUBE_HALF_DIAGONAL_M + POSE_ERROR_MARGIN_M
 CARRY_EXTENSION_M: float = 0.025
 
 
@@ -243,10 +300,10 @@ RAY_ENDPOINT_TOLERANCE: float = 1e-9
 # Collision assessment thresholds and defaults
 COLLISION_CONE_HALF_ANGLE_RAD: float = math.pi / 3.0
 COLLISION_CONE_RAY_COUNT: int = 13
-COLLISION_SLOW_DIST_M: float = 0.60
-COLLISION_STOP_DIST_M: float = 0.40
-COLLISION_SLOW_TTC_S: float = 2.0
-COLLISION_STOP_TTC_S: float = 1.0
+COLLISION_SLOW_DIST_M: float = 0.30
+COLLISION_STOP_DIST_M: float = 0.15
+COLLISION_SLOW_TTC_S: float = 1.2
+COLLISION_STOP_TTC_S: float = 0.6
 VELOCITY_ZERO_EPSILON: float = 1e-12
 
 
@@ -343,8 +400,16 @@ class RobotDetector(StrEnum):
     ARUCO = "aruco"
 
 
-# ArUco robot marker detection defaults
+class TriangleHeadingRule(StrEnum):
+    """Rules for computing robot heading from a detected triangle's vertices."""
+
+    LONGEST_SIDE_NORMAL = "longest_side_normal"
+    OPPOSITE_SHORTEST_SIDE = "opposite_shortest_side"
+
+
+# ArUco and triangle robot marker detection defaults
 DEFAULT_ROBOT_DETECTOR: RobotDetector = RobotDetector.TRIANGLE
+DEFAULT_TRIANGLE_HEADING_RULE: TriangleHeadingRule = TriangleHeadingRule.LONGEST_SIDE_NORMAL
 DEFAULT_ARUCO_DICTIONARY: str = "DICT_4X4_50"
 ARUCO_ID_PHINEAS: int = 0
 ARUCO_ID_FERB: int = 1
@@ -357,9 +422,10 @@ DEFAULT_ARUCO_HEADING_OFFSET_RAD: float = 0.0
 ARUCO_DICT_PREFIX: str = "DICT_"
 ERR_UNKNOWN_ARUCO_DICTIONARY_FMT: str = "Unknown ArUco dictionary: '{}'."
 ERR_UNKNOWN_ROBOT_DETECTOR_FMT: str = "Unknown robot detector: '{}'."
+ERR_UNKNOWN_TRIANGLE_HEADING_RULE_FMT: str = "Unknown triangle heading rule: '{}'."
 
 # Upper area bound rejecting large non-cube blobs such as robot markers
-MAX_CUBE_AREA_PX: int = 1500
+MAX_CUBE_AREA_PX: int = 1000
 
 # Safety overlay colors, geometry, and blending constants
 COLOR_BGR_AMBER: tuple[int, int, int] = (0, 191, 255)
@@ -381,3 +447,171 @@ RADAR_SPOKE_MAX_LEN_PX: float = 60.0
 ZONE_OUTLINE_THICKNESS_PX: int = 2
 SAFETY_LABEL_OFFSET_Y_PX: int = 18
 STATUS_FLOAT_PRECISION: int = 3
+
+# Robot link check defaults, web status schema keys, and diagnostic messages
+DEFAULT_ROBOT_HOSTS: tuple[str, ...] = (
+    "10.76.16.46",
+    "10.76.16.45",
+)
+DEFAULT_ROBOT_WEB_PORT: int = 8081
+DEFAULT_ROBOT_LINK_LISTEN_S: float = 15.0
+ROBOT_LINK_MAX_AGE_S: float = 2.0
+ROBOT_WEB_REQUEST_TIMEOUT_S: float = 2.0
+ROBOT_WEB_STATUS_PATH: str = "/api/status"
+ROBOT_WEB_URL_FMT: str = "http://{}:{}{}"
+ROBOT_WEB_NO_CAMERA_TEXT: str = "no camera"
+ROBOT_WEB_NO_AGE_TEXT: str = "none"
+ROBOT_WEB_AGE_UNIT_SUFFIX: str = "s"
+MIN_PORT_NUMBER: int = 1
+MAX_PORT_NUMBER: int = 65535
+ROBOT_LINK_POLL_PERIOD_S: float = 0.05
+ROBOT_LINK_THREAD_JOIN_TIMEOUT_S: float = 0.5
+ROBOT_LINK_PROBLEM_SEPARATOR: str = ", "
+ROBOT_LINK_STATUS_OK: str = "OK"
+
+ROBOT_WEB_KEY_ROBOT_NAME: str = "robot_name"
+ROBOT_WEB_KEY_AUTO_ENABLED: str = "auto_enabled"
+ROBOT_WEB_KEY_HAL_MODE: str = "hal_mode"
+ROBOT_WEB_KEY_FSM_STATE: str = "fsm_state"
+ROBOT_WEB_KEY_LINE_DETECTED: str = "line_detected"
+ROBOT_WEB_KEY_POSE_TEXT: str = "pose_text"
+ROBOT_WEB_KEY_CAMERA_AGE_TEXT: str = "camera_age_text"
+ROBOT_WEB_KEY_TARGET_CUBE_ID: str = "target_cube_id"
+
+ROBOT_WEB_REQUIRED_KEYS: tuple[str, ...] = (
+    ROBOT_WEB_KEY_ROBOT_NAME,
+    ROBOT_WEB_KEY_AUTO_ENABLED,
+    ROBOT_WEB_KEY_HAL_MODE,
+    ROBOT_WEB_KEY_FSM_STATE,
+    ROBOT_WEB_KEY_LINE_DETECTED,
+    ROBOT_WEB_KEY_POSE_TEXT,
+    ROBOT_WEB_KEY_CAMERA_AGE_TEXT,
+    ROBOT_WEB_KEY_TARGET_CUBE_ID,
+)
+
+ERR_ROBOT_WEB_PAYLOAD_TYPE_FMT: str = "Expected robot web status mapping, got {}."
+ERR_ROBOT_WEB_MISSING_KEY_FMT: str = "Missing required robot web status key: '{}'."
+ERR_ROBOT_WEB_INVALID_FIELD_FMT: str = "Invalid robot web status field '{}': {!r}."
+ERR_ROBOT_WEB_CAMERA_AGE_FMT: str = "Invalid robot camera age text: '{}'."
+ERR_ROBOT_LINK_HOST_MISMATCH_FMT: str = (
+    "Parameters robot_names ({}) and robot_hosts ({}) must have the same length."
+)
+ERR_ROBOT_LINK_EMPTY_ROBOTS: str = "Parameter robot_names must not be empty."
+ERR_ROBOT_LINK_INVALID_LISTEN_S_FMT: str = "Parameter listen_s must be positive, got {}."
+ERR_ROBOT_LINK_INVALID_PORT_FMT: str = "Parameter robot_web_port must be in {}..{}, got {}."
+
+LOG_ROBOT_LINK_START_FMT: str = "Checking robot links for {} over {:.1f}s..."
+LOG_ROBOT_LINK_RESULT_FMT: str = "{}: {}"
+LOG_ROBOT_LINK_WEB_FETCH_FAILED_FMT: str = "Failed to fetch web status for '{}' from {}: {}"
+
+
+class RobotLinkProblem(StrEnum):
+    """Diagnostic failure codes reported when checking a robot link."""
+
+    WEB_UNREACHABLE = "WEB_UNREACHABLE"
+    NO_PLAN_TOPIC = "NO_PLAN_TOPIC"
+    NO_STATUS_TOPIC = "NO_STATUS_TOPIC"
+    ROBOT_WITHOUT_WORLD = "ROBOT_WITHOUT_WORLD"
+    ROBOT_NOT_LOCATED = "ROBOT_NOT_LOCATED"
+
+
+class PerryState(StrEnum):
+    """Operating and safety states reported by Perry and the Perry simulator."""
+
+    STOP = "STOP"
+    SCANNING = "SCANNING"
+    FREE = "FREE"
+    RECEIVING = "RECEIVING"
+    PICKING = "PICKING"
+    DROPPING = "DROPPING"
+    BLOCKED = "BLOCKED"
+
+
+class PerrySimMode(StrEnum):
+    """Operating modes for PerrySimulator."""
+
+    AUTO = "auto"
+    MANUAL = "manual"
+
+
+class PerryEventKind(StrEnum):
+    """Event categories recorded in PerrySimulator's audit log."""
+
+    REQUEST_GRANTED = "request_granted"
+    REQUEST_RENEWED = "request_renewed"
+    REQUEST_DENIED = "request_denied"
+    RELEASED = "released"
+    RELEASE_REJECTED = "release_rejected"
+    LEASE_EXPIRED = "lease_expired"
+    STATE_CHANGED = "state_changed"
+    MODE_CHANGED = "mode_changed"
+    ZONE_CUBES_CHANGED = "zone_cubes_changed"
+    PARKED_CHANGED = "parked_changed"
+    FORCE_GRANTED = "force_granted"
+    FORCE_RELEASED = "force_released"
+    DELIVERY_ADDED = "delivery_added"
+
+
+class PerryPanelCommand(StrEnum):
+    """Supported POST /api/command actions on the Perry puppeteer panel."""
+
+    SET_MODE = "set_mode"
+    SET_STATE = "set_state"
+    SET_ZONE_CUBES = "set_zone_cubes"
+    FORCE_GRANT = "force_grant"
+    FORCE_RELEASE = "force_release"
+    ADD_DELIVERY = "add_delivery"
+    SET_PARKED_OK = "set_parked_ok"
+
+
+# Perry simulator defaults, timings, and limits
+PERRY_ROBOT_NAME: str = "perry"
+PERRY_SIM_LEASE_S: float = 60.0
+PERRY_SIM_FULL_CUBES: int = 2
+PERRY_SIM_QUEUE_TTL_S: float = 3.0
+PERRY_SIM_PICK_S: float = 6.0
+PERRY_SIM_DROP_S: float = 4.0
+PERRY_SIM_RATE_HZ: float = 2.0
+PERRY_SIM_MIN_RATE_HZ: float = 0.1
+PERRY_SIM_DETECT_REAL_S: float = 2.0
+PERRY_SIM_EVENT_LOG_MAXLEN: int = 100
+PERRY_SIM_PANEL_EVENT_LIMIT: int = 30
+PERRY_SIM_ZERO_LEASE_S: float = 0.0
+PERRY_SIM_ZERO_CUBES: int = 0
+PERRY_SIM_NO_DEADLINE_S: float = 0.0
+PERRY_SIM_NO_TIMESTAMP_S: float = 0.0
+
+# Perry puppeteer web panel defaults, routes, and validation error messages
+PERRY_PANEL_PORT: int = 8083
+PERRY_PANEL_HTML_FILENAME: str = "perry_panel.html"
+PERRY_PANEL_PATH_STATE: str = "/api/state"
+PERRY_PANEL_PATH_COMMAND: str = "/api/command"
+PERRY_PANEL_MAX_BODY_BYTES: int = 8192
+PERRY_PANEL_FLOAT_PRECISION: int = 3
+
+ERR_PANEL_INVALID_CONTENT_LENGTH: str = "Invalid or missing Content-Length header."
+ERR_PANEL_BODY_TOO_LARGE: str = "Request body exceeds maximum allowed size."
+ERR_PANEL_INVALID_JSON: str = "Request body must be valid UTF-8 JSON."
+ERR_PANEL_EXPECTED_OBJECT: str = "Request JSON payload must be an object."
+ERR_PANEL_UNKNOWN_COMMAND: str = "Unknown or missing panel command."
+ERR_PANEL_INVALID_MODE: str = "Invalid mode; expected 'auto' or 'manual'."
+ERR_PANEL_INVALID_STATE: str = "Invalid Perry state."
+ERR_PANEL_INVALID_ZONE_CUBES: str = "Invalid zone_cubes; expected a non-negative integer."
+ERR_PANEL_INVALID_ROBOT: str = "Unknown or missing robot name."
+ERR_PANEL_INVALID_COLOR: str = "Unknown or missing cube color."
+ERR_PANEL_INVALID_PARKED_OK: str = "Invalid parked_ok; expected a boolean."
+ERR_PANEL_COMMAND_FAILED: str = "Failed to execute panel command."
+
+ERR_PERRY_SIM_EMPTY_ROBOT: str = "Robot name must not be empty."
+ERR_PERRY_SIM_NEGATIVE_CUBES: str = "zone_cubes must be non-negative, got {}."
+ERR_PERRY_SIM_INVALID_COLOR_FMT: str = "Unknown cube color: '{}'."
+ERR_PERRY_SIM_INVALID_STATE_FMT: str = "Unknown Perry state: '{}'."
+ERR_PERRY_SIM_INVALID_MODE_FMT: str = "Unknown Perry simulator mode: '{}'."
+
+LOG_PERRY_SIM_STARTED_FMT: str = "Perry simulator started in '{}' mode (panel=http://{}:{})."
+LOG_PERRY_SIM_STARTED_NO_PANEL_FMT: str = "Perry simulator started in '{}' mode (panel disabled)."
+LOG_PERRY_SIM_SUBSCRIBERS_FMT: str = "Matched subscribers on the zone occupant topic: {}."
+LOG_PERRY_SIM_REAL_PERRY_DETECTED: str = (
+    "Refusing to start perry_sim: /zone/request already exists on the ROS graph "
+    "(real Perry active)."
+)

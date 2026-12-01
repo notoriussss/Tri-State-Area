@@ -48,7 +48,7 @@ command a robot, decide who yields or grant the zone, it is out of scope.
 | Camera state machine (`STARTING`, `CALIBRATING`, `RUNNING`, `DEGRADED`, `NO_IMAGE`) | `overhead_core/state_machine.py` | Done, tested |
 | Parallax correction | `overhead_core/parallax.py` | Done, tested |
 | Cube detection by HSV | `overhead_core/cubes.py` | Done, tested on synthetic images and real arena photo |
-| Triangle pose (centroid + tip heading) | `overhead_core/triangle.py` | Done, tested on synthetic images (see Open defects for provisional red marker) |
+| Triangle pose (centroid + tip heading) | `overhead_core/triangle.py` | Done, tested on synthetic images and two-robot photo (heading and centre offsets pending calibration) |
 | ArUco robot marker detector | `overhead_core/aruco_robots.py` | Done, tested on synthetic images (not yet glued on a robot) |
 | Cube tracker with stable ids and occlusion grace | `overhead_core/tracker.py` | Done, tested |
 | Lost robot hold filter with confidence decay | `overhead_core/robot_hold.py` | Done, tested |
@@ -60,7 +60,11 @@ command a robot, decide who yields or grant the zone, it is out of scope.
 | Overhead node: `/world/state`, `/world/sensors`, `/world/get`, `/world/corridor_free`, `/world/image`, `/overhead/recalibrate` | `overhead_ros/overhead_node.py`, `overhead_ros/node_parameters.py`, `overhead_ros/world_publishers.py`, `overhead_ros/safety_inputs.py`, `overhead_ros/conversions.py` | Verified on ROS 2 Lyrical in container (still photos); **never run with a real robot or on the Raspberry Pi** |
 | Manipulator relay node: `/<robot>/zone/request`, `/<robot>/zone/release`, `/<robot>/zone/occupant` | `overhead_ros/manipulator_relay_node.py` | Verified on ROS 2 Lyrical in container (`FakePerry`); **never run with real Perry/robots or on the Raspberry Pi** |
 | Viewer node: world, robots and fleet plans drawn over the image | `overhead_ros/viewer_node.py` | Written, never run on hardware display |
+| Robot link check (pure core + one-shot ROS CLI) | `overhead_core/robot_link.py`, `overhead_ros/robot_link_check_node.py`, `overhead_ros/config/robots.yaml` | Done, core tested; ROS CLI pending field test |
+| Perry simulator + puppeteer web panel | `overhead_core/perry_sim.py`, `overhead_core/perry_panel.py`, `overhead_ros/perry_sim_node.py`, `overhead_ros/launch/perry_sim.launch.py` | Done, core and ROS integration tested; never run alongside real Perry |
 | Multi-arch Docker image & test runner (ROS 2 Lyrical) | `overhead/docker/` (`Dockerfile`, `compose.yaml`, `run-tests.sh`) | Done, verified on PC |
+| Live start: `live.launch.py` (overhead + Perry sim) and `start-live.ps1` | `overhead_ros/launch/live.launch.py`, `overhead/wsl/start-live.ps1` | Verified 2026-12-01 with both real robots receiving `/world/state` (poses, camera age under 0.1 s); never run in AUTO |
+| Windows/WSL2 mirrored DDS link setup | `overhead/wsl/` (`robots.env`, `setup-wsl.ps1`, `wsl-entrypoint.sh`, `README.md`) | Done, pending Windows + Wi-Fi field test |
 | Messages | `interfaces/tsa_interfaces/` | Contract v0 + O7/O20 proposals (pending approval) |
 
 Development machines may be Windows without ROS. Pure tests (`python -m pytest
@@ -88,8 +92,8 @@ real robot, real Perry, or the Raspberry Pi.
 
 ### Open defects
 
-1. **Provisional red triangle heading and color overlap:** the provisional red triangle marker gives
-   a wrong heading (about `-112` degrees instead of `0`) and shares its color with red cubes.
+1. **Provisional triangle markers pending calibration:** both robots now detected by red and
+   orange provisional triangles; heading and centre offsets pending calibration.
 2. **ArUco marker not yet mounted:** the ArUco marker has not yet been glued onto a physical robot.
 3. **Raspberry Pi performance unmeasured:** tracker stability and publish rates have not yet been
    measured on the Raspberry Pi.
@@ -144,8 +148,9 @@ Tests with synthetic images: good border accepted, cropped or skewed border reje
 **Status:** Done — implemented in `overhead_core/calibration.py` and `overhead_core/arena_calibration.py` with blank-photo ROS test.
 
 **O4. Lost robot handling.** When a triangle is not seen, keep the last pose for
-`ROBOT_HOLD_S = 0.5` with confidence falling linearly to 0, then drop it and enter `DEGRADED`.
-Pure helper in core, tested with fixed timestamps.
+`ROBOT_HOLD_S = 0.8` s with confidence falling linearly from 1.0 down to
+`ROBOT_HOLD_MIN_CONFIDENCE = 0.55` (just above the fleet `MIN_OBSERVATION_CONFIDENCE = 0.5`
+threshold), then drop it and enter `DEGRADED`. Pure helper in core, tested with fixed timestamps.
 **Status:** Done — implemented in `overhead_core/robot_hold.py` and integrated into `overhead_core/world_pipeline.py`.
 
 **O5. Real-photo regression tests.** Add the arena photos (downscaled to 1280 × 720, JPEG,
@@ -182,8 +187,8 @@ consecutive poses, smoothed (exponential, factor as a constant), robust to a ski
 **Status:** Done — implemented and tested in `overhead_core/velocity.py`.
 
 **O9. Obstacles with safety circles (core).** `overhead_core/obstacles.py`: build the list from
-tracked cubes, robots and the arena. Safety radii as constants: `RED_CUBE_SAFETY_M = 0.17`,
-`ROBOT_SAFETY_M = 0.17`, `CUBE_SAFETY_M = 0.05`, `CARRY_EXTENSION_M = 0.025` (added in front
+tracked cubes, robots and the arena. Safety radii as constants: `RED_CUBE_SAFETY_M = 0.113` (robot half width + cube half diagonal + pose error margin),
+`ROBOT_SAFETY_M = 0.152` (scoop reach + half the pose error margin), `CUBE_SAFETY_M = 0.033`, `CARRY_EXTENSION_M = 0.025` (added in front
 of a robot carrying a cube). Arena walls from the arena size. The zone becomes an obstacle for
 every robot except the one named in `/zone/occupant`.
 **Status:** Done — implemented and tested in `overhead_core/obstacles.py` and `overhead_core/world_safety.py`.
@@ -200,9 +205,9 @@ the cone of ±60° around the scoop:
 
 | Level | Free distance in the cone | or time to collision |
 |---|---|---|
-| CLEAR | more than 0.60 m | more than 2 s |
-| SLOW | 0.40 to 0.60 m | 1 to 2 s |
-| STOP | less than 0.40 m | less than 1 s |
+| CLEAR | more than 0.30 m | more than 1.2 s |
+| SLOW | 0.15 to 0.30 m | 0.6 to 1.2 s |
+| STOP | less than 0.15 m | less than 0.6 s |
 
 All thresholds are constants. Tests: head-on robots → STOP, diverging robots → CLEAR,
 obstacle behind the robot does not raise the level.
@@ -294,7 +299,7 @@ Messages are shared by three groups. To add or change anything in `interfaces/ts
 
 ## 7. Open questions (do not decide them alone)
 
-- Red safety radius: 0.17 m, or 0.12 m plus a free corridor (decision D7, to be tested in `sim/`).
+- Red safety radius: overhead now uses 0.113 m, derived from measured geometry (decision D7 asked 0.17 m, or 0.12 m plus a free corridor, to be tested in `sim/`; fleet has not confirmed).
 - Do the robots read their own `RobotObstacles` for a braking reflex, or only the fleet?
 - Triangle colors for Phineas and Ferb (not blue, yellow, red or green).
 - Is the camera exactly above the red dot?
@@ -320,3 +325,14 @@ note the question in the PR.
   `ReentrantCallbackGroup` under `MultiThreadedExecutor`).
 - FastDDS discovery under Docker Desktop requires running multi-process checks inside the same
   container (with `network_mode: host` and an isolated `ROS_DOMAIN_ID` per test run).
+- Live Wi-Fi robot runs from Windows 11 must run inside the `tsa-ros` WSL2 distro with
+  `networkingMode=mirrored`, `ROS_STATIC_PEERS` (`overhead/wsl/robots.env`), and the
+  Windows/Hyper-V firewall rules (`overhead/wsl/setup-wsl.ps1`).
+- **Triangle heading rules (`TriangleHeadingRule` / `triangle_heading_rule`):**
+  - `longest_side_normal` (default): finds the longest edge of the detected triangle (which lies
+    along the robot rear edge on the provisional right-ish markers) and takes its unit normal
+    pointing toward the third (opposite) vertex. The marker position remains the triangle
+    centroid before per-robot calibration offsets.
+  - `opposite_shortest_side`: points from the triangle centroid to the vertex opposite the
+    shortest edge (for elongated isosceles markers as originally assumed in `docs/arena.md`).
+- `perry_sim_node` (`perry_sim`) probes `/zone/request` for `2.0 s` at startup and exits with an error if a real Perry (or `FakePerry`) is already on the ROS graph; never run it alongside the real arm.
