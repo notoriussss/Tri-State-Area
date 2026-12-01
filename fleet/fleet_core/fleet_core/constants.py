@@ -8,8 +8,13 @@ ARENA_WIDTH_M: float = 1.165
 ARENA_HEIGHT_M: float = 0.70
 ARENA_CENTER_X_M: float = ARENA_WIDTH_M / 2.0
 ARENA_CENTER_Y_M: float = ARENA_HEIGHT_M / 2.0
-VIRTUAL_BORDER_MARGIN_M: float = 0.10
-BORDER_PICKUP_MARGIN_M: float = 0.04
+# Keep-out band along the black border for robot centres. 0.15 m discarded cubes that sit up to
+# 0.15 m from a wall (seen on the real arena: a cube at 0.15 m from the bottom wall and one at
+# 0.12 m from the top wall were skipped, so was any cube at 0.14 m from the left wall). A robot is
+# 0.161 m wide (half width 0.081 m), so 0.11 m keeps the body off the tape; the rear triangle stays
+# inside the camera image down to y = -0.03 m.
+VIRTUAL_BORDER_MARGIN_M: float = 0.11
+BORDER_PICKUP_MARGIN_M: float = 0.09
 DELIVER_REALIGN_MARGIN_M: float = 0.14
 PRE_ZONE_X_M: float = 0.85
 ZONE_GREEN_LINE_X_M: float = 1.165
@@ -167,7 +172,7 @@ DEFAULT_BREAK_FRACTIONS: tuple[float, ...] = (
 )
 DEFAULT_BORDER_SWEEP_INWARD_M: float = 0.16
 DEFAULT_BORDER_APPROACH_OFFSET_M: float = 0.10
-DEFAULT_BORDER_SCOOP_LATERAL_M: float = 0.04
+DEFAULT_BORDER_SCOOP_LATERAL_M: float = 0.025
 BORDER_SWEEP_ANGLE_STEPS: int = 24
 DEFAULT_TRANSIT_DETOUR_MARGIN_M: float = 0.03
 MAX_TRANSIT_SEGMENTS: int = 3

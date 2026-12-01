@@ -93,12 +93,12 @@ def test_should_select_border_sweep_when_direct_approach_falls_outside_margin() 
 def test_should_plan_border_sweep_with_pickup_margin_when_cube_near_black_tape() -> None:
     goal_xy = (0.85, 0.25)
 
-    bottom_tape_plan = plan_push((0.60, 0.01), goal_xy, red_positions=())
-    top_border_plan = plan_push((0.44, 0.67), goal_xy, red_positions=())
+    bottom_border_plan = plan_push((0.60, 0.09), goal_xy, red_positions=())
+    top_border_plan = plan_push((0.44, 0.61), goal_xy, red_positions=())
 
-    assert bottom_tape_plan.mode == PushMode.BORDER_SWEEP
-    assert bottom_tape_plan.approach_pose is not None
-    assert bottom_tape_plan.approach_pose.y_m >= NavigationConfig().border_pickup_margin_m
+    assert bottom_border_plan.mode == PushMode.BORDER_SWEEP
+    assert bottom_border_plan.approach_pose is not None
+    assert bottom_border_plan.approach_pose.y_m >= NavigationConfig().border_pickup_margin_m
     assert top_border_plan.mode == PushMode.BORDER_SWEEP
     assert top_border_plan.approach_pose is not None
     assert top_border_plan.approach_pose.y_m <= 0.70 - NavigationConfig().border_pickup_margin_m
@@ -131,3 +131,34 @@ def test_should_detour_around_red_obstacle_when_planning_transit_waypoints() -> 
     detour = waypoints[0]
     assert math.hypot(detour[0] - 0.52, detour[1] - 0.35) >= RED_TRANSIT_RADIUS_M
     assert distance_point_to_segment((0.52, 0.35), start_xy, detour) >= RED_TRANSIT_RADIUS_M
+
+
+def test_should_plan_cubes_near_the_border_when_margin_is_default() -> None:
+    goal_xy = (0.85, 0.25)
+    near_cubes_xy = (
+        (0.60, 0.15),
+        (0.64, 0.58),
+        (0.14, 0.31),
+    )
+
+    for cube_xy in near_cubes_xy:
+        plan = plan_push(
+            cube_xy,
+            goal_xy,
+            (),
+        )
+
+        assert plan.mode != PushMode.UNREACHABLE
+        assert plan.approach_pose is not None
+
+
+def test_should_mark_cube_unreachable_when_it_is_closer_to_the_wall_than_the_robot_half_width() -> (
+    None
+):
+    plan = plan_push(
+        (0.60, 0.05),
+        (0.85, 0.25),
+        (),
+    )
+
+    assert plan.mode == PushMode.UNREACHABLE

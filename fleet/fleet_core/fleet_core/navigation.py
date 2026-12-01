@@ -433,8 +433,9 @@ def _find_border_sweep_candidate(
             approach.x_m,
             approach.y_m,
         )
+        approach_margin = pickup_margin if clamp_approach else config.border_margin_m
         is_valid = (
-            is_inside_virtual_margin(approach_xy, margin_m=pickup_margin)
+            is_inside_virtual_margin(approach_xy, margin_m=approach_margin)
             and is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
             and is_point_clear_of_obstacles(approach_xy, red_obstacles)
             and is_corridor_clear(
@@ -491,8 +492,9 @@ def _clamp_border_approach(
             stage1_goal[0] - clamped_x,
         )
     )
+    forward_m = math.cos(heading) * dx + math.sin(heading) * dy
     lateral_m = abs(-math.sin(heading) * dx + math.cos(heading) * dy)
-    if lateral_m > DEFAULT_BORDER_SCOOP_LATERAL_M:
+    if forward_m <= 0.0 or lateral_m > DEFAULT_BORDER_SCOOP_LATERAL_M:
         return None
 
     return Pose2D(
