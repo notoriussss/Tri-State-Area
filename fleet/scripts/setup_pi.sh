@@ -18,6 +18,7 @@ sudo apt-get install -y \
   python3-lgpio \
   python3-smbus2 \
   i2c-tools \
+  avahi-daemon \
   tmux
 
 if [ -f "$config_txt" ] && ! grep -qx "dtparam=i2c_arm=on" "$config_txt"; then
