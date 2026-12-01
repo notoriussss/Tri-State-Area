@@ -184,10 +184,11 @@ def to_robot_plan_msg(plan: PlanSnapshot) -> RobotPlan:
     msg.name = plan.name
     msg.state = plan.state.to_wire_state()
     msg.target_cube_id = int(plan.target_cube_id)
+    target = plan.target_pose or Pose2D(0.0, 0.0, 0.0)
     msg.target_pose = Pose2DMsg(
-        x=float(plan.target_pose.x_m),
-        y=float(plan.target_pose.y_m),
-        theta=float(plan.target_pose.theta_rad),
+        x=float(target.x_m),
+        y=float(target.y_m),
+        theta=float(target.theta_rad),
     )
     msg.path = [
         Point(

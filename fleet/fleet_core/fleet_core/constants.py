@@ -175,8 +175,11 @@ DEFAULT_BORDER_APPROACH_OFFSET_M: float = 0.10
 DEFAULT_BORDER_SCOOP_LATERAL_M: float = 0.025
 BORDER_SWEEP_ANGLE_STEPS: int = 24
 DEFAULT_TRANSIT_DETOUR_MARGIN_M: float = 0.03
+TARGET_CUBE_AVOID_RADIUS_M: float = 0.06
+TARGET_CUBE_AVOID_MARGIN_M: float = 0.025
 MAX_TRANSIT_SEGMENTS: int = 3
 POINT_EPSILON_M: float = 1e-6
+PLANNER_LOG_CAPACITY: int = 500
 
 # Distributed mission cost, lane, and parking constants
 DEFAULT_PRE_ZONE_UPPER_Y_M: float = 0.40
@@ -223,6 +226,7 @@ DEFAULT_DELIVER_PUSH_SPEED_MPS: float = 0.12
 DEFAULT_DELIVER_MAX_ANGULAR_RADPS: float = 0.50
 DEFAULT_RECOVER_BACKUP_M: float = 0.12
 DEFAULT_MAX_RECOVER_RETRIES: int = 2
+DEFAULT_APPROACH_STALL_TIMEOUT_S: float = 2.0
 DEFAULT_STAGE_ARRIVAL_M: float = 0.05
 DEFAULT_PRE_ZONE_TOLERANCE_M: float = 0.05
 DEFAULT_LINE_ESCAPE_SPEED_MPS: float = 0.10
@@ -391,3 +395,49 @@ class VirtualSensorEvent(StrEnum):
     LEFT_ZONE = "left:zone"
     NEAR_RED_PREFIX = "near:red"
     NEAR_ROBOT = "near:robot"
+
+
+class PlanResultKind(StrEnum):
+    """Outcome of the most recent path/push planning step."""
+
+    NONE = "none"
+    OK = "ok"
+    NO_PATH = "no_path"
+    TARGET_UNREACHABLE = "target_unreachable"
+
+
+class StallReason(StrEnum):
+    """Short machine-readable reason why autonomous velocity command is zero."""
+
+    NONE = ""
+    NO_PATH = "no_path"
+    AT_GOAL_WAITING = "at_goal_waiting"
+    OBSTACLE_STOP = "obstacle_stop"
+    POSE_LOST = "pose_lost"
+    NO_CUBE = "no_cube"
+    ZONE_DENIED = "zone_denied"
+    LINE_STOP = "line_stop"
+    TRAFFIC_WAIT = "traffic_wait"
+    SCOOP_LOSS_WAIT = "scoop_loss_wait"
+    STAGE_TRANSITION = "stage_transition"
+
+
+class PlannerLogEventKind(StrEnum):
+    """Structured event categories exposed via /api/log and file logs."""
+
+    STATE_CHANGE = "state_change"
+    PLAN = "plan"
+    EXCLUDE = "exclude"
+    ZONE_REQUEST = "zone_request"
+    STALL = "stall"
+    POSE_LOST = "pose_lost"
+    MODE = "mode"
+
+
+class ExclusionReason(StrEnum):
+    """Reasons why a cube ID is temporarily excluded from target selection."""
+
+    APPROACH_UNREACHABLE = "approach_unreachable"
+    APPROACH_STALL = "approach_stall"
+    NO_PATH = "no_path"
+    RECOVER_LIMIT = "recover_limit"

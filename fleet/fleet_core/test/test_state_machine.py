@@ -8,10 +8,14 @@ from fleet_core.constants import (
     DEFAULT_PRE_ZONE_UPPER_Y_M,
     CubeColor,
     DeliverPhase,
+    ExclusionReason,
     ObstacleKind,
     ObstacleLevel,
+    PlannerLogEventKind,
     PlannerState,
+    PlanResultKind,
     RobotName,
+    StallReason,
     VirtualSensorEvent,
 )
 from fleet_core.navigation import compute_approach_pose
@@ -1226,3 +1230,140 @@ def test_should_not_abort_or_stop_at_zone_mouth_when_slightly_off_notch_or_guard
     assert out_pushing.state == PlannerState.DELIVER
     assert out_pushing.cmd.vx_mps > 0.0
     assert out_pushing.want_zone is True
+
+
+def test_should_plan_behind_cube_49_and_start_moving_instead_of_stalling() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    _update_scene(
+        model,
+        now_s=19.9,
+        robot_pose=Pose2D(0.80, 0.43, -0.26),
+        cubes=(CubeObservation(49, CubeColor.YELLOW, 0.83, 0.15, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+
+    out = fsm.step(model, CycleInputs(now_s=19.9, dt_s=0.05, line_detected=False))
+
+    assert out.state == PlannerState.GO_TO_APPROACH
+    assert out.plan.target_pose is not None
+    assert out.plan.target_pose.y_m < 0.15
+    assert len(out.plan.path) >= 2
+    assert out.cmd != ZERO_VELOCITY_CMD
+    assert out.stall_reason == StallReason.NONE
+    assert fsm.plan_result.status == PlanResultKind.OK
+
+
+def test_should_replan_and_exclude_cube_when_go_to_approach_stalls_without_path() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    blocking_reds = (
+        CubeObservation(101, CubeColor.RED, 0.62, 0.56, 0.95),
+        CubeObservation(102, CubeColor.RED, 0.62, 0.38, 0.95),
+        CubeObservation(103, CubeColor.RED, 0.76, 0.42, 0.95),
+    )
+    blocked_yellow = CubeObservation(49, CubeColor.YELLOW, 0.88, 0.56, 0.95)
+    backup_yellow = CubeObservation(50, CubeColor.YELLOW, 0.35, 0.25, 0.95)
+
+    _update_scene(
+        model,
+        now_s=10.0,
+        robot_pose=Pose2D(0.20, 0.35, 0.0),
+        cubes=(blocked_yellow, *blocking_reds),
+        robot_name=RobotName.FERB.value,
+    )
+    out_initial = fsm.step(model, CycleInputs(now_s=10.0, dt_s=0.05, line_detected=False))
+    plan_result_initial = fsm.plan_result
+    events_initial = fsm.drain_events()
+    # Add an accessible cube later once stall has started; verify exclusion recovers.
+    _update_scene(
+        model,
+        now_s=12.1,
+        robot_pose=Pose2D(0.20, 0.35, 0.0),
+        cubes=(blocked_yellow, backup_yellow, *blocking_reds),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=12.1, dt_s=0.05, line_detected=False))
+    events_replan = fsm.drain_events()
+    _update_scene(
+        model,
+        now_s=14.2,
+        robot_pose=Pose2D(0.20, 0.35, 0.0),
+        cubes=(blocked_yellow, backup_yellow, *blocking_reds),
+        robot_name=RobotName.FERB.value,
+    )
+    out_excluded = fsm.step(model, CycleInputs(now_s=14.2, dt_s=0.05, line_detected=False))
+    events_exclude = fsm.drain_events()
+    out_next = fsm.step(model, CycleInputs(now_s=14.25, dt_s=0.05, line_detected=False))
+
+    assert out_initial.state == PlannerState.GO_TO_APPROACH
+    assert out_initial.plan.target_pose is not None
+    assert out_initial.plan.target_pose.x_m > 0.50
+    assert out_initial.stall_reason == StallReason.NO_PATH
+    assert plan_result_initial.status == PlanResultKind.NO_PATH
+    assert any(ev.kind == PlannerLogEventKind.STALL for ev in events_initial)
+    assert any("replan_stall" in ev.detail for ev in events_replan)
+    assert out_excluded.state == PlannerState.IDLE
+    assert out_excluded.plan.target_pose is None
+    assert fsm.excluded_reasons == {49: ExclusionReason.NO_PATH.value}
+    assert any(ev.kind == PlannerLogEventKind.EXCLUDE for ev in events_exclude)
+    assert out_next.state == PlannerState.GO_TO_APPROACH
+    assert out_next.plan.target_cube_id == 50
+    assert fsm.plan_result.status == PlanResultKind.OK
+
+
+def test_should_report_null_target_pose_when_camera_lost() -> None:
+    model = _make_world_model()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
+
+    out = fsm.step(model, CycleInputs(now_s=5.0, dt_s=0.05, line_detected=False))
+
+    assert out.state == PlannerState.STOPPED
+    assert out.plan.target_pose is None
+    assert out.stall_reason == StallReason.POSE_LOST
+
+
+def test_should_expose_cmd_raw_and_obstacle_stop_stall_reason_when_guard_blocks() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    model.update_world(
+        WorldSnapshot(
+            received_at_s=1.0,
+            cubes=(CubeObservation(10, CubeColor.YELLOW, 0.70, 0.31, 0.95),),
+            robots=(RobotObservation(RobotName.FERB.value, 0.25, 0.31, 0.0, 0.95),),
+        )
+    )
+    model.update_sensors(
+        VirtualSensorsSnapshot(
+            received_at_s=1.0,
+            robot_distance_m=-1.0,
+            robots_in_zone=(),
+            per_robot={},
+            per_robot_obstacles={
+                RobotName.FERB.value: RobotObstacles(
+                    name=RobotName.FERB.value,
+                    sectors_m=(0.08, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5),
+                    level=ObstacleLevel.STOP,
+                    time_to_collision_s=0.3,
+                    nearest_kind=ObstacleKind.RED_CUBE.value,
+                    nearest_dist_m=0.08,
+                    nearest_bearing_rad=0.0,
+                ),
+            },
+        )
+    )
+
+    out = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+
+    assert out.cmd == ZERO_VELOCITY_CMD
+    assert out.cmd_raw != ZERO_VELOCITY_CMD
+    assert out.stall_reason == StallReason.OBSTACLE_STOP

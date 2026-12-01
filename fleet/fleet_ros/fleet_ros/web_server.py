@@ -9,6 +9,10 @@ from http.server import (
     ThreadingHTTPServer,
 )
 from typing import Any
+from urllib.parse import (
+    parse_qs,
+    urlsplit,
+)
 
 DEFAULT_WEB_HOST: str = "0.0.0.0"
 DEFAULT_WEB_PORT: int = 8081
@@ -338,11 +342,13 @@ class CollectorWebServer:
         get_status: Callable[[], dict[str, Any]],
         on_cmd: Callable[[float, float, float], None],
         on_mode: Callable[[bool], None],
+        get_logs: Callable[[int], list[dict[str, Any]]] | None = None,
     ) -> None:
         """Binds the HTTP server and starts a daemon thread to serve requests."""
         self._get_status = get_status
         self._on_cmd = on_cmd
         self._on_mode = on_mode
+        self._get_logs = get_logs
         handler_cls = self._build_handler()
         self._server = ThreadingHTTPServer(
             (host, port),
@@ -362,6 +368,7 @@ class CollectorWebServer:
     def _build_handler(self) -> type[BaseHTTPRequestHandler]:
         """Creates a request handler bound to this server's callbacks."""
         get_status = self._get_status
+        get_logs = self._get_logs
         on_cmd = self._on_cmd
         on_mode = self._on_mode
 
@@ -370,13 +377,21 @@ class CollectorWebServer:
                 return
 
             def do_GET(self) -> None:  # noqa: N802
-                if self.path == "/":
+                parsed = urlsplit(self.path)
+                if parsed.path == "/":
                     payload = INDEX_HTML.encode("utf-8")
                     self._send_bytes(payload, "text/html; charset=utf-8")
                     return
 
-                if self.path == "/api/status":
+                if parsed.path == "/api/status":
                     payload = json.dumps(get_status()).encode("utf-8")
+                    self._send_bytes(payload, "application/json")
+                    return
+
+                if parsed.path == "/api/log":
+                    since_seq = _parse_since_seq(parsed.query)
+                    entries = get_logs(since_seq) if get_logs is not None else []
+                    payload = json.dumps(entries).encode("utf-8")
                     self._send_bytes(payload, "application/json")
                     return
 
@@ -419,3 +434,15 @@ class CollectorWebServer:
                 self.wfile.write(payload)
 
         return _Handler
+
+
+def _parse_since_seq(query: str) -> int:
+    """Parses the integer `since` query parameter, defaulting to 0."""
+    values = parse_qs(query).get("since")
+    if not values:
+        return 0
+
+    try:
+        return max(0, int(values[0]))
+    except ValueError:
+        return 0

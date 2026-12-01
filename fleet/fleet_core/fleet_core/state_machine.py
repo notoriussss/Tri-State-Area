@@ -8,6 +8,7 @@ from fleet_core.constants import (
     ARENA_CENTER_X_M,
     ARENA_CENTER_Y_M,
     ARENA_HEIGHT_M,
+    DEFAULT_APPROACH_STALL_TIMEOUT_S,
     DEFAULT_CUBE_REID_RADIUS_M,
     DEFAULT_DELIVER_CUBE_DEPTH_M,
     DEFAULT_DELIVER_CURVE_MAX_RAD,
@@ -46,16 +47,22 @@ from fleet_core.constants import (
     POSE_LOST_REPORT_S,
     PRE_ZONE_X_M,
     ROBOT_SAFETY_RADIUS_M,
+    TARGET_CUBE_AVOID_MARGIN_M,
+    TARGET_CUBE_AVOID_RADIUS_M,
     ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
     CubeColor,
     DeliverPhase,
+    ExclusionReason,
     ObstacleKind,
     ObstacleLevel,
+    PlannerLogEventKind,
     PlannerState,
+    PlanResultKind,
     PushMode,
+    StallReason,
     VirtualSensorEvent,
 )
 from fleet_core.controller import (
@@ -88,6 +95,8 @@ from fleet_core.navigation import (
 from fleet_core.types import (
     ZERO_VELOCITY_CMD,
     CubeObservation,
+    PlannerEvent,
+    PlanResultRecord,
     PlanSnapshot,
     Pose2D,
     RobotObstacles,
@@ -132,6 +141,7 @@ class StateMachineConfig:
     deliver_max_angular_radps: float = DEFAULT_DELIVER_MAX_ANGULAR_RADPS
     recover_backup_m: float = DEFAULT_RECOVER_BACKUP_M
     max_recover_retries: int = DEFAULT_MAX_RECOVER_RETRIES
+    approach_stall_timeout_s: float = DEFAULT_APPROACH_STALL_TIMEOUT_S
     stage_arrival_m: float = DEFAULT_STAGE_ARRIVAL_M
     pre_zone_tolerance_m: float = DEFAULT_PRE_ZONE_TOLERANCE_M
     line_escape_speed_mps: float = DEFAULT_LINE_ESCAPE_SPEED_MPS
@@ -174,6 +184,8 @@ class CycleOutput:
     release_zone: bool
     delivered_color: CubeColor | None
     plan: PlanSnapshot
+    cmd_raw: VelocityCmd = ZERO_VELOCITY_CMD
+    stall_reason: StallReason = StallReason.NONE
 
 
 def is_cube_in_scoop(
@@ -394,11 +406,22 @@ class CollectorStateMachine:
         self._last_guard_log: tuple[str, str] | None = None
         self._recover_start_pose: Pose2D | None = None
         self._recover_retries: int = 0
+        self._approach_stall_since_s: float | None = None
+        self._approach_stall_count: int = 0
         self._excluded_ids: set[int] = set()
+        self._excluded_reasons: dict[int, str] = {}
         self._delivered_ok: bool = False
         self._last_cmd: VelocityCmd = ZERO_VELOCITY_CMD
-        self._last_target_pose: Pose2D = Pose2D(0.0, 0.0, 0.0)
+        self._last_target_pose: Pose2D | None = None
         self._last_path: tuple[Point2D, ...] = ()
+        self._last_plan_result: PlanResultRecord = PlanResultRecord(
+            status=PlanResultKind.NONE,
+            t_s=0.0,
+        )
+        self._last_stall_reason: StallReason = StallReason.NONE
+        self._last_logged_stall_reason: StallReason = StallReason.NONE
+        self._last_logged_state: PlannerState = PlannerState.IDLE
+        self._pending_events: list[PlannerEvent] = []
 
     @property
     def state(self) -> PlannerState:
@@ -419,6 +442,27 @@ class CollectorStateMachine:
     def last_guard_event(self) -> tuple[str, str] | None:
         """Returns the active (level, nearest_kind) when obstacle guard acts, else None."""
         return self._last_guard_log
+
+    @property
+    def plan_result(self) -> PlanResultRecord:
+        """Returns the outcome and local timestamp of the last planning call."""
+        return self._last_plan_result
+
+    @property
+    def excluded_reasons(self) -> dict[int, str]:
+        """Returns a mapping from excluded cube ID to exclusion reason."""
+        return dict(self._excluded_reasons)
+
+    @property
+    def stall_reason(self) -> StallReason:
+        """Returns the reason for the last zero command, or StallReason.NONE."""
+        return self._last_stall_reason
+
+    def drain_events(self) -> list[PlannerEvent]:
+        """Returns and clears buffered planner telemetry events."""
+        events = list(self._pending_events)
+        self._pending_events.clear()
+        return events
 
     def pose_lost_duration_s(self, now_s: float) -> float:
         """Returns continuous seconds spent without own overhead pose."""
@@ -450,13 +494,19 @@ class CollectorStateMachine:
         """
         own_pose = world_model.own_pose(inputs.now_s)
         if own_pose is None:
-            return self._handle_camera_loss(inputs.now_s)
+            return self._finalize_output(
+                self._handle_camera_loss(inputs.now_s),
+                now_s=inputs.now_s,
+            )
 
         self._pose_lost_since_s = None
         if inputs.line_detected:
-            return self._handle_line_escape(
-                own_pose,
-                inputs.now_s,
+            return self._finalize_output(
+                self._handle_line_escape(
+                    own_pose,
+                    inputs.now_s,
+                ),
+                now_s=inputs.now_s,
             )
 
         if self._state == PlannerState.STOPPED:
@@ -467,10 +517,14 @@ class CollectorStateMachine:
             inputs,
         )
         if traffic_output is not None:
-            return self._guard_output_with_obstacles(
+            guarded = self._guard_output_with_obstacles(
                 traffic_output,
                 world_model,
                 inputs.now_s,
+            )
+            return self._finalize_output(
+                guarded,
+                now_s=inputs.now_s,
             )
 
         output = self._dispatch_state(
@@ -478,10 +532,14 @@ class CollectorStateMachine:
             world_model,
             inputs,
         )
-        return self._guard_output_with_obstacles(
+        guarded = self._guard_output_with_obstacles(
             output,
             world_model,
             inputs.now_s,
+        )
+        return self._finalize_output(
+            guarded,
+            now_s=inputs.now_s,
         )
 
     def _guard_output_with_obstacles(
@@ -526,6 +584,11 @@ class CollectorStateMachine:
         )
         self._log_guard_event(obstacles)
         self._last_cmd = guarded_cmd
+        stall_reason = (
+            StallReason.OBSTACLE_STOP
+            if guarded_cmd == ZERO_VELOCITY_CMD
+            else output.stall_reason
+        )
         return CycleOutput(
             state=output.state,
             cmd=guarded_cmd,
@@ -534,6 +597,8 @@ class CollectorStateMachine:
             release_zone=output.release_zone,
             delivered_color=output.delivered_color,
             plan=output.plan,
+            cmd_raw=output.cmd_raw,
+            stall_reason=stall_reason,
         )
 
     def _apply_stop_retreat_timeout(
@@ -610,12 +675,16 @@ class CollectorStateMachine:
         if self._pose_lost_since_s is None:
             self._pose_lost_since_s = now_s
         self._obstacle_stop_since_s = None
+        self._approach_stall_since_s = None
         self._last_guard_log = None
+        self._last_target_pose = None
+        self._last_path = ()
         self._controller.reset()
         self._state = PlannerState.STOPPED
         return self._make_output(
             cmd=ZERO_VELOCITY_CMD,
             now_s=now_s,
+            stall_reason=StallReason.POSE_LOST,
         )
 
     def _handle_line_escape(
@@ -667,6 +736,7 @@ class CollectorStateMachine:
             return self._make_output(
                 cmd=ZERO_VELOCITY_CMD,
                 now_s=inputs.now_s,
+                stall_reason=StallReason.TRAFFIC_WAIT,
             )
 
         if self._state == PlannerState.WAIT:
@@ -704,6 +774,11 @@ class CollectorStateMachine:
         if decision.should_park or decision.target_cube is None or decision.push_plan is None:
             self._target_cube_id = None
             self._push_plan = None
+            self._set_plan_result(
+                PlanResultKind.TARGET_UNREACHABLE,
+                now_s=inputs.now_s,
+                detail="no_reachable_cube",
+            )
             self._state = PlannerState.PARKED
             return self._step_parked(
                 own_pose,
@@ -719,8 +794,15 @@ class CollectorStateMachine:
         self._push_plan = decision.push_plan
         self._stage_idx = 0
         self._scoop_lost_since_s = None
+        self._approach_stall_since_s = None
+        self._approach_stall_count = 0
         self._recover_retries = 0
         self._delivered_ok = False
+        self._set_plan_result(
+            PlanResultKind.OK,
+            now_s=inputs.now_s,
+            detail=f"target={self._target_cube_id} mode={decision.push_plan.mode.value}",
+        )
         self._state = PlannerState.GO_TO_APPROACH
         return self._step_go_to_approach(
             own_pose,
@@ -762,6 +844,7 @@ class CollectorStateMachine:
         return self._make_output(
             cmd=cmd,
             now_s=inputs.now_s,
+            stall_reason=StallReason.NO_CUBE if cmd == ZERO_VELOCITY_CMD else StallReason.NONE,
         )
 
     def _step_go_to_approach(
@@ -778,52 +861,18 @@ class CollectorStateMachine:
         if cube is None or is_cube_in_delivery_zone(cube):
             return self._reset_to_idle(inputs.now_s)
 
-        stage_goal = self._active_stage_goal(
+        approach_pose = self._resolve_approach_pose(
             cube,
-            world_model,
-            inputs.now_s,
+            world_model=world_model,
+            now_s=inputs.now_s,
         )
-        if stage_goal is None:
+        if approach_pose is None:
+            self._exclude_cube(
+                cube.cube_id,
+                ExclusionReason.APPROACH_UNREACHABLE,
+                now_s=inputs.now_s,
+            )
             return self._reset_to_idle(inputs.now_s)
-
-        approach_pose = self._active_approach_pose(
-            cube,
-            stage_goal,
-        )
-        approach_margin = (
-            self._config.navigation.border_pickup_margin_m
-            if self._is_border_sweep_stage0()
-            else self._config.navigation.border_margin_m
-        )
-        if not is_inside_virtual_margin(
-            (approach_pose.x_m, approach_pose.y_m),
-            margin_m=approach_margin,
-        ):
-            self._push_plan = None
-            stage_goal = self._active_stage_goal(
-                cube,
-                world_model,
-                inputs.now_s,
-            )
-            if stage_goal is None:
-                self._excluded_ids.add(cube.cube_id)
-                return self._reset_to_idle(inputs.now_s)
-
-            approach_pose = self._active_approach_pose(
-                cube,
-                stage_goal,
-            )
-            retry_margin = (
-                self._config.navigation.border_pickup_margin_m
-                if self._is_border_sweep_stage0()
-                else self._config.navigation.border_margin_m
-            )
-            if not is_inside_virtual_margin(
-                (approach_pose.x_m, approach_pose.y_m),
-                margin_m=retry_margin,
-            ):
-                self._excluded_ids.add(cube.cube_id)
-                return self._reset_to_idle(inputs.now_s)
 
         is_aligned_with_cube = is_at_pose(
             own_pose,
@@ -836,6 +885,8 @@ class CollectorStateMachine:
         )
         if is_aligned_with_cube:
             self._scoop_lost_since_s = None
+            self._approach_stall_since_s = None
+            self._approach_stall_count = 0
             self._push_stage_start_xy = (
                 cube.x_m,
                 cube.y_m,
@@ -852,17 +903,28 @@ class CollectorStateMachine:
             approach_pose,
             world_model=world_model,
             inputs=inputs,
-            extra_obstacles=(
-                (
-                    cube.x_m,
-                    cube.y_m,
-                    self._config.navigation.red_transit_radius_m,
-                ),
+            extra_obstacles=self._target_cube_obstacles(
+                cube,
+                approach_pose,
             ),
+        )
+        stall_output = self._handle_approach_stall(
+            own_pose,
+            cube,
+            cmd=cmd,
+            world_model=world_model,
+            inputs=inputs,
+        )
+        if stall_output is not None:
+            return stall_output
+
+        stall_reason = (
+            self._last_stall_reason if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
         )
         return self._make_output(
             cmd=cmd,
             now_s=inputs.now_s,
+            stall_reason=stall_reason,
         )
 
     def _step_push(
@@ -917,6 +979,7 @@ class CollectorStateMachine:
             return self._make_output(
                 cmd=ZERO_VELOCITY_CMD,
                 now_s=inputs.now_s,
+                stall_reason=StallReason.STAGE_TRANSITION,
             )
 
         if self._push_stage_start_xy is None:
@@ -1021,6 +1084,7 @@ class CollectorStateMachine:
             cmd=ZERO_VELOCITY_CMD,
             now_s=inputs.now_s,
             want_zone=inputs.zone_ready,
+            stall_reason=StallReason.ZONE_DENIED,
         )
 
     def _is_deliver_point_safe(self, point_xy: Point2D) -> bool:
@@ -1333,18 +1397,19 @@ class CollectorStateMachine:
             approach_pose,
             world_model=world_model,
             inputs=inputs,
-            extra_obstacles=(
-                (
-                    cube.x_m,
-                    cube.y_m,
-                    self._config.navigation.red_transit_radius_m,
-                ),
+            extra_obstacles=self._target_cube_obstacles(
+                cube,
+                approach_pose,
             ),
+        )
+        stall_reason = (
+            self._last_stall_reason if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
         )
         return self._make_output(
             cmd=cmd,
             now_s=inputs.now_s,
             want_zone=True,
+            stall_reason=stall_reason,
         )
 
     def _step_deliver_straight_push(
@@ -1504,6 +1569,8 @@ class CollectorStateMachine:
             self._deliver_occlusion_since_s = None
             self._scoop_lost_since_s = None
             self._delivered_ok = False
+            self._last_target_pose = None
+            self._last_path = ()
             self._controller.reset()
             self._state = PlannerState.IDLE
             return self._make_output(
@@ -1511,6 +1578,7 @@ class CollectorStateMachine:
                 now_s=inputs.now_s,
                 release_zone=True,
                 delivered_color=delivered_color,
+                stall_reason=StallReason.NO_CUBE,
             )
 
         reverse_cmd = VelocityCmd(
@@ -1552,13 +1620,18 @@ class CollectorStateMachine:
             self._controller.reset()
             if self._recover_retries > self._config.max_recover_retries:
                 if self._target_cube_id is not None:
-                    self._excluded_ids.add(self._target_cube_id)
+                    self._exclude_cube(
+                        self._target_cube_id,
+                        ExclusionReason.RECOVER_LIMIT,
+                        now_s=inputs.now_s,
+                    )
                 return self._reset_to_idle(inputs.now_s)
 
             self._state = PlannerState.GO_TO_APPROACH
             return self._make_output(
                 cmd=ZERO_VELOCITY_CMD,
                 now_s=inputs.now_s,
+                stall_reason=StallReason.STAGE_TRANSITION,
             )
 
         reverse_cmd = VelocityCmd(
@@ -1593,6 +1666,7 @@ class CollectorStateMachine:
             cmd=ZERO_VELOCITY_CMD,
             now_s=now_s,
             want_zone=want_zone,
+            stall_reason=StallReason.SCOOP_LOSS_WAIT,
         )
 
     def _enter_recover(
@@ -1628,12 +1702,17 @@ class CollectorStateMachine:
         self._deliver_had_cube_in_scoop = False
         self._deliver_occlusion_since_s = None
         self._scoop_lost_since_s = None
+        self._approach_stall_since_s = None
+        self._approach_stall_count = 0
         self._recover_start_pose = None
+        self._last_target_pose = None
+        self._last_path = ()
         self._controller.reset()
         self._state = PlannerState.IDLE
         return self._make_output(
             cmd=ZERO_VELOCITY_CMD,
             now_s=now_s,
+            stall_reason=StallReason.NO_CUBE,
         )
 
     def _current_cube(
@@ -1720,6 +1799,11 @@ class CollectorStateMachine:
             self._stage_idx = 0
 
         if self._push_plan.mode == PushMode.UNREACHABLE or not self._push_plan.waypoints:
+            self._set_plan_result(
+                PlanResultKind.TARGET_UNREACHABLE,
+                now_s=now_s,
+                detail=f"cube={cube.cube_id}",
+            )
             return None
 
         clamped_idx = min(
@@ -1727,6 +1811,144 @@ class CollectorStateMachine:
             len(self._push_plan.waypoints) - 1,
         )
         return self._push_plan.waypoints[clamped_idx]
+
+    def _resolve_approach_pose(
+        self,
+        cube: CubeObservation,
+        *,
+        world_model: WorldModel,
+        now_s: float,
+    ) -> Pose2D | None:
+        """Resolves a border-safe approach pose, replanning once if stage drift invalidates it."""
+        stage_goal = self._active_stage_goal(
+            cube,
+            world_model,
+            now_s,
+        )
+        if stage_goal is None:
+            return None
+
+        approach_pose = self._active_approach_pose(
+            cube,
+            stage_goal,
+        )
+        approach_margin = (
+            self._config.navigation.border_pickup_margin_m
+            if self._is_border_sweep_stage0()
+            else self._config.navigation.border_margin_m
+        )
+        if is_inside_virtual_margin(
+            (approach_pose.x_m, approach_pose.y_m),
+            margin_m=approach_margin,
+        ):
+            return approach_pose
+
+        self._push_plan = None
+        stage_goal = self._active_stage_goal(
+            cube,
+            world_model,
+            now_s,
+        )
+        if stage_goal is None:
+            return None
+
+        retry_pose = self._active_approach_pose(
+            cube,
+            stage_goal,
+        )
+        retry_margin = (
+            self._config.navigation.border_pickup_margin_m
+            if self._is_border_sweep_stage0()
+            else self._config.navigation.border_margin_m
+        )
+        if not is_inside_virtual_margin(
+            (retry_pose.x_m, retry_pose.y_m),
+            margin_m=retry_margin,
+        ):
+            return None
+
+        return retry_pose
+
+    def _target_cube_obstacles(
+        self,
+        cube: CubeObservation,
+        approach_pose: Pose2D,
+    ) -> tuple[CircularObstacle, ...]:
+        """Returns a collision circle around the target cube strictly outside approach_pose."""
+        dist_m = math.hypot(
+            approach_pose.x_m - cube.x_m,
+            approach_pose.y_m - cube.y_m,
+        )
+        safe_radius_m = min(
+            TARGET_CUBE_AVOID_RADIUS_M,
+            max(
+                0.0,
+                dist_m - TARGET_CUBE_AVOID_MARGIN_M,
+            ),
+        )
+        if safe_radius_m <= POINT_EPSILON_M:
+            return ()
+
+        return (
+            (
+                cube.x_m,
+                cube.y_m,
+                safe_radius_m,
+            ),
+        )
+
+    def _handle_approach_stall(
+        self,
+        own_pose: Pose2D,
+        cube: CubeObservation,
+        *,
+        cmd: VelocityCmd,
+        world_model: WorldModel,
+        inputs: CycleInputs,
+    ) -> CycleOutput | None:
+        """Breaks prolonged no_path or zero-velocity stalls in GO_TO_APPROACH."""
+        is_stalled = cmd == ZERO_VELOCITY_CMD or len(self._last_path) < 2
+        if not is_stalled:
+            self._approach_stall_since_s = None
+            return None
+
+        if self._approach_stall_since_s is None:
+            self._approach_stall_since_s = inputs.now_s
+            return None
+
+        elapsed_s = inputs.now_s - self._approach_stall_since_s
+        if elapsed_s < self._config.approach_stall_timeout_s:
+            return None
+
+        if self._approach_stall_count == 0:
+            self._approach_stall_count = 1
+            self._approach_stall_since_s = inputs.now_s
+            self._push_plan = None
+            self._controller.reset()
+            self._record_event(
+                PlannerLogEventKind.PLAN,
+                f"replan_stall cube={cube.cube_id} reason={self._last_stall_reason.value}",
+                now_s=inputs.now_s,
+            )
+            stage_goal = self._active_stage_goal(
+                cube,
+                world_model,
+                inputs.now_s,
+            )
+            if stage_goal is not None:
+                return None
+
+        reason = (
+            ExclusionReason.NO_PATH
+            if self._last_plan_result.status == PlanResultKind.NO_PATH
+            else ExclusionReason.APPROACH_STALL
+        )
+        self._exclude_cube(
+            cube.cube_id,
+            reason,
+            now_s=inputs.now_s,
+        )
+        return self._reset_to_idle(inputs.now_s)
 
     def _is_border_sweep_stage0(self) -> bool:
         """Returns True during the initial inward sweep stage of a border pickup."""
@@ -1799,9 +2021,16 @@ class CollectorStateMachine:
             tuple(obstacles),
             config=self._config.navigation,
         )
+        self._last_target_pose = goal_pose
         if not waypoints:
             self._controller.reset()
             self._last_path = ((own_pose.x_m, own_pose.y_m),)
+            self._last_stall_reason = StallReason.NO_PATH
+            self._set_plan_result(
+                PlanResultKind.NO_PATH,
+                now_s=inputs.now_s,
+                detail=f"goal=({goal_pose.x_m:.2f},{goal_pose.y_m:.2f})",
+            )
             return ZERO_VELOCITY_CMD
 
         next_xy = waypoints[0]
@@ -1821,15 +2050,121 @@ class CollectorStateMachine:
             y_m=next_xy[1],
             theta_rad=target_theta,
         )
-        self._last_target_pose = goal_pose
         self._last_path = (
             (own_pose.x_m, own_pose.y_m),
             *waypoints,
         )
-        return self._controller.step(
+        self._set_plan_result(
+            PlanResultKind.OK,
+            now_s=inputs.now_s,
+        )
+        cmd = self._controller.step(
             own_pose,
             target_pose,
             inputs.dt_s,
+        )
+        self._last_stall_reason = (
+            StallReason.AT_GOAL_WAITING if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
+        )
+        return cmd
+
+    def _exclude_cube(
+        self,
+        cube_id: int,
+        reason: ExclusionReason,
+        *,
+        now_s: float,
+    ) -> None:
+        """Excludes a cube ID with reason and records a telemetry log event."""
+        self._excluded_ids.add(cube_id)
+        self._excluded_reasons[cube_id] = reason.value
+        self._record_event(
+            PlannerLogEventKind.EXCLUDE,
+            f"cube={cube_id} reason={reason.value}",
+            now_s=now_s,
+        )
+
+    def _set_plan_result(
+        self,
+        status: PlanResultKind,
+        *,
+        now_s: float,
+        detail: str = "",
+    ) -> None:
+        """Updates last plan outcome and logs failures or replans."""
+        prev_status = self._last_plan_result.status
+        self._last_plan_result = PlanResultRecord(
+            status=status,
+            t_s=now_s,
+        )
+        if status != PlanResultKind.OK and (status != prev_status or detail):
+            self._record_event(
+                PlannerLogEventKind.PLAN,
+                f"status={status.value} {detail}".strip(),
+                now_s=now_s,
+            )
+
+    def _record_event(
+        self,
+        kind: PlannerLogEventKind,
+        detail: str,
+        *,
+        now_s: float,
+    ) -> None:
+        """Buffers a pure planner event for collector_node logging and /api/log."""
+        self._pending_events.append(
+            PlannerEvent(
+                kind=kind,
+                state=self._state,
+                detail=detail,
+                t_s=now_s,
+            )
+        )
+
+    def _finalize_output(
+        self,
+        output: CycleOutput,
+        *,
+        now_s: float,
+    ) -> CycleOutput:
+        """Normalizes stall_reason and emits state-change and stall telemetry events."""
+        if output.state != self._last_logged_state:
+            self._record_event(
+                PlannerLogEventKind.STATE_CHANGE,
+                (
+                    f"{self._last_logged_state.value}->{output.state.value} "
+                    f"cube={self._target_cube_id or 0}"
+                ),
+                now_s=now_s,
+            )
+            self._last_logged_state = output.state
+
+        stall_reason = (
+            output.stall_reason
+            if output.cmd == ZERO_VELOCITY_CMD
+            else StallReason.NONE
+        )
+        self._last_stall_reason = stall_reason
+        if stall_reason == StallReason.NONE:
+            self._last_logged_stall_reason = StallReason.NONE
+        elif stall_reason != self._last_logged_stall_reason:
+            self._last_logged_stall_reason = stall_reason
+            self._record_event(
+                PlannerLogEventKind.STALL,
+                f"reason={stall_reason.value} cube={self._target_cube_id or 0}",
+                now_s=now_s,
+            )
+
+        return CycleOutput(
+            state=output.state,
+            cmd=output.cmd,
+            allow_line_escape=output.allow_line_escape,
+            want_zone=output.want_zone,
+            release_zone=output.release_zone,
+            delivered_color=output.delivered_color,
+            plan=output.plan,
+            cmd_raw=output.cmd_raw,
+            stall_reason=stall_reason,
         )
 
     def _make_output(
@@ -1841,6 +2176,7 @@ class CollectorStateMachine:
         want_zone: bool = False,
         release_zone: bool = False,
         delivered_color: CubeColor | None = None,
+        stall_reason: StallReason = StallReason.NONE,
     ) -> CycleOutput:
         """Packages the CycleOutput and current PlanSnapshot."""
         self._last_cmd = cmd
@@ -1860,4 +2196,6 @@ class CollectorStateMachine:
             release_zone=release_zone,
             delivered_color=delivered_color,
             plan=plan,
+            cmd_raw=cmd,
+            stall_reason=stall_reason,
         )

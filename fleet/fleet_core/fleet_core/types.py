@@ -8,7 +8,9 @@ from dataclasses import (
 from fleet_core.constants import (
     CubeColor,
     ObstacleLevel,
+    PlannerLogEventKind,
     PlannerState,
+    PlanResultKind,
     RobotMode,
 )
 
@@ -133,9 +135,27 @@ class PlanSnapshot:
     name: str
     state: PlannerState
     target_cube_id: int
-    target_pose: Pose2D
+    target_pose: Pose2D | None
     path: tuple[tuple[float, float], ...]
     received_at_s: float
+
+
+@dataclass(frozen=True)
+class PlanResultRecord:
+    """Outcome and local timestamp of the most recent planning computation."""
+
+    status: PlanResultKind
+    t_s: float
+
+
+@dataclass(frozen=True)
+class PlannerEvent:
+    """Structured state-machine event recorded for logs and /api/log."""
+
+    kind: PlannerLogEventKind
+    state: PlannerState
+    detail: str
+    t_s: float
 
 
 @dataclass(frozen=True)

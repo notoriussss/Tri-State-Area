@@ -1,7 +1,10 @@
 """Thin ROS 2 node running onboard each collector Raspberry Pi 5 (Phineas / Ferb)."""
 
 import math
+import threading
 import time
+from datetime import datetime
+from pathlib import Path
 
 import rclpy
 from fleet_core.constants import (
@@ -36,6 +39,7 @@ from fleet_core.constants import (
     HALF_TRACK_M,
     HALF_WHEELBASE_M,
     PLAN_RATE_HZ,
+    PLANNER_LOG_CAPACITY,
     POSE_LOST_REPORT_S,
     PRE_ZONE_X_M,
     RED_TRANSIT_RADIUS_M,
@@ -49,9 +53,18 @@ from fleet_core.constants import (
     ZONE_MIN_Y_M,
     CubeColor,
     MotorDriverType,
+    PlannerLogEventKind,
+    PlannerState,
+    PlanResultKind,
     RobotMode,
     RobotName,
+    StallReason,
     VirtualSensorEvent,
+)
+from fleet_core.event_log import (
+    PlannerEventLog,
+    format_event_line,
+    summarize_velocity_cmd,
 )
 from fleet_core.hal_guard import (
     HalGuard,
@@ -145,6 +158,7 @@ from fleet_ros.web_server import (
 NODE_NAME = "collector_node"
 DISABLED_PIN = -1
 NO_ADC_CHANNEL = -1
+FLEET_LOG_DIR_NAME = "fleet_logs"
 
 
 class CollectorNode(Node):
@@ -183,12 +197,13 @@ class CollectorNode(Node):
             ),
             auto_enabled=bool(self.get_parameter("auto_enabled").value),
         )
-        self._web_server = self._build_web_server()
-
         self._peer_plan: PlanSnapshot | None = None
         self._latest_plan: PlanSnapshot | None = None
         self._last_cmd: VelocityCmd = ZERO_VELOCITY_CMD
-        self._last_tick_s: float = time.monotonic()
+        self._last_raw_cmd: VelocityCmd = ZERO_VELOCITY_CMD
+        self._last_stall_reason: StallReason = StallReason.NONE
+        self._start_s: float = time.monotonic()
+        self._last_tick_s: float = self._start_s
         self._req_future = None
         self._rel_future = None
         self._req_sent_s: float | None = None
@@ -196,11 +211,21 @@ class CollectorNode(Node):
         self._rel_sent: tuple[bool, str] = (False, "")
         self._pose_lost_since_s: float | None = None
         self._has_logged_pose_lost: bool = False
+        self._log_lock = threading.Lock()
+        self._event_log = PlannerEventLog(capacity=PLANNER_LOG_CAPACITY)
+        self._log_file_path = self._init_log_file_path()
 
+        self._web_server = self._build_web_server()
         self._create_ros_interfaces()
         self._create_timers()
         self.get_logger().info(
             f"CollectorNode started for {self._robot_name} (peer={self._peer_name})."
+        )
+        self._record_log_event(
+            PlannerLogEventKind.MODE,
+            f"started peer={self._peer_name} auto={self._manual.auto_enabled}",
+            t_s=self._start_s,
+            state=self._fsm.state.value,
         )
 
     def _declare_all_parameters(self) -> None:
@@ -441,7 +466,11 @@ class CollectorNode(Node):
         """Updates continuous pose-loss duration and logs transitions at 3 s."""
         if own_pose is not None:
             if self._has_logged_pose_lost:
-                self.get_logger().info("Overhead pose recovered; resuming normal status.")
+                self._record_log_event(
+                    PlannerLogEventKind.POSE_LOST,
+                    "recovered",
+                    t_s=now_s,
+                )
             self._pose_lost_since_s = None
             self._has_logged_pose_lost = False
             return False, 0.0
@@ -456,8 +485,10 @@ class CollectorNode(Node):
         is_lost = lost_s >= POSE_LOST_REPORT_S
         if is_lost and not self._has_logged_pose_lost:
             self._has_logged_pose_lost = True
-            self.get_logger().warning(
-                f"Pose lost for >= {POSE_LOST_REPORT_S:.1f} s; keeping robot stopped.",
+            self._record_log_event(
+                PlannerLogEventKind.POSE_LOST,
+                f"lost >= {POSE_LOST_REPORT_S:.1f}s",
+                t_s=now_s,
             )
         return is_lost, lost_s
 
@@ -478,6 +509,8 @@ class CollectorNode(Node):
         if not self._manual.auto_enabled:
             cmd = self._manual.current_cmd(now_s)
             self._last_cmd = cmd
+            self._last_raw_cmd = cmd
+            self._last_stall_reason = StallReason.NONE
             self._hal.drive(
                 cmd,
                 now_s,
@@ -526,6 +559,9 @@ class CollectorNode(Node):
         )
         self._latest_plan = output.plan
         self._last_cmd = output.cmd
+        self._last_raw_cmd = output.cmd_raw
+        self._last_stall_reason = output.stall_reason
+        self._flush_fsm_events()
         self._hal.drive(
             output.cmd,
             now_s,
@@ -613,6 +649,11 @@ class CollectorNode(Node):
         self._req_sent_s = now_s
         self._req_future = self._req_client.call_async(req)
         self._req_future.add_done_callback(self._on_zone_request_done)
+        self._record_log_event(
+            PlannerLogEventKind.ZONE_REQUEST,
+            "request_sent",
+            t_s=now_s,
+        )
 
     def _send_zone_release(self, now_s: float) -> None:
         """Dispatches an async /zone/release call to Perry's arbiter."""
@@ -628,6 +669,11 @@ class CollectorNode(Node):
         self._rel_sent_s = now_s
         self._rel_future = self._rel_client.call_async(req)
         self._rel_future.add_done_callback(self._on_zone_release_done)
+        self._record_log_event(
+            PlannerLogEventKind.ZONE_REQUEST,
+            f"release_sent delivered={delivered} color={color or 'none'}",
+            t_s=now_s,
+        )
 
     def _on_zone_request_done(self, future) -> None:
         """Handles the async /zone/request response."""
@@ -639,13 +685,28 @@ class CollectorNode(Node):
         try:
             response = future.result()
         except Exception as exc:
-            self.get_logger().warning(f"Zone request failed: {exc}")
+            self._record_log_event(
+                PlannerLogEventKind.ZONE_REQUEST,
+                f"request_error err={exc}",
+                t_s=time.monotonic(),
+            )
             return
 
+        now_s = time.monotonic()
         if response.granted:
             self._zone_client.update(occupant=self._robot_name)
+            self._record_log_event(
+                PlannerLogEventKind.ZONE_REQUEST,
+                "request_granted",
+                t_s=now_s,
+            )
         elif response.holder:
             self._zone_client.update(occupant=str(response.holder))
+            self._record_log_event(
+                PlannerLogEventKind.ZONE_REQUEST,
+                f"request_denied holder={response.holder}",
+                t_s=now_s,
+            )
 
     def _on_zone_release_done(self, future) -> None:
         """Handles the async /zone/release response."""
@@ -657,11 +718,20 @@ class CollectorNode(Node):
         try:
             response = future.result()
         except Exception as exc:
-            self.get_logger().warning(f"Zone release failed: {exc}")
+            self._record_log_event(
+                PlannerLogEventKind.ZONE_REQUEST,
+                f"release_error err={exc}",
+                t_s=time.monotonic(),
+            )
             return
 
         if response.ok and self._zone_client.holds_zone:
             self._zone_client.update(occupant="")
+            self._record_log_event(
+                PlannerLogEventKind.ZONE_REQUEST,
+                f"released delivered={self._rel_sent[0]}",
+                t_s=time.monotonic(),
+            )
 
     def _build_web_server(self) -> CollectorWebServer | None:
         """Starts the embedded HTTP controller if web_port > 0."""
@@ -676,6 +746,7 @@ class CollectorNode(Node):
             get_status=self._web_status_payload,
             on_cmd=self._on_web_cmd,
             on_mode=self._on_web_mode,
+            get_logs=self._web_log_entries,
         )
         self.get_logger().info(f"Web controller listening on http://{host}:{port}")
         return server
@@ -696,8 +767,14 @@ class CollectorNode(Node):
 
     def _on_web_mode(self, auto_enabled: bool) -> None:
         """Switches between AUTO and MANUAL modes from the browser UI."""
+        now_s = time.monotonic()
         self._manual.set_auto(auto_enabled)
-        self._hal.stop(time.monotonic())
+        self._hal.stop(now_s)
+        self._record_log_event(
+            PlannerLogEventKind.MODE,
+            f"auto_enabled={auto_enabled}",
+            t_s=now_s,
+        )
 
     def _web_status_payload(self) -> dict[str, object]:
         """Builds JSON status, pose/angle, path, and cube coordinates for the web UI."""
@@ -752,13 +829,45 @@ class CollectorNode(Node):
             if self._latest_plan is not None
             else []
         )
+        target_pose_obj = (
+            self._latest_plan.target_pose
+            if self._latest_plan is not None
+            else None
+        )
+        has_active_target = (
+            target_pose_obj is not None
+            and (
+                self._latest_plan.target_cube_id > 0
+                or self._fsm.state not in (PlannerState.IDLE, PlannerState.STOPPED)
+            )
+        )
         target_pose_dict = (
             {
-                "x": round(self._latest_plan.target_pose.x_m, 3),
-                "y": round(self._latest_plan.target_pose.y_m, 3),
-                "theta_rad": round(self._latest_plan.target_pose.theta_rad, 3),
+                "x": round(target_pose_obj.x_m, 3),
+                "y": round(target_pose_obj.y_m, 3),
+                "theta_rad": round(target_pose_obj.theta_rad, 3),
             }
-            if self._latest_plan is not None
+            if has_active_target and target_pose_obj is not None
+            else None
+        )
+        plan_res = self._fsm.plan_result
+        plan_age_s = (
+            round(max(0.0, now_s - plan_res.t_s), 2)
+            if plan_res.status != PlanResultKind.NONE
+            else 0.0
+        )
+        plan_t_s = (
+            round(max(0.0, plan_res.t_s - self._start_s), 3)
+            if plan_res.status != PlanResultKind.NONE
+            else 0.0
+        )
+        excluded_list = [
+            {"id": cid, "reason": reason}
+            for cid, reason in sorted(self._fsm.excluded_reasons.items())
+        ]
+        stall_reason = (
+            self._last_stall_reason.value
+            if self._manual.auto_enabled and self._last_stall_reason != StallReason.NONE
             else None
         )
         return {
@@ -777,6 +886,15 @@ class CollectorNode(Node):
             "peer_pose": peer_pose_dict,
             "path": path_points,
             "target_pose": target_pose_dict,
+            "cmd": summarize_velocity_cmd(self._last_cmd),
+            "cmd_raw": summarize_velocity_cmd(self._last_raw_cmd),
+            "stall_reason": stall_reason,
+            "plan_result": {
+                "status": plan_res.status.value,
+                "t_s": plan_t_s,
+                "age_s": plan_age_s,
+            },
+            "excluded_ids": excluded_list,
             "cubes": [
                 {
                     "id": cube.cube_id,
@@ -794,6 +912,75 @@ class CollectorNode(Node):
                 "zone_max_y_m": ZONE_MAX_Y_M,
             },
         }
+
+    def _init_log_file_path(self) -> Path | None:
+        """Ensures ~/fleet_logs exists and returns today's per-robot log path."""
+        try:
+            log_dir = Path.home() / FLEET_LOG_DIR_NAME
+            log_dir.mkdir(parents=True, exist_ok=True)
+            date_tag = datetime.now().strftime("%Y-%m-%d")
+            return log_dir / f"{self._robot_name}_{date_tag}.log"
+        except OSError as exc:
+            self.get_logger().warning(f"Failed to create fleet_logs dir: {exc}")
+            return None
+
+    def _flush_fsm_events(self) -> None:
+        """Persists buffered fleet_core FSM events to /api/log, node log, and disk."""
+        for event in self._fsm.drain_events():
+            self._record_log_event(
+                event.kind,
+                event.detail,
+                t_s=event.t_s,
+                state=event.state.value,
+            )
+
+    def _record_log_event(
+        self,
+        kind: PlannerLogEventKind,
+        detail: str,
+        *,
+        t_s: float,
+        state: str | None = None,
+    ) -> None:
+        """Records one structured event into the ring buffer, node log, and disk file."""
+        state_str = self._fsm.state.value if state is None else state
+        rel_s = max(0.0, t_s - self._start_s)
+        with self._log_lock:
+            entry = self._event_log.record(
+                kind,
+                state_str,
+                detail,
+                t_s=rel_s,
+            )
+            line = format_event_line(entry)
+            self._append_log_file(line)
+
+        is_warning = kind in (
+            PlannerLogEventKind.EXCLUDE,
+            PlannerLogEventKind.STALL,
+            PlannerLogEventKind.POSE_LOST,
+        )
+        if is_warning:
+            self.get_logger().warning(line)
+        else:
+            self.get_logger().info(line)
+
+    def _append_log_file(self, line: str) -> None:
+        """Appends one event line to ~/fleet_logs/<robot>_<date>.log."""
+        if self._log_file_path is None:
+            return
+
+        try:
+            with self._log_file_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"{line}\n")
+        except OSError as exc:
+            self.get_logger().warning(f"Disabling disk log after write error: {exc}")
+            self._log_file_path = None
+
+    def _web_log_entries(self, since_seq: int) -> list[dict[str, object]]:
+        """Returns sequenced planner log events newer than since_seq for /api/log."""
+        with self._log_lock:
+            return self._event_log.since(since_seq)
 
     def shutdown_hal(self) -> None:
         """Brakes motors and closes GPIO/I2C and web server handles on teardown."""
