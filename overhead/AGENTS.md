@@ -63,6 +63,7 @@ command a robot, decide who yields or grant the zone, it is out of scope.
 | Robot link check (pure core + one-shot ROS CLI) | `overhead_core/robot_link.py`, `overhead_ros/robot_link_check_node.py`, `overhead_ros/config/robots.yaml` | Done, core tested; ROS CLI pending field test |
 | Perry simulator + puppeteer web panel | `overhead_core/perry_sim.py`, `overhead_core/perry_panel.py`, `overhead_ros/perry_sim_node.py`, `overhead_ros/launch/perry_sim.launch.py` | Done, core and ROS integration tested; never run alongside real Perry |
 | Multi-arch Docker image & test runner (ROS 2 Lyrical) | `overhead/docker/` (`Dockerfile`, `compose.yaml`, `run-tests.sh`) | Done, verified on PC |
+| Live start: `live.launch.py` (overhead + Perry sim) and `start-live.ps1` | `overhead_ros/launch/live.launch.py`, `overhead/wsl/start-live.ps1` | Verified 2026-12-01 with both real robots receiving `/world/state` (poses, camera age under 0.1 s); never run in AUTO |
 | Windows/WSL2 mirrored DDS link setup | `overhead/wsl/` (`robots.env`, `setup-wsl.ps1`, `wsl-entrypoint.sh`, `README.md`) | Done, pending Windows + Wi-Fi field test |
 | Messages | `interfaces/tsa_interfaces/` | Contract v0 + O7/O20 proposals (pending approval) |
 

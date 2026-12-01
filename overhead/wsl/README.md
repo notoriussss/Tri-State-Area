@@ -7,7 +7,7 @@ Docker Desktop on Windows 11 runs containers inside a separate NAT/bridge VM. Fa
 Using a dedicated WSL2 distro (`tsa-ros`, imported from `tri-state-area/overhead:lyrical`) avoids that gap:
 
 1. **WSL2 `networkingMode=mirrored`** mirrors the Windows host Wi-Fi interface directly into WSL2, so the distro uses the real Wi-Fi IP and DDS locators are reachable from the robots.
-2. **Fast DDS `ROS_STATIC_PEERS`** (`10.217.177.13;10.217.177.198`, set only on the PC in `overhead/wsl/robots.env`) performs unicast discovery directly to both robots even when the campus Wi-Fi blocks multicast.
+2. **Fast DDS `ROS_STATIC_PEERS`** (`10.76.16.46;10.76.16.45`, set only on the PC in `overhead/wsl/robots.env`) performs unicast discovery directly to both robots even when the campus Wi-Fi blocks multicast.
 
 ## Files
 
@@ -36,7 +36,7 @@ Using a dedicated WSL2 distro (`tsa-ros`, imported from `tri-state-area/overhead
    .\setup-wsl.ps1 -Apply
    ```
 
-   Pass `-InstallDir <path>` to override `%LOCALAPPDATA%\tsa-ros` or `-RobotSubnet <cidr>` to override `10.217.177.0/24`.
+   Pass `-InstallDir <path>` to override `%LOCALAPPDATA%\tsa-ros` or `-RobotSubnet <cidr>` to override `10.76.16.0/24`.
 
 4. **Restart WSL** so `networkingMode=mirrored` in `~/.wslconfig` takes effect (unless you passed `-Restart` in step 3):
 
@@ -90,6 +90,26 @@ When testing the robots without the physical Perry arm, launch the Perry simulat
 
 Because WSL2 `networkingMode=mirrored` shares `localhost`, open the puppeteer control panel in your Windows browser at `http://localhost:8083`.
 
+## One-command live start
+
+`start-live.ps1` pings both robots, reuses or starts the Windows camera viewer (port 8082), starts
+`ros2 launch overhead_ros live.launch.py` (overhead node plus Perry simulator, no viewer, no
+relay) inside `tsa-ros`, waits until the Perry panel answers and prints the pose each robot reports
+on its own web status:
+
+```powershell
+.\start-live.ps1              # start everything (use -NoPerrySim when the real Perry is present)
+.\start-live.ps1 -Stop        # stop the WSL stack (and the viewer only if this script started it)
+```
+
+`live.launch.py` starts the Perry simulator first and the overhead node four seconds later. Started
+in the same instant, the two participants raced for the same DDS ports and the robots never
+matched the simulator.
+
+Robot addresses (site config, change them in `robots.env`, `robots.yaml` and the `-RobotHosts`
+default of `start-live.ps1` when the Wi-Fi changes): Phineas `10.76.16.46`, Ferb `10.76.16.45`
+on `AP-Prototipos` as of 2026-12-01 (they were `10.217.177.13` and `.198` on `paquidermos`).
+
 ## Troubleshooting
 
 ### Limitation: ROS tools in WSL do not see our own nodes' endpoints
@@ -115,7 +135,7 @@ message type gives up after about 1 s; pass the type, for example
 
 - **`ros2 node list` does not show `collector_node` for both robots:**
   - Verify inside WSL that `collector_node` appears for both robots (`.\setup-wsl.ps1 -Run "ros2 node list"`).
-  - Confirm both PC and robots are on the same Wi-Fi subnet (`10.217.177.0/24`) and ping `10.217.177.13` and `10.217.177.198`.
+  - Confirm both PC and robots are on the same Wi-Fi subnet (`10.76.16.0/24`) and ping `10.76.16.46` and `10.76.16.45`.
   - Check `overhead/overhead_ros/config/robots.yaml` and `overhead/wsl/robots.env` if robot IPs changed.
 - **Hyper-V firewall blocking inbound DDS packets:**
   - In Windows 11 mirrored mode, WSL2 inbound traffic is governed by the Hyper-V firewall even when a standard Windows Firewall rule exists. Verify in an elevated PowerShell:
@@ -126,7 +146,7 @@ message type gives up after about 1 s; pass the type, for example
 - **Windows network profile set to `Public` instead of `Private`:**
   - Windows often classifies campus Wi-Fi as `Public`, which drops unsolicited inbound traffic unless rules apply to `Any` profile. `setup-wsl.ps1` creates `'TSA ROS DDS'` on `Profile Any`, or you can inspect profiles with `Get-NetConnectionProfile`.
 - **Robot web endpoint unreachable (`WEB_UNREACHABLE`):**
-  - Test directly from Windows or WSL: `curl http://10.217.177.13:8081/api/status` and `curl http://10.217.177.198:8081/api/status`.
+  - Test directly from Windows or WSL: `curl http://10.76.16.46:8081/api/status` and `curl http://10.76.16.45:8081/api/status`.
 
 ## Rollback
 

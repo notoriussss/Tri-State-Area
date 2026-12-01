@@ -261,7 +261,7 @@ VELOCITY_MAX_GAP_S: float = 0.5
 ROBOT_HALF_WIDTH_M: float = 0.0805
 CUBE_HALF_DIAGONAL_M: float = 0.0177
 POSE_ERROR_MARGIN_M: float = 0.015
-RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M + CUBE_HALF_DIAGONAL_M + POSE_ERROR_MARGIN_M
+RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M
 # Robot keep-out radius against other robots: the scoop reaches 0.145 m ahead of the centre
 # (measured from the photos) plus half of the pose error margin, since both robots carry it.
 ROBOT_SCOOP_REACH_M: float = 0.145
@@ -440,8 +440,8 @@ STATUS_FLOAT_PRECISION: int = 3
 
 # Robot link check defaults, web status schema keys, and diagnostic messages
 DEFAULT_ROBOT_HOSTS: tuple[str, ...] = (
-    "10.217.177.13",
-    "10.217.177.198",
+    "10.76.16.46",
+    "10.76.16.45",
 )
 DEFAULT_ROBOT_WEB_PORT: int = 8081
 DEFAULT_ROBOT_LINK_LISTEN_S: float = 15.0

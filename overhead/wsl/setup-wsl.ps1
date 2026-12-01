@@ -14,7 +14,7 @@ param(
     [switch]$Remove,
     [switch]$Restart,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "tsa-ros"),
-    [string]$RobotSubnet = "10.217.177.0/24",
+    [string]$RobotSubnet = "10.76.16.0/24",
     [string]$DistroName = "tsa-ros",
     [string]$DockerImage = "tri-state-area/overhead:lyrical",
     [string]$Run
