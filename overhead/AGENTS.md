@@ -44,7 +44,7 @@ command a robot, decide who yields or grant the zone, it is out of scope.
 |---|---|---|
 | Arena corner detection, homography, rectified view, world ↔ robot frame | `overhead_core/geometry.py` | Done, tested |
 | Honest calibration quad validation & session lifecycle | `overhead_core/calibration.py`, `overhead_core/arena_calibration.py` | Done, tested |
-| Frame sources (camera & still image) and camera session | `overhead_core/frame_source.py`, `overhead_core/camera_session.py` | Done, tested |
+| Frame sources (camera, async keep-alive HTTP, still image) and camera session | `overhead_core/frame_source.py`, `overhead_core/camera_session.py` | Done, tested |
 | Camera state machine (`STARTING`, `CALIBRATING`, `RUNNING`, `DEGRADED`, `NO_IMAGE`) | `overhead_core/state_machine.py` | Done, tested |
 | Parallax correction | `overhead_core/parallax.py` | Done, tested |
 | Cube detection by HSV and touching-cube clump splitting | `overhead_core/cubes.py`, `overhead_core/cube_clumps.py` | Done, tested on synthetic images and real arena photos |
@@ -337,3 +337,4 @@ note the question in the PR.
     shortest edge (for elongated isosceles markers as originally assumed in `docs/arena.md`).
 - `perry_sim_node` (`perry_sim`) probes `/zone/request` for `2.0 s` at startup and exits with an error if a real Perry (or `FakePerry`) is already on the ROS graph; never run it alongside the real arm.
 - **Carried-cube dead reckoning (`CubeTracker`, `cube_carry.py`):** on the real arena the zone side of the camera view ends at `x = 1.265 m` while the delivery zone rectangle extends to `1.30 m`, and a pushed cube is often hidden under or right in front of the robot body. When a cube last seen inside the scoop envelope (`CUBE_CARRY_*`) disappears, `CubeTracker` dead-reckons it in the remembered robot's frame until that robot reverses (`CUBE_CARRY_MAX_BACKWARD_STEP_M`), then freezes it in place with `CUBE_CARRIED_GRACE_S` (`30.0 s`) once `x >= CUBE_CARRIED_ZONE_X_M` (`1.165 m`).
+- **Asynchronous HTTP frame source (`HttpFrameSource`):** `read()` never blocks on network I/O because a background thread polls a persistent `http.client.HTTPConnection` (keep-alive), preventing slow WSL2 mirrored-network TCP setups or isolated timeouts from stalling the 20 Hz node loop past `NO_FRAME_TIMEOUT_S = 0.5`.

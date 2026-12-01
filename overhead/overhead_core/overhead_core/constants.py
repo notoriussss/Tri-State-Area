@@ -228,14 +228,23 @@ HTTP_PATH_STATUS: str = "/status"
 HTTP_QUERY_VIEW_KEY: str = "view"
 MSG_NO_FRAME_AVAILABLE: str = "No frame captured yet"
 
-# HTTP frame source defaults and logging
+# HTTP frame source defaults and logging.
+# Live 2026-12-01 (150 s Ferb AUTO clip): Windows viewer delivered 1197 frames at 8 fps with
+# no gap > 0.4 s, while blocking urlopen (1.0 s) on WSL2 caused 24 timeouts and 0.5-3 s stops.
 HTTP_URL_PREFIX: str = "http://"
 HTTPS_URL_PREFIX: str = "https://"
 HTTP_URL_PREFIXES: tuple[str, str] = (
     HTTP_URL_PREFIX,
     HTTPS_URL_PREFIX,
 )
-HTTP_FRAME_TIMEOUT_S: float = 1.0
+HTTP_FRAME_TIMEOUT_S: float = 0.5
+HTTP_POLL_PERIOD_S: float = 0.02
+HTTP_FRAME_MAX_AGE_S: float = 0.4
+HTTP_RECONNECT_S: float = 0.2
+HTTP_FIRST_FRAME_WAIT_S: float = 2.0
+HTTP_GET_METHOD: str = "GET"
+HTTP_HEADER_CONNECTION: str = "Connection"
+HTTP_CONNECTION_KEEP_ALIVE: str = "keep-alive"
 HTTP_ERROR_KEY_PREFIX: str = "http"
 URL_ERROR_KEY_PREFIX: str = "url"
 IO_ERROR_KEY_PREFIX: str = "io"

@@ -2,8 +2,11 @@
 
 import http.client
 import logging
+import threading
+import time
 import urllib.error
-import urllib.request
+import urllib.parse
+from http import HTTPStatus
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -14,16 +17,25 @@ from overhead_core.constants import (
     DEFAULT_CAMERA_INDEX,
     DEFAULT_CAPTURE_HEIGHT_PX,
     DEFAULT_CAPTURE_WIDTH_PX,
+    HTTP_CONNECTION_KEEP_ALIVE,
     HTTP_ERROR_KEY_PREFIX,
+    HTTP_FIRST_FRAME_WAIT_S,
     HTTP_FRAME_DECODE_ERROR_KEY,
     HTTP_FRAME_EMPTY_ERROR_KEY,
+    HTTP_FRAME_MAX_AGE_S,
     HTTP_FRAME_TIMEOUT_S,
+    HTTP_GET_METHOD,
+    HTTP_HEADER_CONNECTION,
+    HTTP_POLL_PERIOD_S,
+    HTTP_RECONNECT_S,
     HTTP_URL_PREFIXES,
+    HTTPS_URL_PREFIX,
     IO_ERROR_KEY_PREFIX,
     LOG_HTTP_FRAME_DECODE_FAILED_FMT,
     LOG_HTTP_FRAME_EMPTY_FMT,
     LOG_HTTP_FRAME_FETCH_FAILED_FMT,
     LOG_HTTP_FRAME_RECOVERED_FMT,
+    THREAD_JOIN_TIMEOUT_S,
     URL_ERROR_KEY_PREFIX,
 )
 
@@ -187,26 +199,78 @@ def _describe_fetch_error(exc: Exception) -> tuple[str, str]:
 
 
 class HttpFrameSource:
-    """Frame source that fetches single JPEG frames from an HTTP(S) endpoint."""
+    """Frame source that asynchronously polls JPEG frames over a persistent HTTP connection."""
 
     def __init__(
         self,
         url: str,
         *,
         timeout_s: float = HTTP_FRAME_TIMEOUT_S,
+        poll_period_s: float = HTTP_POLL_PERIOD_S,
+        frame_max_age_s: float = HTTP_FRAME_MAX_AGE_S,
+        reconnect_s: float = HTTP_RECONNECT_S,
+        first_frame_wait_s: float = HTTP_FIRST_FRAME_WAIT_S,
     ) -> None:
-        """Initializes the HTTP frame source and probes initial availability.
+        """Initializes the asynchronous HTTP frame source and starts its polling thread.
 
         Args:
             url: Full HTTP(S) URL serving a JPEG image on GET.
-            timeout_s: Request timeout in seconds.
+            timeout_s: Socket timeout in seconds for each HTTP request.
+            poll_period_s: Delay in seconds between successful frame polls.
+            frame_max_age_s: Maximum age in seconds for a cached frame to remain valid.
+            reconnect_s: Backoff delay in seconds before reconnecting after an error.
+            first_frame_wait_s: Initial grace window in seconds while awaiting first frame.
         """
         self._url = url
+        parsed = urllib.parse.urlsplit(url)
+        self._host = parsed.hostname or ""
+        self._port = parsed.port
+        path = parsed.path or "/"
+        self._request_path = f"{path}?{parsed.query}" if parsed.query else path
+
         self._timeout_s = timeout_s
-        self._is_open = False
+        self._poll_period_s = poll_period_s
+        self._frame_max_age_s = frame_max_age_s
+        self._reconnect_s = reconnect_s
+        self._first_frame_wait_s = first_frame_wait_s
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
         self._is_released = False
+        self._latest_frame: np.ndarray | None = None
+        self._latest_arrival_s: float | None = None
+        self._has_unread_frame = False
+        self._connect_start_s = time.monotonic()
         self._last_error_key: str | None = None
-        self.reopen()
+        self._start_worker()
+
+    def _start_worker(self) -> None:
+        """Starts the background polling thread if not already running."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._connect_start_s = time.monotonic()
+        self._thread = threading.Thread(
+            target=self._poll_loop,
+            name=f"http-frame-{self._host}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _make_connection(self) -> http.client.HTTPConnection:
+        """Creates a new HTTP or HTTPS client connection."""
+        if self._url.lower().startswith(HTTPS_URL_PREFIX):
+            return http.client.HTTPSConnection(
+                self._host,
+                port=self._port,
+                timeout=self._timeout_s,
+            )
+        return http.client.HTTPConnection(
+            self._host,
+            port=self._port,
+            timeout=self._timeout_s,
+        )
 
     def _log_error_once(
         self,
@@ -261,25 +325,23 @@ class HttpFrameSource:
 
         return frame
 
-    def _fetch_frame(self) -> np.ndarray | None:
-        """Fetches and decodes one JPEG frame, returning None without raising."""
-        try:
-            with urllib.request.urlopen(
-                self._url,
-                timeout=self._timeout_s,
-            ) as response:
-                payload = response.read()
-        except (
-            urllib.error.URLError,
-            http.client.HTTPException,
-            OSError,
-            ValueError,
-        ) as exc:
-            error_key, detail = _describe_fetch_error(exc)
+    def _fetch_once(
+        self,
+        conn: http.client.HTTPConnection,
+    ) -> np.ndarray | None:
+        """Performs one GET request on an existing connection and decodes the JPEG."""
+        conn.request(
+            HTTP_GET_METHOD,
+            self._request_path,
+            headers={HTTP_HEADER_CONNECTION: HTTP_CONNECTION_KEEP_ALIVE},
+        )
+        response = conn.getresponse()
+        payload = response.read()
+        if response.status != HTTPStatus.OK:
             self._log_error_once(
-                error_key,
+                f"{HTTP_ERROR_KEY_PREFIX}:{response.status}",
                 log_fmt=LOG_HTTP_FRAME_FETCH_FAILED_FMT,
-                detail=detail,
+                detail=f"HTTP {response.status} {response.reason}",
             )
             return None
 
@@ -292,30 +354,84 @@ class HttpFrameSource:
 
         return self._decode_payload(payload)
 
+    def _poll_loop(self) -> None:
+        """Continuously polls frames on a persistent connection until stopped."""
+        conn: http.client.HTTPConnection | None = None
+        try:
+            while not self._stop_event.is_set():
+                if conn is None:
+                    conn = self._make_connection()
+                try:
+                    frame = self._fetch_once(conn)
+                except (
+                    http.client.HTTPException,
+                    OSError,
+                    ValueError,
+                ) as exc:
+                    error_key, detail = _describe_fetch_error(exc)
+                    self._log_error_once(
+                        error_key,
+                        log_fmt=LOG_HTTP_FRAME_FETCH_FAILED_FMT,
+                        detail=detail,
+                    )
+                    frame = None
+
+                if frame is None:
+                    conn.close()
+                    conn = None
+                    self._stop_event.wait(self._reconnect_s)
+                    continue
+
+                with self._lock:
+                    self._latest_frame = frame
+                    self._latest_arrival_s = time.monotonic()
+                    self._has_unread_frame = True
+
+                self._stop_event.wait(self._poll_period_s)
+        finally:
+            if conn is not None:
+                conn.close()
+
     def is_open(self) -> bool:
-        """Returns True when the HTTP endpoint yielded a valid frame on the last check."""
-        return self._is_open
+        """Returns True while a fresh frame exists or during the initial connect window."""
+        with self._lock:
+            if self._is_released:
+                return False
+            now_s = time.monotonic()
+            if self._latest_arrival_s is not None:
+                return (now_s - self._latest_arrival_s) <= self._frame_max_age_s
+            return (now_s - self._connect_start_s) < self._first_frame_wait_s
 
     def read(self) -> np.ndarray | None:
-        """Fetches one BGR frame over HTTP, or returns None on error or release."""
-        if self._is_released:
-            return None
-
-        frame = self._fetch_frame()
-        self._is_open = frame is not None
-        return frame
+        """Returns the latest unread BGR frame without blocking, or None if stale/empty."""
+        with self._lock:
+            if self._is_released or not self._has_unread_frame or self._latest_frame is None:
+                return None
+            age_s = time.monotonic() - (self._latest_arrival_s or 0.0)
+            if age_s > self._frame_max_age_s:
+                return None
+            self._has_unread_frame = False
+            return self._latest_frame
 
     def reopen(self) -> bool:
-        """Clears released state, probes the HTTP endpoint, and reports open status."""
-        self._is_released = False
-        frame = self._fetch_frame()
-        self._is_open = frame is not None
-        return self._is_open
+        """Clears released state, restarts the worker thread if dead, and reports status."""
+        with self._lock:
+            self._is_released = False
+        self._start_worker()
+        return self.is_open()
+
+    def close(self) -> None:
+        """Stops the background polling thread and waits up to THREAD_JOIN_TIMEOUT_S."""
+        with self._lock:
+            self._is_released = True
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=THREAD_JOIN_TIMEOUT_S)
+            self._thread = None
 
     def release(self) -> None:
-        """Marks the HTTP frame source closed until reopen is called."""
-        self._is_released = True
-        self._is_open = False
+        """Closes the HTTP frame source until reopen is called."""
+        self.close()
 
 
 def make_frame_source(
