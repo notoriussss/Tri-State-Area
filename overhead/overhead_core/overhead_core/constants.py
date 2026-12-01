@@ -424,8 +424,30 @@ ERR_UNKNOWN_ARUCO_DICTIONARY_FMT: str = "Unknown ArUco dictionary: '{}'."
 ERR_UNKNOWN_ROBOT_DETECTOR_FMT: str = "Unknown robot detector: '{}'."
 ERR_UNKNOWN_TRIANGLE_HEADING_RULE_FMT: str = "Unknown triangle heading rule: '{}'."
 
-# Upper area bound rejecting large non-cube blobs such as robot markers
+# Upper area bound for a single cube blob and shape/clump splitting thresholds.
+# Real-camera measurements (1280x720 rectified):
+# - Single cubes: yellow 459-483 px, blue ~435 px, red 360-400 px; aspect <= 1.3, solidity >= 0.95
+# - Clump of 3 touching blue cubes: 1304 px, solidity 0.78
+# - Red plastic strips (non-cube): 3792 px, aspect 1.5, solidity 0.77
+# - Robot triangles: 1500-3900 px, solidity ~0.9-0.95
 MAX_CUBE_AREA_PX: int = 1000
+EXPECTED_CUBE_AREA_PX: float = 450.0
+MIN_CLUMP_CUBES: int = 2
+MAX_CUBE_CLUMP_CUBES: int = 5
+CUBE_SINGLE_MAX_ASPECT: float = 2.0
+CUBE_SINGLE_MIN_SOLIDITY: float = 0.85
+# A blob above this area is never one cube (yellow cube at the arena edge measured 638 px).
+CUBE_SINGLE_MAX_AREA_PX: float = 720.0
+# Two cubes partly hidden measured 657 px with solidity 0.79: treat as a pair, not as noise.
+CUBE_CLUMP_MIN_AREA_PX: float = 560.0
+CUBE_CLUMP_MIN_SOLIDITY: float = 0.60
+CUBE_CLUMP_MAX_SOLIDITY: float = 0.88
+CUBE_CLUMP_MAX_ASPECT: float = 3.0
+CUBE_CLUMP_KMEANS_SEED: int = 0
+CUBE_CLUMP_KMEANS_ATTEMPTS: int = 10
+CUBE_CLUMP_KMEANS_MAX_ITER: int = 20
+CUBE_CLUMP_KMEANS_EPSILON: float = 1.0
+CUBE_CLUMP_MASK_FOREGROUND: int = 255
 
 # Safety overlay colors, geometry, and blending constants
 COLOR_BGR_AMBER: tuple[int, int, int] = (0, 191, 255)

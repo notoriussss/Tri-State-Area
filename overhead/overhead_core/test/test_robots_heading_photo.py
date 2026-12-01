@@ -42,7 +42,8 @@ ROBOT_POSE_MATCH_TOLERANCE_RAD: float = 1e-6
 EXPECTED_FERB_EAST_CUBE_COUNTS: dict[str, int] = {
     CubeColor.RED.value: 4,
     CubeColor.YELLOW.value: 6,
-    CubeColor.BLUE.value: 3,
+    # Two floor cubes plus two touching cubes in the delivery zone (split by the clump fix).
+    CubeColor.BLUE.value: 4,
 }
 EXPECTED_FERB_EAST_RED_CENTERS_PX: tuple[tuple[float, float], ...] = (
     (678.0, 170.0),

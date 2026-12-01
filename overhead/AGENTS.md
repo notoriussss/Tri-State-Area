@@ -47,7 +47,7 @@ command a robot, decide who yields or grant the zone, it is out of scope.
 | Frame sources (camera & still image) and camera session | `overhead_core/frame_source.py`, `overhead_core/camera_session.py` | Done, tested |
 | Camera state machine (`STARTING`, `CALIBRATING`, `RUNNING`, `DEGRADED`, `NO_IMAGE`) | `overhead_core/state_machine.py` | Done, tested |
 | Parallax correction | `overhead_core/parallax.py` | Done, tested |
-| Cube detection by HSV | `overhead_core/cubes.py` | Done, tested on synthetic images and real arena photo |
+| Cube detection by HSV and touching-cube clump splitting | `overhead_core/cubes.py`, `overhead_core/cube_clumps.py` | Done, tested on synthetic images and real arena photos |
 | Triangle pose (centroid + tip heading) | `overhead_core/triangle.py` | Done, tested on synthetic images and two-robot photo (heading and centre offsets pending calibration) |
 | ArUco robot marker detector | `overhead_core/aruco_robots.py` | Done, tested on synthetic images (not yet glued on a robot) |
 | Cube tracker with stable ids and occlusion grace | `overhead_core/tracker.py` | Done, tested |
