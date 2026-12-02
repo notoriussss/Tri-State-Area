@@ -11,6 +11,8 @@ from fleet_core.constants import (
     DEFAULT_SIDESTEP_SPEED_MPS,
     PEER_COLLISION_ALERT_M,
     PEER_PLAN_TIMEOUT_S,
+    PEER_STATIC_MOVE_THRESHOLD_M,
+    PEER_STATIC_TIMEOUT_S,
     RED_TRANSIT_RADIUS_M,
     TRAFFIC_CROSSING_MAX_BEARING_RAD,
     TRAFFIC_HEAD_ON_CONE_RAD,
@@ -61,6 +63,7 @@ class TrafficConfig:
     deadlock_reverse_distance_m: float = DEFAULT_DEADLOCK_REVERSE_DISTANCE_M
     deadlock_reverse_speed_mps: float = DEFAULT_DEADLOCK_REVERSE_SPEED_MPS
     peer_plan_timeout_s: float = PEER_PLAN_TIMEOUT_S
+    peer_static_timeout_s: float = PEER_STATIC_TIMEOUT_S
 
 
 @dataclass(frozen=True)
@@ -152,10 +155,7 @@ def classify_encounter(
     if is_overtaking:
         return TrafficSituation.OVERTAKING
 
-    if bearing < 0.0:
-        return TrafficSituation.SEE_RED
-
-    return TrafficSituation.SEE_GREEN
+    return TrafficSituation.SEE_RED if bearing < 0.0 else TrafficSituation.SEE_GREEN
 
 
 def is_step_safe(
@@ -210,10 +210,41 @@ class TrafficCoordinator:
         """Initializes traffic coordinator with no active deadlock timer."""
         self._config = config
         self._blocked_since_s: float | None = None
+        self._last_peer_xy: Point2D | None = None
+        self._peer_static_since_s: float | None = None
 
     def reset(self) -> None:
         """Clears any active deadlock timer."""
         self._blocked_since_s = None
+
+    def _is_peer_static(
+        self,
+        peer_pose: Pose2D,
+        now_s: float,
+    ) -> bool:
+        """Tracks peer displacement and returns True when stationary past timeout."""
+        peer_xy = (
+            peer_pose.x_m,
+            peer_pose.y_m,
+        )
+        has_moved = (
+            self._last_peer_xy is None
+            or math.hypot(
+                peer_xy[0] - self._last_peer_xy[0],
+                peer_xy[1] - self._last_peer_xy[1],
+            )
+            >= PEER_STATIC_MOVE_THRESHOLD_M
+        )
+        if has_moved:
+            self._last_peer_xy = peer_xy
+            self._peer_static_since_s = now_s
+            return False
+
+        if self._peer_static_since_s is None:
+            self._peer_static_since_s = now_s
+            return False
+
+        return (now_s - self._peer_static_since_s) >= self._config.peer_static_timeout_s
 
     def evaluate(
         self,
@@ -244,8 +275,31 @@ class TrafficCoordinator:
         """
         if peer_pose is None:
             self.reset()
+            self._last_peer_xy = None
+            self._peer_static_since_s = None
             return TrafficDecision(
                 situation=TrafficSituation.CLEAR,
+                action=TrafficAction.HOLD_COURSE,
+                must_wait=False,
+                evasion_cmd=None,
+            )
+
+        is_peer_static = self._is_peer_static(
+            peer_pose,
+            now_s,
+        )
+        peer_state = self._fresh_peer_state(
+            peer_plan,
+            now_s,
+        )
+        is_peer_inactive = peer_state in (
+            PlannerState.STOPPED,
+            PlannerState.PARKED,
+        )
+        if is_peer_inactive or is_peer_static:
+            self.reset()
+            return TrafficDecision(
+                situation=TrafficSituation.HOLD_PRIORITY,
                 action=TrafficAction.HOLD_COURSE,
                 must_wait=False,
                 evasion_cmd=None,
@@ -265,10 +319,6 @@ class TrafficCoordinator:
                 evasion_cmd=None,
             )
 
-        peer_state = self._fresh_peer_state(
-            peer_plan,
-            now_s,
-        )
         situation = classify_encounter(
             own_pose,
             peer_pose,

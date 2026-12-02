@@ -17,12 +17,14 @@ from fleet_core.constants import (
     DEFAULT_PRE_ZONE_TOLERANCE_M,
     DEFAULT_PRE_ZONE_UPPER_Y_M,
     DEFAULT_RED_PENALTY_M,
+    MIN_PLAN_PATH_POINTS,
     PEER_PLAN_TIMEOUT_S,
     PRE_ZONE_X_M,
     ZONE_GREEN_LINE_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
     CubeColor,
+    CubeReachabilityReason,
     PushMode,
     RobotName,
 )
@@ -156,7 +158,12 @@ def estimate_peer_cross_penalty(
     Returns:
         Penalty in meters added to the cube selection cost.
     """
-    if peer_plan is None or len(own_path) < 2 or len(peer_plan.path) < 2:
+    is_short_path = (
+        peer_plan is None
+        or len(own_path) < MIN_PLAN_PATH_POINTS
+        or len(peer_plan.path) < MIN_PLAN_PATH_POINTS
+    )
+    if is_short_path:
         return 0.0
 
     age_s = now_s - peer_plan.received_at_s
@@ -164,16 +171,18 @@ def estimate_peer_cross_penalty(
         return 0.0
 
     for own_idx in range(len(own_path) - 1):
-        a1 = own_path[own_idx]
-        a2 = own_path[own_idx + 1]
+        seg_a = (
+            own_path[own_idx],
+            own_path[own_idx + 1],
+        )
         for peer_idx in range(len(peer_plan.path) - 1):
-            b1 = peer_plan.path[peer_idx]
-            b2 = peer_plan.path[peer_idx + 1]
+            seg_b = (
+                peer_plan.path[peer_idx],
+                peer_plan.path[peer_idx + 1],
+            )
             if _segments_close_or_crossing(
-                a1,
-                a2,
-                b1,
-                b2,
+                seg_a,
+                seg_b,
                 threshold_m=config.peer_cross_threshold_m,
             ):
                 return config.cross_penalty_m
@@ -281,13 +290,73 @@ class CubeReachability:
     reason: str | None
 
 
+def _classify_single_cube(
+    cube: CubeObservation,
+    *,
+    red_positions: tuple[Point2D, ...],
+    config: MissionConfig,
+    excluded: dict[int, str],
+) -> CubeReachability:
+    """Evaluates reachability for one visible cube regardless of color."""
+    if cube.color == CubeColor.RED:
+        return CubeReachability(
+            reachable=False,
+            push_mode=PushMode.UNREACHABLE,
+            reason=CubeReachabilityReason.RED_OBSTACLE.value,
+        )
+
+    if cube.color != config.target_color:
+        return CubeReachability(
+            reachable=False,
+            push_mode=PushMode.UNREACHABLE,
+            reason=CubeReachabilityReason.WRONG_COLOR.value,
+        )
+
+    if is_cube_in_delivery_zone(cube):
+        return CubeReachability(
+            reachable=True,
+            push_mode=PushMode.DIRECT,
+            reason=CubeReachabilityReason.IN_ZONE.value,
+        )
+
+    if cube.cube_id in excluded:
+        return CubeReachability(
+            reachable=False,
+            push_mode=PushMode.UNREACHABLE,
+            reason=excluded[cube.cube_id],
+        )
+
+    goal_xy = push_goal_for_cube(
+        (cube.x_m, cube.y_m),
+        config,
+    )
+    plan = plan_push(
+        (cube.x_m, cube.y_m),
+        goal_xy,
+        red_positions,
+        config=config.navigation,
+    )
+    if plan.mode == PushMode.UNREACHABLE or plan.approach_pose is None:
+        return CubeReachability(
+            reachable=False,
+            push_mode=PushMode.UNREACHABLE,
+            reason=CubeReachabilityReason.UNREACHABLE.value,
+        )
+
+    return CubeReachability(
+        reachable=True,
+        push_mode=plan.mode,
+        reason=None,
+    )
+
+
 def classify_cube_reachability(
     cubes: tuple[CubeObservation, ...],
     *,
     config: MissionConfig,
     excluded_reasons: dict[int, str] | None = None,
 ) -> dict[int, CubeReachability]:
-    """Classifies visible target-color cubes outside the zone as reachable or unreachable.
+    """Classifies all visible cubes as reachable by this robot or unreachable with reason.
 
     Args:
         cubes: Visible cube observations in arena coordinates.
@@ -303,45 +372,15 @@ def classify_cube_reachability(
         if cube.color == CubeColor.RED
     )
     excluded = excluded_reasons or {}
-    statuses: dict[int, CubeReachability] = {}
-
-    for cube in cubes:
-        if cube.color != config.target_color or is_cube_in_delivery_zone(cube):
-            continue
-
-        if cube.cube_id in excluded:
-            statuses[cube.cube_id] = CubeReachability(
-                reachable=False,
-                push_mode=PushMode.UNREACHABLE,
-                reason=excluded[cube.cube_id],
-            )
-            continue
-
-        goal_xy = push_goal_for_cube(
-            (cube.x_m, cube.y_m),
-            config,
+    return {
+        cube.cube_id: _classify_single_cube(
+            cube,
+            red_positions=red_positions,
+            config=config,
+            excluded=excluded,
         )
-        plan = plan_push(
-            (cube.x_m, cube.y_m),
-            goal_xy,
-            red_positions,
-            config=config.navigation,
-        )
-        if plan.mode == PushMode.UNREACHABLE or plan.approach_pose is None:
-            statuses[cube.cube_id] = CubeReachability(
-                reachable=False,
-                push_mode=PushMode.UNREACHABLE,
-                reason=PushMode.UNREACHABLE.value,
-            )
-            continue
-
-        statuses[cube.cube_id] = CubeReachability(
-            reachable=True,
-            push_mode=plan.mode,
-            reason=None,
-        )
-
-    return statuses
+        for cube in cubes
+    }
 
 
 def _score_candidate(
@@ -400,17 +439,17 @@ def _score_candidate(
 
 
 def _segments_close_or_crossing(
-    a1: Point2D,
-    a2: Point2D,
-    b1: Point2D,
-    b2: Point2D,
+    seg_a: tuple[Point2D, Point2D],
+    seg_b: tuple[Point2D, Point2D],
     *,
     threshold_m: float,
 ) -> bool:
     """Returns True when two 2D segments intersect or come within threshold_m."""
-    if _segments_intersect(a1, a2, b1, b2):
+    if _segments_intersect(seg_a, seg_b):
         return True
 
+    a1, a2 = seg_a
+    b1, b2 = seg_b
     min_dist = min(
         distance_point_to_segment(a1, b1, b2),
         distance_point_to_segment(a2, b1, b2),
@@ -421,12 +460,12 @@ def _segments_close_or_crossing(
 
 
 def _segments_intersect(
-    a1: Point2D,
-    a2: Point2D,
-    b1: Point2D,
-    b2: Point2D,
+    seg_a: tuple[Point2D, Point2D],
+    seg_b: tuple[Point2D, Point2D],
 ) -> bool:
-    """Returns True if closed segments a1-a2 and b1-b2 properly intersect."""
+    """Returns True if closed segments seg_a and seg_b properly intersect."""
+    a1, a2 = seg_a
+    b1, b2 = seg_b
     o1 = _cross_2d(a1, a2, b1)
     o2 = _cross_2d(a1, a2, b2)
     o3 = _cross_2d(b1, b2, a1)

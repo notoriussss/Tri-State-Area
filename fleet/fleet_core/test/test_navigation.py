@@ -22,6 +22,7 @@ from fleet_core.navigation import (
     plan_push,
     plan_transit_waypoints,
 )
+from fleet_core.types import Pose2D
 
 
 def test_should_place_approach_pose_behind_cube_facing_goal() -> None:
@@ -98,15 +99,17 @@ def test_should_select_border_sweep_when_direct_approach_falls_outside_margin() 
 def test_should_plan_border_sweep_with_pickup_margin_when_cube_near_black_tape() -> None:
     goal_xy = (0.85, 0.25)
 
-    bottom_border_plan = plan_push((0.60, 0.09), goal_xy, red_positions=())
-    top_border_plan = plan_push((0.44, 0.61), goal_xy, red_positions=())
+    bottom_border_plan = plan_push((0.60, 0.13), goal_xy, red_positions=())
+    top_border_plan = plan_push((0.44, 0.57), goal_xy, red_positions=())
 
     assert bottom_border_plan.mode == PushMode.BORDER_SWEEP
     assert bottom_border_plan.approach_pose is not None
     assert bottom_border_plan.approach_pose.y_m >= NavigationConfig().border_pickup_margin_m
+    assert is_rear_clear_for_camera(bottom_border_plan.approach_pose) is True
     assert top_border_plan.mode == PushMode.BORDER_SWEEP
     assert top_border_plan.approach_pose is not None
     assert top_border_plan.approach_pose.y_m <= 0.70 - NavigationConfig().border_pickup_margin_m
+    assert is_rear_clear_for_camera(top_border_plan.approach_pose) is True
 
 
 def test_should_differentiate_d7_radii_when_red_cube_is_14cm_from_approach() -> None:
@@ -222,6 +225,24 @@ def test_should_mark_cube_unreachable_when_boxed_in_by_red_cubes() -> None:
 
     assert plan.mode == PushMode.UNREACHABLE
     assert plan.approach_pose is None
+
+
+def test_should_reject_rear_corners_and_right_camera_edge_in_fov_check() -> None:
+    top_right_corner_clip = Pose2D(x_m=1.07, y_m=0.61, theta_rad=-3.01)
+    right_edge_clip = Pose2D(x_m=1.13, y_m=0.35, theta_rad=math.pi)
+    safe_mid = Pose2D(x_m=0.50, y_m=0.35, theta_rad=0.0)
+
+    assert is_rear_clear_for_camera(top_right_corner_clip) is False
+    assert is_rear_clear_for_camera(right_edge_clip) is False
+    assert is_rear_clear_for_camera(safe_mid) is True
+
+
+def test_should_never_push_wall_adjacent_cube_further_into_wall() -> None:
+    plan = plan_push((0.015, 0.35), (0.85, 0.35), ())
+
+    if plan.mode != PushMode.UNREACHABLE:
+        assert plan.waypoints
+        assert plan.waypoints[0][0] >= 0.015
 
 
 def test_should_allow_outer_excursion_on_left_bottom_top_and_block_right_border() -> None:

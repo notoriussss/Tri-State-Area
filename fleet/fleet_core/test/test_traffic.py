@@ -4,6 +4,7 @@ import math
 
 import pytest
 from fleet_core.constants import (
+    PEER_STATIC_TIMEOUT_S,
     PlannerState,
     RobotName,
     TrafficAction,
@@ -174,3 +175,56 @@ def test_should_operate_without_peer_plan_when_peer_plan_is_stale() -> None:
 
     assert decision.situation == TrafficSituation.HOLD_PRIORITY
     assert decision.action == TrafficAction.HOLD_COURSE
+
+
+def test_should_not_yield_when_peer_is_stopped_or_parked_in_manual() -> None:
+    coord = TrafficCoordinator(TrafficConfig(robot_name=RobotName.FERB.value))
+    own = Pose2D(x_m=0.43, y_m=0.41, theta_rad=0.0)
+    peer = Pose2D(x_m=0.61, y_m=0.12, theta_rad=0.0)
+    manual_plan = PlanSnapshot(
+        name=RobotName.PHINEAS.value,
+        state=PlannerState.STOPPED,
+        target_cube_id=0,
+        target_pose=None,
+        path=(),
+        received_at_s=10.0,
+    )
+
+    decision = coord.evaluate(
+        own,
+        peer,
+        own_state=PlannerState.GO_TO_APPROACH,
+        red_positions=(),
+        now_s=10.1,
+        peer_plan=manual_plan,
+        overhead_alert=True,
+    )
+
+    assert decision.must_wait is False
+    assert decision.action == TrafficAction.HOLD_COURSE
+    assert decision.evasion_cmd is None
+
+
+def test_should_stop_yielding_after_peer_remains_static_past_timeout() -> None:
+    coord = TrafficCoordinator(TrafficConfig(robot_name=RobotName.FERB.value))
+    own = Pose2D(x_m=0.43, y_m=0.41, theta_rad=0.0)
+    peer = Pose2D(x_m=0.50, y_m=0.22, theta_rad=0.0)
+
+    coord.evaluate(
+        own,
+        peer,
+        own_state=PlannerState.GO_TO_APPROACH,
+        red_positions=(),
+        now_s=1.0,
+    )
+    later = coord.evaluate(
+        own,
+        peer,
+        own_state=PlannerState.GO_TO_APPROACH,
+        red_positions=(),
+        now_s=1.0 + PEER_STATIC_TIMEOUT_S + 0.1,
+        overhead_alert=True,
+    )
+
+    assert later.must_wait is False
+    assert later.action == TrafficAction.HOLD_COURSE

@@ -9,6 +9,8 @@ from fleet_core.constants import (
     BORDER_PICKUP_MARGIN_M,
     BORDER_SWEEP_ANGLE_STEPS,
     CAMERA_EDGE_MARGIN_M,
+    CAMERA_RIGHT_EDGE_X_M,
+    CUBE_SIZE_M,
     DEFAULT_APPROACH_OFFSET_M,
     DEFAULT_BORDER_APPROACH_OFFSET_M,
     DEFAULT_BORDER_SCOOP_LATERAL_M,
@@ -26,6 +28,7 @@ from fleet_core.constants import (
     POINT_EPSILON_M,
     QUARTER_TURN_RAD,
     REAR_ARROW_EDGE_OFFSET_M,
+    REAR_ARROW_HALF_WIDTH_M,
     RED_TRANSIT_RADIUS_M,
     SCOOP_ENGAGE_OFFSET_M,
     SCOOP_PIVOT_ANGLES_RAD,
@@ -166,19 +169,45 @@ def is_rear_clear_for_camera(
     pose: Pose2D,
     *,
     rear_edge_m: float = REAR_ARROW_EDGE_OFFSET_M,
+    half_width_m: float = REAR_ARROW_HALF_WIDTH_M,
     margin_m: float = CAMERA_EDGE_MARGIN_M,
 ) -> bool:
-    """Returns True when the rear roof arrow edge stays inside the overhead camera FOV.
+    """Returns True when rear roof-arrow corners stay inside all four camera image edges.
 
-    Keeps robot centers >= 0.16 m from left/bottom/top black tape whenever the
-    rear faces that border, preventing blind pose loss during approach.
+    Checks the rear center and both +/- half_width_m lateral corners against the left,
+    bottom, top, and right (CAMERA_RIGHT_EDGE_X_M) FOV limits.
     """
-    rear_x = pose.x_m - rear_edge_m * math.cos(pose.theta_rad)
-    rear_y = pose.y_m - rear_edge_m * math.sin(pose.theta_rad)
-    return (
-        rear_x >= margin_m
-        and margin_m <= rear_y <= ARENA_HEIGHT_M - margin_m
-    )
+    cos_theta = math.cos(pose.theta_rad)
+    sin_theta = math.sin(pose.theta_rad)
+    rear_x = pose.x_m - rear_edge_m * cos_theta
+    rear_y = pose.y_m - rear_edge_m * sin_theta
+    max_x = CAMERA_RIGHT_EDGE_X_M - margin_m
+    max_y = ARENA_HEIGHT_M - margin_m
+
+    for lateral_m in (-half_width_m, 0.0, half_width_m):
+        px = rear_x - lateral_m * sin_theta
+        py = rear_y + lateral_m * cos_theta
+        is_x_ok = margin_m <= px <= max_x
+        is_y_ok = margin_m <= py <= max_y
+        if not (is_x_ok and is_y_ok):
+            return False
+
+    return True
+
+
+def _does_push_enter_wall(
+    cube_xy: Point2D,
+    stage_goal_xy: Point2D,
+) -> bool:
+    """Returns True when pushing a wall-adjacent cube pushes it closer into that wall."""
+    cx, cy = cube_xy
+    gx, gy = stage_goal_xy
+    is_outside_notch_y = not (ZONE_MIN_Y_M <= cy <= ZONE_MAX_Y_M)
+    is_push_left = cx <= CUBE_SIZE_M and gx < cx
+    is_push_bottom = cy <= CUBE_SIZE_M and gy < cy
+    is_push_top = cy >= ARENA_HEIGHT_M - CUBE_SIZE_M and gy > cy
+    is_push_right = is_outside_notch_y and cx >= ARENA_WIDTH_M - CUBE_SIZE_M and gx > cx
+    return is_push_left or is_push_bottom or is_push_top or is_push_right
 
 
 def distance_point_to_segment(
@@ -354,6 +383,7 @@ def plan_push(
     is_rear_visible = cfg.outer_excursion_m > 0.0 or is_rear_clear_for_camera(direct_approach)
     is_direct_valid = (
         is_rear_visible
+        and not _does_push_enter_wall(cube_xy, goal_xy)
         and is_point_clear_of_obstacles(
             approach_xy,
             red_obstacles,
@@ -548,6 +578,7 @@ def _find_border_sweep_candidate(
         is_valid = (
             (is_approach_inner or is_approach_outer)
             and is_rear_visible
+            and not _does_push_enter_wall(cube_xy, stage1_goal)
             and is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
             and is_point_clear_of_obstacles(approach_xy, red_obstacles)
             and is_corridor_clear(
@@ -984,7 +1015,8 @@ def _best_strafe_for_direction(
         cube_xy[1] + delta_xy[1],
     )
     is_stage1_ok = (
-        is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
+        not _does_push_enter_wall(cube_xy, stage1_goal)
+        and is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
         and is_point_clear_of_obstacles(stage1_goal, red_obstacles)
         and is_corridor_clear(
             cube_xy,
@@ -1102,6 +1134,7 @@ def _find_pivot_rotate_extract(
         plan, cost = _best_pivot_from_engage(
             engage_pose,
             goal_xy,
+            cube_xy=cube_xy,
             red_obstacles=red_obstacles,
             config=config,
         )
@@ -1116,6 +1149,7 @@ def _best_pivot_from_engage(
     engage_pose: Pose2D,
     goal_xy: Point2D,
     *,
+    cube_xy: Point2D,
     red_obstacles: tuple[CircularObstacle, ...],
     config: NavigationConfig,
 ) -> tuple[PushPlan | None, float]:
@@ -1131,7 +1165,8 @@ def _best_pivot_from_engage(
             engage_pose.y_m + engage_r * math.sin(end_heading),
         )
         is_goal_ok = (
-            is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
+            not _does_push_enter_wall(cube_xy, stage1_goal)
+            and is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
             and is_point_clear_of_obstacles(stage1_goal, red_obstacles)
             and _is_pivot_arc_valid(
                 engage_pose,

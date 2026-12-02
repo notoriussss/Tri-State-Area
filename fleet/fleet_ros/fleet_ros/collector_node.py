@@ -539,6 +539,7 @@ class CollectorNode(Node):
         )
 
         if not self._manual.auto_enabled:
+            self._latest_plan = None
             cmd = self._manual.current_cmd(now_s)
             self._last_cmd = cmd
             self._last_raw_cmd = cmd
@@ -628,8 +629,17 @@ class CollectorNode(Node):
         self._hal.tick(time.monotonic())
 
     def _on_publish_plan(self) -> None:
-        """Publishes the latest RobotPlan on /<robot>/plan."""
-        if self._latest_plan is None:
+        """Publishes active AUTO RobotPlan or an empty STOPPED plan while in MANUAL."""
+        if not self._manual.auto_enabled or self._latest_plan is None:
+            inactive_plan = PlanSnapshot(
+                name=self._robot_name,
+                state=PlannerState.STOPPED,
+                target_cube_id=0,
+                target_pose=None,
+                path=(),
+                received_at_s=0.0,
+            )
+            self._pub_plan.publish(to_robot_plan_msg(inactive_plan))
             return
 
         self._pub_plan.publish(to_robot_plan_msg(self._latest_plan))
@@ -818,6 +828,10 @@ class CollectorNode(Node):
         """Switches between AUTO and MANUAL modes from the browser UI."""
         now_s = time.monotonic()
         self._manual.set_auto(auto_enabled)
+        self._traffic.reset()
+        if not auto_enabled:
+            self._latest_plan = None
+            self._on_publish_plan()
         self._hal.stop(now_s)
         self._record_log_event(
             PlannerLogEventKind.MODE,

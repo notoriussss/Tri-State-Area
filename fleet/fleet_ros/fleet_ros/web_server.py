@@ -268,13 +268,15 @@ function drawArena(s) {
   // Cubes from overhead camera
   (s.cubes || []).forEach(c => {
     const cx = toX(c.x), cy = toY(c.y);
-    const isUnreachable = c.reachable === false;
+    const isBlocked = c.reachable === false
+      && c.unreachable_reason !== 'wrong_color'
+      && c.unreachable_reason !== 'red_obstacle';
     ctx.save();
-    if (isUnreachable) ctx.globalAlpha = 0.45;
+    if (isBlocked) ctx.globalAlpha = 0.45;
     ctx.fillStyle = cubeColors[c.color] || '#cbd5e1';
     ctx.fillRect(cx - 5, cy - 5, 10, 10);
     ctx.restore();
-    if (isUnreachable) {
+    if (isBlocked) {
       ctx.strokeStyle = '#ef4444';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -287,9 +289,9 @@ function drawArena(s) {
       ctx.lineWidth = 2;
       ctx.strokeRect(cx - 7, cy - 7, 14, 14);
     }
-    ctx.fillStyle = isUnreachable ? '#fca5a5' : '#e2e8f0';
+    ctx.fillStyle = isBlocked ? '#fca5a5' : '#e2e8f0';
     ctx.font = '10px monospace';
-    ctx.fillText('#' + c.id + (isUnreachable ? ' X' : ''), cx + 7, cy + 3);
+    ctx.fillText('#' + c.id + (isBlocked ? ' X' : ''), cx + 7, cy + 3);
   });
 
   // Draw robot helper (position + heading arrow)
@@ -330,15 +332,21 @@ function renderCubesList(cubes, targetId) {
   el.innerHTML = cubes.map(c => {
     const col = cubeColors[c.color] || '#cbd5e1';
     const star = c.id === targetId ? ' *' : '';
-    let bad = '';
-    if (c.reachable === false) {
+    let tag = '';
+    if (c.unreachable_reason === 'wrong_color') {
+      tag = '<span style="color:#64748b;margin-left:6px">other robot</span>';
+    } else if (c.unreachable_reason === 'red_obstacle') {
+      tag = '<span style="color:#94a3b8;margin-left:6px">obstacle</span>';
+    } else if (c.unreachable_reason === 'in_zone') {
+      tag = '<span style="color:#4ade80;margin-left:6px">delivered</span>';
+    } else if (c.reachable === false) {
       const rsn = c.unreachable_reason && c.unreachable_reason !== 'unreachable'
         ? ' (' + c.unreachable_reason + ')' : '';
-      bad = '<span class="cube-unreachable">UNREACHABLE' + rsn + '</span>';
+      tag = '<span class="cube-unreachable">UNREACHABLE' + rsn + '</span>';
     }
     return '<div class="cube-row">'
       + '<span><i class="dot" style="background:' + col + '"></i>#' + c.id
-      + ' ' + c.color + star + bad + '</span>'
+      + ' ' + c.color + star + tag + '</span>'
       + '<span>(' + c.x.toFixed(2) + ' m, ' + c.y.toFixed(2) + ' m)</span></div>';
   }).join('');
 }

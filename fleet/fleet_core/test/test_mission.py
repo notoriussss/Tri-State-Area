@@ -3,6 +3,7 @@
 import pytest
 from fleet_core.constants import (
     CubeColor,
+    CubeReachabilityReason,
     ExclusionReason,
     PlannerState,
     PushMode,
@@ -114,6 +115,8 @@ def test_should_classify_unreachable_excluded_and_scoop_extract_cubes() -> None:
         CubeObservation(1, CubeColor.YELLOW, 0.20, 0.05, 0.95),
         CubeObservation(2, CubeColor.YELLOW, 0.50, 0.50, 0.95),
         CubeObservation(3, CubeColor.YELLOW, 0.60, 0.35, 0.95),
+        CubeObservation(4, CubeColor.BLUE, 0.30, 0.50, 0.95),
+        CubeObservation(5, CubeColor.YELLOW, 1.21, 0.35, 0.95),
         CubeObservation(10, CubeColor.RED, 0.45, 0.35, 0.95),
         CubeObservation(11, CubeColor.RED, 0.75, 0.35, 0.95),
         CubeObservation(12, CubeColor.RED, 0.60, 0.20, 0.95),
@@ -136,4 +139,10 @@ def test_should_classify_unreachable_excluded_and_scoop_extract_cubes() -> None:
     assert statuses[2].reason == ExclusionReason.LINE_ESCAPE.value
     assert statuses[3].reachable is False
     assert statuses[3].push_mode == PushMode.UNREACHABLE
-    assert statuses[3].reason == PushMode.UNREACHABLE.value
+    assert statuses[3].reason == CubeReachabilityReason.UNREACHABLE.value
+    assert statuses[4].reachable is False
+    assert statuses[4].reason == CubeReachabilityReason.WRONG_COLOR.value
+    assert statuses[5].reachable is True
+    assert statuses[5].reason == CubeReachabilityReason.IN_ZONE.value
+    assert statuses[10].reachable is False
+    assert statuses[10].reason == CubeReachabilityReason.RED_OBSTACLE.value
