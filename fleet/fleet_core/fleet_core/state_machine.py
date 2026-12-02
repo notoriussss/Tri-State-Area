@@ -24,6 +24,9 @@ from fleet_core.constants import (
     DEFAULT_DELIVER_SLOT_X_M,
     DEFAULT_DELIVER_SLOT_Y_M,
     DEFAULT_DELIVER_STRAIGHT_TOL_RAD,
+    DEFAULT_EXTRACT_PIVOT_RADPS,
+    DEFAULT_EXTRACT_STRAFE_SPEED_MPS,
+    DEFAULT_EXTRACT_TIMEOUT_S,
     DEFAULT_LEAVE_CLEAR_X_M,
     DEFAULT_LEAVE_SPEED_MPS,
     DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
@@ -64,6 +67,7 @@ from fleet_core.constants import (
     CubeColor,
     DeliverPhase,
     ExclusionReason,
+    ExtractMotion,
     ObstacleKind,
     ObstacleLevel,
     PlannerLogEventKind,
@@ -169,6 +173,9 @@ class StateMachineConfig:
     line_escape_margin_s: float = DEFAULT_LINE_ESCAPE_MARGIN_S
     leave_speed_mps: float = DEFAULT_LEAVE_SPEED_MPS
     leave_clear_x_m: float = DEFAULT_LEAVE_CLEAR_X_M
+    extract_strafe_speed_mps: float = DEFAULT_EXTRACT_STRAFE_SPEED_MPS
+    extract_pivot_radps: float = DEFAULT_EXTRACT_PIVOT_RADPS
+    extract_timeout_s: float = DEFAULT_EXTRACT_TIMEOUT_S
     default_delivery_slot: Point2D = (
         DEFAULT_DELIVER_SLOT_X_M,
         DEFAULT_DELIVER_SLOT_Y_M,
@@ -483,6 +490,7 @@ class CollectorStateMachine:
         self._deliver_had_cube_in_scoop: bool = False
         self._deliver_occlusion_since_s: float | None = None
         self._scoop_lost_since_s: float | None = None
+        self._extract_started_s: float | None = None
         self._pose_lost_since_s: float | None = None
         self._obstacle_stop_since_s: float | None = None
         self._last_guard_log: tuple[str, str] | None = None
@@ -490,7 +498,6 @@ class CollectorStateMachine:
         self._recover_retries: int = 0
         self._approach_stall_since_s: float | None = None
         self._approach_stall_count: int = 0
-        self._excluded_ids: set[int] = set()
         self._excluded_reasons: dict[int, str] = {}
         self._delivered_ok: bool = False
         self._last_cmd: VelocityCmd = ZERO_VELOCITY_CMD
@@ -523,6 +530,11 @@ class CollectorStateMachine:
     def state(self) -> PlannerState:
         """Returns the current autonomous PlannerState."""
         return self._state
+
+    @property
+    def mission_config(self) -> MissionConfig:
+        """Returns the mission configuration backing target selection and reachability."""
+        return self._config.mission
 
     @property
     def target_cube_id(self) -> int | None:
@@ -1044,7 +1056,7 @@ class CollectorStateMachine:
             config=self._config.mission,
             current_target_id=self._target_cube_id,
             peer_plan=inputs.peer_plan,
-            excluded_ids=frozenset(self._excluded_ids),
+            excluded_ids=frozenset(self._excluded_reasons),
         )
         if decision.should_park or decision.target_cube is None or decision.push_plan is None:
             self._target_cube_id = None
@@ -1102,7 +1114,7 @@ class CollectorStateMachine:
             inputs.now_s,
             config=self._config.mission,
             peer_plan=inputs.peer_plan,
-            excluded_ids=frozenset(self._excluded_ids),
+            excluded_ids=frozenset(self._excluded_reasons),
         )
         if not decision.should_park and decision.target_cube is not None:
             self._state = PlannerState.IDLE
@@ -1224,6 +1236,12 @@ class CollectorStateMachine:
             )
 
         self._scoop_lost_since_s = None
+        if self._is_scoop_extract_stage0():
+            return self._step_scoop_extract(
+                own_pose,
+                cube=cube,
+                inputs=inputs,
+            )
 
         stage_goal = self._active_stage_goal(
             cube,
@@ -1961,6 +1979,7 @@ class CollectorStateMachine:
         self._deliver_had_cube_in_scoop = False
         self._deliver_occlusion_since_s = None
         self._scoop_lost_since_s = None
+        self._extract_started_s = None
         self._recover_start_pose = own_pose
         self._recover_retries += 1
         self._state = PlannerState.RECOVER
@@ -1981,6 +2000,7 @@ class CollectorStateMachine:
         self._deliver_had_cube_in_scoop = False
         self._deliver_occlusion_since_s = None
         self._scoop_lost_since_s = None
+        self._extract_started_s = None
         self._approach_stall_since_s = None
         self._approach_stall_count = 0
         self._recover_start_pose = None
@@ -2252,12 +2272,120 @@ class CollectorStateMachine:
             and self._push_plan.approach_pose is not None
         )
 
+    def _is_scoop_extract_stage0(self) -> bool:
+        """Returns True during stage 0 of holonomic strafe/pivot cube extraction."""
+        return (
+            self._push_plan is not None
+            and self._push_plan.mode == PushMode.SCOOP_EXTRACT
+            and self._stage_idx == 0
+            and self._push_plan.extract_end_pose is not None
+        )
+
+    def _step_scoop_extract(
+        self,
+        own_pose: Pose2D,
+        *,
+        cube: CubeObservation,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        """Executes lateral strafe or in-place pivot drag to pull blocked cubes inward."""
+        assert self._push_plan is not None
+        assert self._push_plan.extract_end_pose is not None
+        if self._extract_started_s is None:
+            self._extract_started_s = inputs.now_s
+
+        if (inputs.now_s - self._extract_started_s) >= self._config.extract_timeout_s:
+            self._exclude_cube(
+                cube.cube_id,
+                ExclusionReason.EXTRACT_TIMEOUT,
+                now_s=inputs.now_s,
+            )
+            return self._reset_to_idle(inputs.now_s)
+
+        end_pose = self._push_plan.extract_end_pose
+        stage_goal = self._push_plan.waypoints[0]
+        cube_dist_m = math.hypot(
+            stage_goal[0] - cube.x_m,
+            stage_goal[1] - cube.y_m,
+        )
+        is_extract_done = (
+            is_at_pose(own_pose, end_pose, self._config.controller)
+            or cube_dist_m <= self._config.stage_arrival_m
+        )
+        if is_extract_done:
+            self._push_plan = None
+            self._push_stage_start_xy = None
+            self._extract_started_s = None
+            self._stage_idx = 0
+            self._controller.reset()
+            self._state = PlannerState.GO_TO_APPROACH
+            return self._make_output(
+                cmd=ZERO_VELOCITY_CMD,
+                now_s=inputs.now_s,
+                stall_reason=StallReason.STAGE_TRANSITION,
+            )
+
+        raw_cmd = self._controller.step(
+            own_pose,
+            end_pose,
+            inputs.dt_s,
+        )
+        cmd = self._bound_extract_cmd(
+            raw_cmd,
+            self._push_plan.extract_motion,
+        )
+        self._last_target_pose = end_pose
+        self._last_path = (
+            (own_pose.x_m, own_pose.y_m),
+            (end_pose.x_m, end_pose.y_m),
+        )
+        return self._make_output(
+            cmd=cmd,
+            now_s=inputs.now_s,
+        )
+
+    def _bound_extract_cmd(
+        self,
+        raw_cmd: VelocityCmd,
+        motion: ExtractMotion,
+    ) -> VelocityCmd:
+        """Caps linear/angular speeds gently during lateral or pivot cube extraction."""
+        max_lin = self._config.extract_strafe_speed_mps
+        lin_norm = math.hypot(
+            raw_cmd.vx_mps,
+            raw_cmd.vy_mps,
+        )
+        vx_mps = raw_cmd.vx_mps
+        vy_mps = raw_cmd.vy_mps
+        if lin_norm > max_lin and lin_norm > POINT_EPSILON_M:
+            scale = max_lin / lin_norm
+            vx_mps *= scale
+            vy_mps *= scale
+
+        wz_radps = raw_cmd.wz_radps
+        if motion == ExtractMotion.PIVOT_ROTATE:
+            wz_radps = clamp(
+                wz_radps,
+                -self._config.extract_pivot_radps,
+                self._config.extract_pivot_radps,
+            )
+
+        return VelocityCmd(
+            vx_mps=vx_mps,
+            vy_mps=vy_mps,
+            wz_radps=wz_radps,
+        )
+
     def _active_approach_pose(
         self,
         cube: CubeObservation,
         stage_goal: Point2D,
     ) -> Pose2D:
         """Recomputes the cube-aligned approach pose or preserves clamped border sweep."""
+        if self._is_scoop_extract_stage0() and self._push_plan is not None:
+            if self._push_plan.approach_pose is not None:
+                return self._push_plan.approach_pose
+
         if self._is_border_sweep_stage0() and self._push_plan is not None:
             sweep_pose = self._push_plan.approach_pose
             if sweep_pose is not None:
@@ -2369,7 +2497,6 @@ class CollectorStateMachine:
         now_s: float,
     ) -> None:
         """Excludes a cube ID with reason and records a telemetry log event."""
-        self._excluded_ids.add(cube_id)
         self._excluded_reasons[cube_id] = reason.value
         self._record_event(
             PlannerLogEventKind.EXCLUDE,
@@ -2536,6 +2663,7 @@ class CollectorStateMachine:
         return (
             active_state in (PlannerState.IDLE, PlannerState.GO_TO_APPROACH)
             or self._is_border_sweep_stage0()
+            or self._is_scoop_extract_stage0()
         )
 
     def _step_return_to_fov(

@@ -60,6 +60,7 @@ INDEX_HTML: str = """<!DOCTYPE html>
                 max-height: 120px; overflow-y: auto; background: #0f172a;
                 border-radius: 8px; padding: 8px; border: 1px solid #334155; }
   .cube-row { display: flex; justify-content: space-between; padding: 2px 0; }
+  .cube-unreachable { color: #f87171; font-weight: 700; margin-left: 6px; }
 </style>
 </head>
 <body>
@@ -93,6 +94,7 @@ INDEX_HTML: str = """<!DOCTYPE html>
     <span><i class="dot" style="background:#3b82f6"></i>Blue</span>
     <span><i class="dot" style="background:#eab308"></i>Yellow</span>
     <span><i class="dot" style="background:#ef4444"></i>Red</span>
+    <span style="color:#f87171;font-weight:700">&#10005; Unreachable</span>
   </div>
   <div id="cubesList" class="cubes-list">No cubes received from camera.</div>
 </div>
@@ -266,16 +268,28 @@ function drawArena(s) {
   // Cubes from overhead camera
   (s.cubes || []).forEach(c => {
     const cx = toX(c.x), cy = toY(c.y);
+    const isUnreachable = c.reachable === false;
+    ctx.save();
+    if (isUnreachable) ctx.globalAlpha = 0.45;
     ctx.fillStyle = cubeColors[c.color] || '#cbd5e1';
     ctx.fillRect(cx - 5, cy - 5, 10, 10);
+    ctx.restore();
+    if (isUnreachable) {
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx - 6, cy - 6); ctx.lineTo(cx + 6, cy + 6);
+      ctx.moveTo(cx - 6, cy + 6); ctx.lineTo(cx + 6, cy - 6);
+      ctx.stroke();
+    }
     if (c.id === s.target_cube_id) {
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 2;
       ctx.strokeRect(cx - 7, cy - 7, 14, 14);
     }
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = isUnreachable ? '#fca5a5' : '#e2e8f0';
     ctx.font = '10px monospace';
-    ctx.fillText('#' + c.id, cx + 7, cy + 3);
+    ctx.fillText('#' + c.id + (isUnreachable ? ' X' : ''), cx + 7, cy + 3);
   });
 
   // Draw robot helper (position + heading arrow)
@@ -316,9 +330,15 @@ function renderCubesList(cubes, targetId) {
   el.innerHTML = cubes.map(c => {
     const col = cubeColors[c.color] || '#cbd5e1';
     const star = c.id === targetId ? ' *' : '';
+    let bad = '';
+    if (c.reachable === false) {
+      const rsn = c.unreachable_reason && c.unreachable_reason !== 'unreachable'
+        ? ' (' + c.unreachable_reason + ')' : '';
+      bad = '<span class="cube-unreachable">UNREACHABLE' + rsn + '</span>';
+    }
     return '<div class="cube-row">'
       + '<span><i class="dot" style="background:' + col + '"></i>#' + c.id
-      + ' ' + c.color + star + '</span>'
+      + ' ' + c.color + star + bad + '</span>'
       + '<span>(' + c.x.toFixed(2) + ' m, ' + c.y.toFixed(2) + ' m)</span></div>';
   }).join('');
 }

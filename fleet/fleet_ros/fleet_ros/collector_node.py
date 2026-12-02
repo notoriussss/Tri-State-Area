@@ -92,7 +92,10 @@ from fleet_core.manual_control import (
     ManualControlState,
 )
 from fleet_core.mental_model import MentalModelConfig
-from fleet_core.mission import MissionConfig
+from fleet_core.mission import (
+    MissionConfig,
+    classify_cube_reachability,
+)
 from fleet_core.navigation import NavigationConfig
 from fleet_core.state_machine import (
     CollectorStateMachine,
@@ -105,6 +108,7 @@ from fleet_core.traffic import (
 )
 from fleet_core.types import (
     ZERO_VELOCITY_CMD,
+    CubeObservation,
     MecanumGeometry,
     PlanSnapshot,
     Pose2D,
@@ -937,15 +941,11 @@ class CollectorNode(Node):
                 "age_s": plan_age_s,
             },
             "excluded_ids": excluded_list,
-            "cubes": [
-                {
-                    "id": cube.cube_id,
-                    "color": cube.color.value,
-                    "x": round(cube.x_m, 3),
-                    "y": round(cube.y_m, 3),
-                }
-                for cube in cubes
-            ],
+            "cubes": _serialize_cubes(
+                cubes,
+                config=self._fsm.mission_config,
+                excluded_reasons=self._fsm.excluded_reasons,
+            ),
             "arena": {
                 "width_m": ARENA_WIDTH_M,
                 "height_m": ARENA_HEIGHT_M,
@@ -1043,6 +1043,36 @@ def _serialize_pose(pose: Pose2D | None) -> dict[str, float] | None:
         "theta_rad": round(pose.theta_rad, 3),
         "theta_deg": round(math.degrees(pose.theta_rad), 1),
     }
+
+
+def _serialize_cubes(
+    cubes: tuple[CubeObservation, ...],
+    *,
+    config: MissionConfig,
+    excluded_reasons: dict[int, str],
+) -> list[dict[str, object]]:
+    """Serializes visible cubes with reachability status for the embedded web UI."""
+    reachability = classify_cube_reachability(
+        cubes,
+        config=config,
+        excluded_reasons=excluded_reasons,
+    )
+    serialized: list[dict[str, object]] = []
+    for cube in cubes:
+        info = reachability.get(cube.cube_id)
+        serialized.append(
+            {
+                "id": cube.cube_id,
+                "color": cube.color.value,
+                "x": round(cube.x_m, 3),
+                "y": round(cube.y_m, 3),
+                "reachable": True if info is None else info.reachable,
+                "unreachable_reason": None if info is None else info.reason,
+                "push_mode": None if info is None else info.push_mode.value,
+            }
+        )
+
+    return serialized
 
 
 def main(args: list[str] | None = None) -> None:

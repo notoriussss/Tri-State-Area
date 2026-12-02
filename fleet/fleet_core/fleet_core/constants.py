@@ -55,6 +55,7 @@ MIN_OBSERVATION_CONFIDENCE: float = 0.5
 
 # Numeric and bit-manipulation constants
 FULL_TURN_RAD: float = 2.0 * math.pi
+QUARTER_TURN_RAD: float = math.pi / 2.0
 FULL_WHEEL_RATIO: float = 1.0
 MS_PER_SECOND: float = 1000.0
 DUTY_ROUND_DECIMALS: int = 3
@@ -187,6 +188,21 @@ DEFAULT_BORDER_SWEEP_INWARD_M: float = 0.16
 DEFAULT_BORDER_APPROACH_OFFSET_M: float = 0.10
 DEFAULT_BORDER_SCOOP_LATERAL_M: float = 0.025
 BORDER_SWEEP_ANGLE_STEPS: int = 24
+SCOOP_ENGAGE_OFFSET_M: float = 0.11
+DEFAULT_EXTRACT_STRAFE_DIST_M: float = 0.16
+DEFAULT_EXTRACT_STRAFE_SPEED_MPS: float = 0.10
+DEFAULT_EXTRACT_PIVOT_RADPS: float = 0.65
+DEFAULT_EXTRACT_TIMEOUT_S: float = 4.0
+DEFAULT_EXTRACT_PENALTY_M: float = 0.45
+SCOOP_PIVOT_ARC_SAMPLES: int = 4
+SCOOP_PIVOT_ANGLES_RAD: tuple[float, ...] = (
+    math.radians(60.0),
+    math.radians(-60.0),
+    math.radians(90.0),
+    math.radians(-90.0),
+    math.radians(120.0),
+    math.radians(-120.0),
+)
 DEFAULT_TRANSIT_DETOUR_MARGIN_M: float = 0.03
 TARGET_CUBE_AVOID_RADIUS_M: float = 0.115
 TARGET_CUBE_AVOID_MARGIN_M: float = 0.025
@@ -308,7 +324,16 @@ class PushMode(StrEnum):
     DIRECT = "direct"
     TWO_STAGE = "two_stage"
     BORDER_SWEEP = "border_sweep"
+    SCOOP_EXTRACT = "scoop_extract"
     UNREACHABLE = "unreachable"
+
+
+class ExtractMotion(StrEnum):
+    """Primitive motion executed during stage 0 of PushMode.SCOOP_EXTRACT."""
+
+    NONE = "none"
+    LATERAL_STRAFE = "lateral_strafe"
+    PIVOT_ROTATE = "pivot_rotate"
 
 
 class DeliverPhase(StrEnum):
@@ -461,6 +486,7 @@ class ExclusionReason(StrEnum):
 
     APPROACH_UNREACHABLE = "approach_unreachable"
     APPROACH_STALL = "approach_stall"
+    EXTRACT_TIMEOUT = "extract_timeout"
     NO_PATH = "no_path"
     RECOVER_LIMIT = "recover_limit"
     LINE_ESCAPE = "line_escape"

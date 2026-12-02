@@ -11,18 +11,21 @@ from fleet_core.constants import (
     CubeColor,
     DeliverPhase,
     ExclusionReason,
+    ExtractMotion,
     ObstacleKind,
     ObstacleLevel,
     PlannerLogEventKind,
     PlannerState,
     PlanResultKind,
     PoseSource,
+    PushMode,
     RobotName,
     StallReason,
     VirtualSensorEvent,
 )
 from fleet_core.navigation import (
     NavigationConfig,
+    PushPlan,
     compute_approach_pose,
 )
 from fleet_core.state_machine import (
@@ -1566,3 +1569,155 @@ def test_should_use_non_forward_line_escape_fallbacks_when_arriving_forward() ->
     assert out_attempt1.cmd.wz_radps > 0.0
     assert out_attempt2.cmd.vx_mps <= 0.0
     assert out_attempt2.cmd.wz_radps < 0.0
+
+
+def test_should_execute_lateral_strafe_scoop_extract_and_transition() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    cfg = default_state_machine_config(RobotName.FERB.value)
+    fsm = CollectorStateMachine(cfg)
+    cubes = (
+        CubeObservation(50, CubeColor.YELLOW, 0.60, 0.58, 0.95),
+        CubeObservation(51, CubeColor.RED, 0.46, 0.58, 0.95),
+        CubeObservation(52, CubeColor.RED, 0.60, 0.69, 0.95),
+    )
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.60, 0.45, math.pi / 2.0),
+        cubes=cubes,
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+    # Force lateral strafe plan so sideways vy_mps behavior is directly exercised
+    assert fsm._push_plan is not None
+    engage_pose = Pose2D(0.49, 0.56, 0.0)
+    end_pose = Pose2D(0.49, 0.40, 0.0)
+
+    fsm._push_plan = PushPlan(
+        mode=PushMode.SCOOP_EXTRACT,
+        approach_pose=engage_pose,
+        waypoints=((0.60, 0.40), (0.85, 0.31)),
+        extract_motion=ExtractMotion.LATERAL_STRAFE,
+        extract_end_pose=end_pose,
+    )
+
+    _update_scene(
+        model,
+        now_s=1.1,
+        robot_pose=engage_pose,
+        cubes=cubes,
+        robot_name=RobotName.FERB.value,
+    )
+    out_strafe = fsm.step(model, CycleInputs(now_s=1.1, dt_s=0.05, line_detected=False))
+
+    _update_scene(
+        model,
+        now_s=2.0,
+        robot_pose=end_pose,
+        cubes=(
+            CubeObservation(50, CubeColor.YELLOW, 0.60, 0.40, 0.95),
+            *cubes[1:],
+        ),
+        robot_name=RobotName.FERB.value,
+    )
+    out_done = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
+
+    assert out_strafe.state == PlannerState.PUSH
+    assert out_strafe.cmd.vy_mps < 0.0
+    assert abs(out_strafe.cmd.vy_mps) <= cfg.extract_strafe_speed_mps + 1e-6
+    assert out_done.state == PlannerState.GO_TO_APPROACH
+    assert out_done.stall_reason == StallReason.STAGE_TRANSITION
+
+
+def test_should_execute_pivot_rotate_scoop_extract_and_transition() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    cfg = default_state_machine_config(RobotName.FERB.value)
+    fsm = CollectorStateMachine(cfg)
+    cube = CubeObservation(60, CubeColor.YELLOW, 0.60, 0.05, 0.95)
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.60, 0.25, -math.pi / 2.0),
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+    assert fsm._push_plan is not None
+    engage_pose = fsm._push_plan.approach_pose
+    end_pose = fsm._push_plan.extract_end_pose
+    assert engage_pose is not None
+    assert end_pose is not None
+
+    _update_scene(
+        model,
+        now_s=1.2,
+        robot_pose=engage_pose,
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_extract = fsm.step(model, CycleInputs(now_s=1.2, dt_s=0.05, line_detected=False))
+
+    _update_scene(
+        model,
+        now_s=2.0,
+        robot_pose=end_pose,
+        cubes=(CubeObservation(60, CubeColor.YELLOW, 0.71, 0.16, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    out_done = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
+
+    assert out_extract.state == PlannerState.PUSH
+    assert abs(out_extract.cmd.wz_radps) <= cfg.extract_pivot_radps + 1e-6
+    assert out_done.state == PlannerState.GO_TO_APPROACH
+    assert out_done.stall_reason == StallReason.STAGE_TRANSITION
+
+
+def test_should_exclude_cube_when_scoop_extract_times_out() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    cfg = default_state_machine_config(RobotName.FERB.value)
+    fsm = CollectorStateMachine(cfg)
+    cube = CubeObservation(61, CubeColor.YELLOW, 0.60, 0.05, 0.95)
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.60, 0.25, -math.pi / 2.0),
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+    assert fsm._push_plan is not None
+    engage_pose = fsm._push_plan.approach_pose
+    assert engage_pose is not None
+
+    _update_scene(
+        model,
+        now_s=1.2,
+        robot_pose=engage_pose,
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.2, dt_s=0.05, line_detected=False))
+
+    _update_scene(
+        model,
+        now_s=1.2 + cfg.extract_timeout_s + 0.1,
+        robot_pose=engage_pose,
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_timeout = fsm.step(
+        model,
+        CycleInputs(now_s=1.2 + cfg.extract_timeout_s + 0.1, dt_s=0.05, line_detected=False),
+    )
+
+    assert out_timeout.state == PlannerState.IDLE
+    assert fsm.excluded_reasons[61] == ExclusionReason.EXTRACT_TIMEOUT.value

@@ -8,6 +8,7 @@ from fleet_core.constants import (
     DEFAULT_ENABLED_OUTER_EXCURSION_M,
     RED_STRICT_RADIUS_M,
     RED_TRANSIT_RADIUS_M,
+    ExtractMotion,
     PushMode,
 )
 from fleet_core.navigation import (
@@ -156,16 +157,71 @@ def test_should_plan_cubes_near_the_border_when_margin_is_default() -> None:
         assert plan.approach_pose is not None
 
 
-def test_should_mark_cube_unreachable_when_it_is_closer_to_the_wall_than_the_robot_half_width() -> (
-    None
-):
+def test_should_plan_scoop_extract_when_cube_is_closer_to_wall_than_half_width() -> None:
     plan = plan_push(
         (0.60, 0.05),
         (0.85, 0.25),
         (),
     )
 
+    assert plan.mode == PushMode.SCOOP_EXTRACT
+    assert plan.extract_motion in (
+        ExtractMotion.LATERAL_STRAFE,
+        ExtractMotion.PIVOT_ROTATE,
+    )
+    assert plan.approach_pose is not None
+    assert plan.extract_end_pose is not None
+    assert is_inside_virtual_margin((plan.approach_pose.x_m, plan.approach_pose.y_m)) is True
+    assert is_rear_clear_for_camera(plan.approach_pose) is True
+    assert is_rear_clear_for_camera(plan.extract_end_pose) is True
+
+
+def test_should_plan_scoop_extract_for_cube_tight_against_top_border_and_corner() -> None:
+    top_plan = plan_push((0.60, 0.66), (0.85, 0.31), ())
+    corner_plan = plan_push((0.14, 0.64), (0.85, 0.31), ())
+
+    for plan in (top_plan, corner_plan):
+        assert plan.mode == PushMode.SCOOP_EXTRACT
+        assert plan.approach_pose is not None
+        assert plan.extract_end_pose is not None
+        assert is_rear_clear_for_camera(plan.approach_pose) is True
+        assert is_rear_clear_for_camera(plan.extract_end_pose) is True
+
+
+def test_should_plan_scoop_extract_when_red_cube_blocks_behind_target() -> None:
+    red_cubes = ((0.48, 0.64),)
+
+    plan = plan_push((0.60, 0.64), (0.85, 0.31), red_cubes)
+
+    assert plan.mode == PushMode.SCOOP_EXTRACT
+    assert plan.approach_pose is not None
+    assert plan.extract_end_pose is not None
+    assert (
+        math.hypot(plan.approach_pose.x_m - 0.48, plan.approach_pose.y_m - 0.64)
+        >= RED_TRANSIT_RADIUS_M
+    )
+    assert (
+        math.hypot(plan.extract_end_pose.x_m - 0.48, plan.extract_end_pose.y_m - 0.64)
+        >= RED_TRANSIT_RADIUS_M
+    )
+
+
+def test_should_mark_cube_unreachable_when_boxed_in_by_red_cubes() -> None:
+    red_ring = (
+        (0.45, 0.35),
+        (0.75, 0.35),
+        (0.60, 0.20),
+        (0.60, 0.50),
+        (0.50, 0.25),
+        (0.70, 0.25),
+        (0.50, 0.45),
+        (0.70, 0.45),
+    )
+
+    plan = plan_push((0.60, 0.35), (0.85, 0.35), red_ring)
+
     assert plan.mode == PushMode.UNREACHABLE
+    assert plan.approach_pose is None
 
 
 def test_should_allow_outer_excursion_on_left_bottom_top_and_block_right_border() -> None:

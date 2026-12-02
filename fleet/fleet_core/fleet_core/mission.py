@@ -8,6 +8,7 @@ from fleet_core.constants import (
     DEFAULT_CROSS_PENALTY_M,
     DEFAULT_DELIVER_SLOT_X_M,
     DEFAULT_DELIVER_SLOT_Y_M,
+    DEFAULT_EXTRACT_PENALTY_M,
     DEFAULT_HYSTERESIS_BONUS_M,
     DEFAULT_PARK_LOWER_XY,
     DEFAULT_PARK_UPPER_XY,
@@ -49,6 +50,7 @@ class MissionConfig:
     park_pose: Pose2D
     cross_penalty_m: float = DEFAULT_CROSS_PENALTY_M
     border_penalty_m: float = DEFAULT_BORDER_PENALTY_M
+    extract_penalty_m: float = DEFAULT_EXTRACT_PENALTY_M
     red_penalty_m: float = DEFAULT_RED_PENALTY_M
     hysteresis_bonus_m: float = DEFAULT_HYSTERESIS_BONUS_M
     peer_plan_timeout_s: float = PEER_PLAN_TIMEOUT_S
@@ -270,6 +272,78 @@ def select_target_cube(
     )
 
 
+@dataclass(frozen=True)
+class CubeReachability:
+    """Reachability classification for one visible target-color cube."""
+
+    reachable: bool
+    push_mode: PushMode
+    reason: str | None
+
+
+def classify_cube_reachability(
+    cubes: tuple[CubeObservation, ...],
+    *,
+    config: MissionConfig,
+    excluded_reasons: dict[int, str] | None = None,
+) -> dict[int, CubeReachability]:
+    """Classifies visible target-color cubes outside the zone as reachable or unreachable.
+
+    Args:
+        cubes: Visible cube observations in arena coordinates.
+        config: Mission configuration for color ownership and push clearances.
+        excluded_reasons: Optional active exclusion reasons keyed by cube ID.
+
+    Returns:
+        Mapping from cube_id to CubeReachability status.
+    """
+    red_positions = tuple(
+        (cube.x_m, cube.y_m)
+        for cube in cubes
+        if cube.color == CubeColor.RED
+    )
+    excluded = excluded_reasons or {}
+    statuses: dict[int, CubeReachability] = {}
+
+    for cube in cubes:
+        if cube.color != config.target_color or is_cube_in_delivery_zone(cube):
+            continue
+
+        if cube.cube_id in excluded:
+            statuses[cube.cube_id] = CubeReachability(
+                reachable=False,
+                push_mode=PushMode.UNREACHABLE,
+                reason=excluded[cube.cube_id],
+            )
+            continue
+
+        goal_xy = push_goal_for_cube(
+            (cube.x_m, cube.y_m),
+            config,
+        )
+        plan = plan_push(
+            (cube.x_m, cube.y_m),
+            goal_xy,
+            red_positions,
+            config=config.navigation,
+        )
+        if plan.mode == PushMode.UNREACHABLE or plan.approach_pose is None:
+            statuses[cube.cube_id] = CubeReachability(
+                reachable=False,
+                push_mode=PushMode.UNREACHABLE,
+                reason=PushMode.UNREACHABLE.value,
+            )
+            continue
+
+        statuses[cube.cube_id] = CubeReachability(
+            reachable=True,
+            push_mode=plan.mode,
+            reason=None,
+        )
+
+    return statuses
+
+
 def _score_candidate(
     own_pose: Pose2D,
     cube: CubeObservation,
@@ -310,10 +384,19 @@ def _score_candidate(
         config=config,
     )
     border_pen = config.border_penalty_m if plan.mode == PushMode.BORDER_SWEEP else 0.0
+    extract_pen = config.extract_penalty_m if plan.mode == PushMode.SCOOP_EXTRACT else 0.0
     red_pen = config.red_penalty_m if plan.mode == PushMode.TWO_STAGE else 0.0
     sticky_bonus = config.hysteresis_bonus_m if cube.cube_id == current_target_id else 0.0
 
-    return dist_to_approach + dist_push + cross_pen + border_pen + red_pen - sticky_bonus
+    return (
+        dist_to_approach
+        + dist_push
+        + cross_pen
+        + border_pen
+        + extract_pen
+        + red_pen
+        - sticky_bonus
+    )
 
 
 def _segments_close_or_crossing(

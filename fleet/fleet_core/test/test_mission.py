@@ -3,10 +3,13 @@
 import pytest
 from fleet_core.constants import (
     CubeColor,
+    ExclusionReason,
     PlannerState,
+    PushMode,
     RobotName,
 )
 from fleet_core.mission import (
+    classify_cube_reachability,
     default_mission_config,
     estimate_peer_cross_penalty,
     is_cube_in_delivery_zone,
@@ -103,3 +106,34 @@ def test_should_signal_parked_when_no_reachable_own_cubes_remain() -> None:
 
     assert decision.should_park is True
     assert decision.target_cube is None
+
+
+def test_should_classify_unreachable_excluded_and_scoop_extract_cubes() -> None:
+    cfg = default_mission_config(RobotName.FERB.value)
+    cubes = (
+        CubeObservation(1, CubeColor.YELLOW, 0.20, 0.05, 0.95),
+        CubeObservation(2, CubeColor.YELLOW, 0.50, 0.50, 0.95),
+        CubeObservation(3, CubeColor.YELLOW, 0.60, 0.35, 0.95),
+        CubeObservation(10, CubeColor.RED, 0.45, 0.35, 0.95),
+        CubeObservation(11, CubeColor.RED, 0.75, 0.35, 0.95),
+        CubeObservation(12, CubeColor.RED, 0.60, 0.20, 0.95),
+        CubeObservation(13, CubeColor.RED, 0.60, 0.50, 0.95),
+        CubeObservation(14, CubeColor.RED, 0.50, 0.25, 0.95),
+        CubeObservation(15, CubeColor.RED, 0.70, 0.25, 0.95),
+        CubeObservation(16, CubeColor.RED, 0.50, 0.45, 0.95),
+        CubeObservation(17, CubeColor.RED, 0.70, 0.45, 0.95),
+    )
+
+    statuses = classify_cube_reachability(
+        cubes,
+        config=cfg,
+        excluded_reasons={2: ExclusionReason.LINE_ESCAPE.value},
+    )
+
+    assert statuses[1].reachable is True
+    assert statuses[1].push_mode == PushMode.SCOOP_EXTRACT
+    assert statuses[2].reachable is False
+    assert statuses[2].reason == ExclusionReason.LINE_ESCAPE.value
+    assert statuses[3].reachable is False
+    assert statuses[3].push_mode == PushMode.UNREACHABLE
+    assert statuses[3].reason == PushMode.UNREACHABLE.value

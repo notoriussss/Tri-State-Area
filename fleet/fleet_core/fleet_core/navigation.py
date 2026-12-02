@@ -16,6 +16,7 @@ from fleet_core.constants import (
     DEFAULT_BREAK_FRACTIONS,
     DEFAULT_BREAK_OFFSETS_M,
     DEFAULT_CORRIDOR_HALF_WIDTH_M,
+    DEFAULT_EXTRACT_STRAFE_DIST_M,
     DEFAULT_OUTER_EXCURSION_M,
     DEFAULT_RIGHT_BORDER_MARGIN_M,
     DEFAULT_TRANSIT_DETOUR_MARGIN_M,
@@ -23,12 +24,17 @@ from fleet_core.constants import (
     MAX_TRANSIT_SEGMENTS,
     OUTER_EXCURSION_COST_PENALTY_M,
     POINT_EPSILON_M,
+    QUARTER_TURN_RAD,
     REAR_ARROW_EDGE_OFFSET_M,
     RED_TRANSIT_RADIUS_M,
+    SCOOP_ENGAGE_OFFSET_M,
+    SCOOP_PIVOT_ANGLES_RAD,
+    SCOOP_PIVOT_ARC_SAMPLES,
     VIRTUAL_BORDER_MARGIN_M,
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
+    ExtractMotion,
     PushMode,
 )
 from fleet_core.math_utils import (
@@ -90,6 +96,8 @@ class NavigationConfig:
     break_offsets_m: tuple[float, ...] = DEFAULT_BREAK_OFFSETS_M
     break_fractions: tuple[float, ...] = DEFAULT_BREAK_FRACTIONS
     border_sweep_inward_m: float = DEFAULT_BORDER_SWEEP_INWARD_M
+    scoop_engage_offset_m: float = SCOOP_ENGAGE_OFFSET_M
+    extract_strafe_dist_m: float = DEFAULT_EXTRACT_STRAFE_DIST_M
     detour_margin_m: float = DEFAULT_TRANSIT_DETOUR_MARGIN_M
 
     def outer_bounds(self) -> ArenaBounds:
@@ -108,6 +116,8 @@ class PushPlan:
     mode: PushMode
     approach_pose: Pose2D | None
     waypoints: tuple[Point2D, ...]
+    extract_motion: ExtractMotion = ExtractMotion.NONE
+    extract_end_pose: Pose2D | None = None
 
 
 def is_inside_virtual_margin(
@@ -363,7 +373,15 @@ def plan_push(
         )
 
     if not is_inside_inner or not is_rear_visible:
-        return _plan_border_sweep(
+        fallback_plan = _plan_border_sweep(
+            cube_xy,
+            goal_xy,
+            red_positions,
+            red_obstacles=red_obstacles,
+            config=cfg,
+        )
+    else:
+        fallback_plan = _plan_two_stage_break(
             cube_xy,
             goal_xy,
             red_positions,
@@ -371,7 +389,10 @@ def plan_push(
             config=cfg,
         )
 
-    return _plan_two_stage_break(
+    if fallback_plan.mode != PushMode.UNREACHABLE:
+        return fallback_plan
+
+    return _plan_scoop_extract(
         cube_xy,
         goal_xy,
         red_positions,
@@ -833,3 +854,359 @@ def _pick_detour_point(
             best_point = candidate
 
     return best_point
+
+
+def _is_extract_pose_valid(
+    pose: Pose2D,
+    *,
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+) -> bool:
+    """Checks drivable bounds, camera rear-arrow visibility, and red-cube clearance."""
+    point_xy = (
+        pose.x_m,
+        pose.y_m,
+    )
+    if config.outer_excursion_m > 0.0:
+        is_in_bounds = is_inside_virtual_margin(
+            point_xy,
+            bounds=config.outer_bounds(),
+        )
+    else:
+        is_in_bounds = is_inside_virtual_margin(
+            point_xy,
+            margin_m=config.border_margin_m,
+        ) and is_rear_clear_for_camera(pose)
+
+    return is_in_bounds and is_point_clear_of_obstacles(
+        point_xy,
+        red_obstacles,
+    )
+
+
+def _extract_excursion_penalty(
+    poses: tuple[Pose2D, ...],
+    *,
+    config: NavigationConfig,
+) -> float:
+    """Adds outer excursion penalty when any pose steps beyond the inner border margin."""
+    is_all_inner = all(
+        is_inside_virtual_margin(
+            (pose.x_m, pose.y_m),
+            margin_m=config.border_margin_m,
+        )
+        for pose in poses
+    )
+    return 0.0 if is_all_inner else config.outer_excursion_penalty_m
+
+
+def _plan_scoop_extract(
+    cube_xy: Point2D,
+    goal_xy: Point2D,
+    red_positions: tuple[Point2D, ...],
+    *,
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+) -> PushPlan:
+    """Plans lateral strafe or in-place pivot extraction to drag blocked cubes inward."""
+    strafe_plan, strafe_cost = _find_lateral_strafe_extract(
+        cube_xy,
+        goal_xy,
+        red_positions,
+        red_obstacles=red_obstacles,
+        config=config,
+    )
+    pivot_plan, pivot_cost = _find_pivot_rotate_extract(
+        cube_xy,
+        goal_xy,
+        red_obstacles=red_obstacles,
+        config=config,
+    )
+    if strafe_plan is not None and strafe_cost <= pivot_cost:
+        return strafe_plan
+
+    if pivot_plan is not None:
+        return pivot_plan
+
+    return PushPlan(
+        mode=PushMode.UNREACHABLE,
+        approach_pose=None,
+        waypoints=(),
+    )
+
+
+def _find_lateral_strafe_extract(
+    cube_xy: Point2D,
+    goal_xy: Point2D,
+    red_positions: tuple[Point2D, ...],
+    *,
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+) -> tuple[PushPlan | None, float]:
+    """Finds the lowest-cost lateral strafe drag away from borders or red cubes."""
+    best_plan: PushPlan | None = None
+    best_cost = math.inf
+
+    for step_idx in range(BORDER_SWEEP_ANGLE_STEPS):
+        pull_angle = (FULL_TURN_RAD * step_idx) / BORDER_SWEEP_ANGLE_STEPS
+        plan, cost = _best_strafe_for_direction(
+            cube_xy,
+            goal_xy,
+            pull_angle,
+            red_positions=red_positions,
+            red_obstacles=red_obstacles,
+            config=config,
+        )
+        if plan is not None and cost < best_cost:
+            best_cost = cost
+            best_plan = plan
+
+    return best_plan, best_cost
+
+
+def _best_strafe_for_direction(
+    cube_xy: Point2D,
+    goal_xy: Point2D,
+    pull_angle_rad: float,
+    *,
+    red_positions: tuple[Point2D, ...],
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+) -> tuple[PushPlan | None, float]:
+    """Evaluates left/right perpendicular headings for one lateral drag direction."""
+    dist_m = config.extract_strafe_dist_m
+    delta_xy = (
+        dist_m * math.cos(pull_angle_rad),
+        dist_m * math.sin(pull_angle_rad),
+    )
+    stage1_goal = (
+        cube_xy[0] + delta_xy[0],
+        cube_xy[1] + delta_xy[1],
+    )
+    is_stage1_ok = (
+        is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
+        and is_point_clear_of_obstacles(stage1_goal, red_obstacles)
+        and is_corridor_clear(
+            cube_xy,
+            stage1_goal,
+            red_positions,
+            half_width_m=config.corridor_half_width_m,
+        )
+    )
+    if not is_stage1_ok:
+        return None, math.inf
+
+    best_plan: PushPlan | None = None
+    best_cost = math.inf
+    for sign in (1.0, -1.0):
+        heading = wrap_angle(pull_angle_rad + sign * QUARTER_TURN_RAD)
+        plan, cost = _evaluate_strafe_heading(
+            cube_xy,
+            goal_xy,
+            heading,
+            delta_xy=delta_xy,
+            stage1_goal=stage1_goal,
+            red_positions=red_positions,
+            red_obstacles=red_obstacles,
+            config=config,
+        )
+        if plan is not None and cost < best_cost:
+            best_cost = cost
+            best_plan = plan
+
+    return best_plan, best_cost
+
+
+def _evaluate_strafe_heading(
+    cube_xy: Point2D,
+    goal_xy: Point2D,
+    heading_rad: float,
+    *,
+    delta_xy: Point2D,
+    stage1_goal: Point2D,
+    red_positions: tuple[Point2D, ...],
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+) -> tuple[PushPlan | None, float]:
+    """Validates one engage/end pair for lateral strafe extraction."""
+    engage_r = config.scoop_engage_offset_m
+    engage_pose = Pose2D(
+        x_m=cube_xy[0] - engage_r * math.cos(heading_rad),
+        y_m=cube_xy[1] - engage_r * math.sin(heading_rad),
+        theta_rad=heading_rad,
+    )
+    end_pose = Pose2D(
+        x_m=engage_pose.x_m + delta_xy[0],
+        y_m=engage_pose.y_m + delta_xy[1],
+        theta_rad=heading_rad,
+    )
+    is_poses_ok = (
+        _is_extract_pose_valid(engage_pose, red_obstacles=red_obstacles, config=config)
+        and _is_extract_pose_valid(end_pose, red_obstacles=red_obstacles, config=config)
+        and is_corridor_clear(
+            (engage_pose.x_m, engage_pose.y_m),
+            (end_pose.x_m, end_pose.y_m),
+            red_positions,
+            half_width_m=config.red_transit_radius_m,
+        )
+    )
+    if not is_poses_ok:
+        return None, math.inf
+
+    penalty = _extract_excursion_penalty(
+        (engage_pose, end_pose),
+        config=config,
+    )
+    cost = (
+        math.hypot(
+            goal_xy[0] - stage1_goal[0],
+            goal_xy[1] - stage1_goal[1],
+        )
+        + penalty
+    )
+    plan = PushPlan(
+        mode=PushMode.SCOOP_EXTRACT,
+        approach_pose=engage_pose,
+        waypoints=(
+            stage1_goal,
+            goal_xy,
+        ),
+        extract_motion=ExtractMotion.LATERAL_STRAFE,
+        extract_end_pose=end_pose,
+    )
+    return plan, cost
+
+
+def _find_pivot_rotate_extract(
+    cube_xy: Point2D,
+    goal_xy: Point2D,
+    *,
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+) -> tuple[PushPlan | None, float]:
+    """Finds the lowest-cost engage-and-pivot sweep around the robot center."""
+    best_plan: PushPlan | None = None
+    best_cost = math.inf
+    engage_r = config.scoop_engage_offset_m
+
+    for step_idx in range(BORDER_SWEEP_ANGLE_STEPS):
+        heading = wrap_angle((FULL_TURN_RAD * step_idx) / BORDER_SWEEP_ANGLE_STEPS)
+        engage_pose = Pose2D(
+            x_m=cube_xy[0] - engage_r * math.cos(heading),
+            y_m=cube_xy[1] - engage_r * math.sin(heading),
+            theta_rad=heading,
+        )
+        if not _is_extract_pose_valid(engage_pose, red_obstacles=red_obstacles, config=config):
+            continue
+
+        plan, cost = _best_pivot_from_engage(
+            engage_pose,
+            goal_xy,
+            red_obstacles=red_obstacles,
+            config=config,
+        )
+        if plan is not None and cost < best_cost:
+            best_cost = cost
+            best_plan = plan
+
+    return best_plan, best_cost
+
+
+def _best_pivot_from_engage(
+    engage_pose: Pose2D,
+    goal_xy: Point2D,
+    *,
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+) -> tuple[PushPlan | None, float]:
+    """Selects the shortest safe pivot angle from one validated engage pose."""
+    best_plan: PushPlan | None = None
+    best_cost = math.inf
+    engage_r = config.scoop_engage_offset_m
+
+    for delta_rad in SCOOP_PIVOT_ANGLES_RAD:
+        end_heading = wrap_angle(engage_pose.theta_rad + delta_rad)
+        stage1_goal = (
+            engage_pose.x_m + engage_r * math.cos(end_heading),
+            engage_pose.y_m + engage_r * math.sin(end_heading),
+        )
+        is_goal_ok = (
+            is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
+            and is_point_clear_of_obstacles(stage1_goal, red_obstacles)
+            and _is_pivot_arc_valid(
+                engage_pose,
+                delta_rad,
+                red_obstacles=red_obstacles,
+                config=config,
+            )
+        )
+        if not is_goal_ok:
+            continue
+
+        end_pose = Pose2D(
+            x_m=engage_pose.x_m,
+            y_m=engage_pose.y_m,
+            theta_rad=end_heading,
+        )
+        penalty = _extract_excursion_penalty(
+            (engage_pose, end_pose),
+            config=config,
+        )
+        cost = (
+            math.hypot(
+                goal_xy[0] - stage1_goal[0],
+                goal_xy[1] - stage1_goal[1],
+            )
+            + penalty
+        )
+        if cost < best_cost:
+            best_cost = cost
+            best_plan = PushPlan(
+                mode=PushMode.SCOOP_EXTRACT,
+                approach_pose=engage_pose,
+                waypoints=(
+                    stage1_goal,
+                    goal_xy,
+                ),
+                extract_motion=ExtractMotion.PIVOT_ROTATE,
+                extract_end_pose=end_pose,
+            )
+
+    return best_plan, best_cost
+
+
+def _is_pivot_arc_valid(
+    engage_pose: Pose2D,
+    delta_rad: float,
+    *,
+    red_obstacles: tuple[CircularObstacle, ...],
+    config: NavigationConfig,
+) -> bool:
+    """Verifies robot visibility/clearance and cube clearance along the pivot arc."""
+    engage_r = config.scoop_engage_offset_m
+    for sample_idx in range(1, SCOOP_PIVOT_ARC_SAMPLES + 1):
+        theta_k = wrap_angle(
+            engage_pose.theta_rad + (delta_rad * sample_idx) / SCOOP_PIVOT_ARC_SAMPLES
+        )
+        robot_k = Pose2D(
+            x_m=engage_pose.x_m,
+            y_m=engage_pose.y_m,
+            theta_rad=theta_k,
+        )
+        cube_k = (
+            engage_pose.x_m + engage_r * math.cos(theta_k),
+            engage_pose.y_m + engage_r * math.sin(theta_k),
+        )
+        is_cube_in_arena = (
+            0.0 <= cube_k[0] <= ARENA_WIDTH_M
+            and 0.0 <= cube_k[1] <= ARENA_HEIGHT_M
+        )
+        is_step_ok = (
+            is_cube_in_arena
+            and _is_extract_pose_valid(robot_k, red_obstacles=red_obstacles, config=config)
+            and is_point_clear_of_obstacles(cube_k, red_obstacles)
+        )
+        if not is_step_ok:
+            return False
+
+    return True
