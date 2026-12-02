@@ -12,11 +12,10 @@ from overhead_core.constants import (
     CAM_HEIGHT_M,
     CUBE_HEIGHT_M,
     DEFAULT_CAMERA_CENTER_WORLD,
-    DEFAULT_ROBOT_HSV_RANGES,
-    DEFAULT_ROBOT_MIN_AREA_PX,
     ROBOT_HULL_DILATION_PX,
     CubeColor,
     RobotName,
+    TriangleHeadingRule,
 )
 from overhead_core.geometry import (
     compute_homography,
@@ -24,11 +23,28 @@ from overhead_core.geometry import (
     world_to_image,
     wrap_angle_rad,
 )
-from overhead_core.viewer_pipeline import process_frame
+from overhead_core.viewer_pipeline import (
+    ViewerHsvConfig,
+    ViewerPipelineConfig,
+    process_frame,
+)
 from overhead_core.world_frame import WorldFrameConfig
 from overhead_core.world_pipeline import WorldPipeline
 
 FIXTURES_DIR: Path = Path(__file__).parent / "fixtures"
+
+LEGACY_ROBOT_MIN_AREA_PX: int = 1200
+
+# The 2026-11-24 fixtures show the retired red (Phineas) and orange (Ferb) roof triangles.
+LEGACY_ROBOT_HSV_RANGES: dict[str, list[tuple[tuple[int, int, int], tuple[int, int, int]]]] = {
+    RobotName.PHINEAS.value: [
+        ((0, 100, 100), (4, 255, 255)),
+        ((170, 100, 100), (180, 255, 255)),
+    ],
+    RobotName.FERB.value: [
+        ((6, 150, 60), (20, 255, 255)),
+    ],
+}
 FERB_EAST_FIXTURE_PATH: Path = FIXTURES_DIR / "arena_ferb_east_2026-11-24.jpg"
 TWO_ROBOTS_FIXTURE_PATH: Path = FIXTURES_DIR / "arena_two_robots_2026-11-24.jpg"
 
@@ -110,7 +126,7 @@ def _extract_robot_hull(
         hsv_frame.shape[:2],
         dtype=np.uint8,
     )
-    for lower_b, upper_b in DEFAULT_ROBOT_HSV_RANGES[robot_name]:
+    for lower_b, upper_b in LEGACY_ROBOT_HSV_RANGES[robot_name]:
         sub_mask = cv2.inRange(
             hsv_frame,
             np.asarray(
@@ -138,14 +154,20 @@ def _extract_robot_hull(
         key=cv2.contourArea,
     )
     hull = cv2.convexHull(largest)
-    assert cv2.contourArea(hull) >= DEFAULT_ROBOT_MIN_AREA_PX
+    assert cv2.contourArea(hull) >= LEGACY_ROBOT_MIN_AREA_PX
     return hull
 
 
 def test_should_report_ferb_facing_east_when_ferb_east_photo_processed() -> None:
     frame = _load_bgr_image(FERB_EAST_FIXTURE_PATH)
     homography, _corners = _calibrate_homography(frame)
-    pipeline = WorldPipeline(WorldFrameConfig())
+    pipeline = WorldPipeline(
+        WorldFrameConfig(
+            robot_hsv_ranges=LEGACY_ROBOT_HSV_RANGES,
+            robot_min_area_px=LEGACY_ROBOT_MIN_AREA_PX,
+            triangle_heading_rule=TriangleHeadingRule.LONGEST_SIDE_NORMAL,
+        )
+    )
 
     detection = pipeline.detect_and_track(
         frame,
@@ -162,7 +184,13 @@ def test_should_report_ferb_facing_east_when_ferb_east_photo_processed() -> None
 def test_should_report_phineas_facing_east_when_two_robots_photo_processed() -> None:
     frame = _load_bgr_image(TWO_ROBOTS_FIXTURE_PATH)
     homography, _corners = _calibrate_homography(frame)
-    pipeline = WorldPipeline(WorldFrameConfig())
+    pipeline = WorldPipeline(
+        WorldFrameConfig(
+            robot_hsv_ranges=LEGACY_ROBOT_HSV_RANGES,
+            robot_min_area_px=LEGACY_ROBOT_MIN_AREA_PX,
+            triangle_heading_rule=TriangleHeadingRule.LONGEST_SIDE_NORMAL,
+        )
+    )
 
     detection = pipeline.detect_and_track(
         frame,
@@ -183,7 +211,13 @@ def test_should_exclude_phantom_cubes_and_match_viewer_when_ferb_east_photo_proc
         frame,
         RobotName.FERB.value,
     )
-    pipeline = WorldPipeline(WorldFrameConfig())
+    pipeline = WorldPipeline(
+        WorldFrameConfig(
+            robot_hsv_ranges=LEGACY_ROBOT_HSV_RANGES,
+            robot_min_area_px=LEGACY_ROBOT_MIN_AREA_PX,
+            triangle_heading_rule=TriangleHeadingRule.LONGEST_SIDE_NORMAL,
+        )
+    )
 
     detection = pipeline.detect_and_track(
         frame,
@@ -193,6 +227,11 @@ def test_should_exclude_phantom_cubes_and_match_viewer_when_ferb_east_photo_proc
     viewer_output = process_frame(
         frame,
         homography,
+        ViewerHsvConfig(robot_ranges=LEGACY_ROBOT_HSV_RANGES),
+        config=ViewerPipelineConfig(
+            robot_min_area_px=LEGACY_ROBOT_MIN_AREA_PX,
+            triangle_heading_rule=TriangleHeadingRule.LONGEST_SIDE_NORMAL,
+        ),
         corners_px=corners,
     )
 

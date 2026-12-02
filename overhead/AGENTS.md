@@ -92,8 +92,9 @@ real robot, real Perry, or the Raspberry Pi.
 
 ### Open defects
 
-1. **Provisional triangle markers pending calibration:** both robots now detected by red and
-   orange provisional triangles; heading and centre offsets pending calibration.
+1. **Triangle markers pending fine calibration:** robots now wear purple (Phineas) and green
+   (Ferb) elongated isosceles roof arrows (measured 2026-12-02, `opposite_shortest_side` rule);
+   per-robot heading and centre offsets pending calibration.
 2. **ArUco marker not yet mounted:** the ArUco marker has not yet been glued onto a physical robot.
 3. **Raspberry Pi performance unmeasured:** tracker stability and publish rates have not yet been
    measured on the Raspberry Pi.
@@ -301,7 +302,6 @@ Messages are shared by three groups. To add or change anything in `interfaces/ts
 
 - Red safety radius: overhead now uses 0.113 m, derived from measured geometry (decision D7 asked 0.17 m, or 0.12 m plus a free corridor, to be tested in `sim/`; fleet has not confirmed).
 - Do the robots read their own `RobotObstacles` for a braking reflex, or only the fleet?
-- Triangle colors for Phineas and Ferb (not blue, yellow, red or green).
 - Is the camera exactly above the red dot?
 - Should `WorldState` carry a capture-to-publish latency field?
 - Relay: who calls `/<robot>/zone/request`, the robot's own Pi or the fleet brain on its behalf?
@@ -329,13 +329,12 @@ note the question in the PR.
   `networkingMode=mirrored`, `ROS_STATIC_PEERS` (`overhead/wsl/robots.env`), and the
   Windows/Hyper-V firewall rules (`overhead/wsl/setup-wsl.ps1`).
 - **Triangle heading rules (`TriangleHeadingRule` / `triangle_heading_rule`):**
-  - `longest_side_normal` (default): finds the longest edge of the detected triangle (which lies
-    along the robot rear edge on the provisional right-ish markers) and takes its unit normal
-    pointing toward the third (opposite) vertex. The marker position remains the triangle
-    centroid before per-robot calibration offsets.
-  - `opposite_shortest_side`: points from the triangle centroid to the vertex opposite the
-    shortest edge (for elongated isosceles markers as originally assumed in `docs/arena.md`).
+  - `opposite_shortest_side` (default, measured 2026-12-02): points from the triangle centroid to
+    the vertex opposite the shortest edge, matching the purple (Phineas) and green (Ferb)
+    elongated isosceles roof arrows (`docs/arena.md`).
+  - `longest_side_normal`: finds the longest edge of the detected triangle and takes its unit
+    normal pointing toward the opposite vertex (for the retired provisional right-ish triangles).
 - `perry_sim_node` (`perry_sim`) probes `/zone/request` for `2.0 s` at startup and exits with an error if a real Perry (or `FakePerry`) is already on the ROS graph; never run it alongside the real arm.
 - **Carried-cube dead reckoning (`CubeTracker`, `cube_carry.py`):** on the real arena the zone side of the camera view ends at `x = 1.265 m` while the delivery zone rectangle extends to `1.30 m`, and a pushed cube is often hidden under or right in front of the robot body. When a cube last seen inside the scoop envelope (`CUBE_CARRY_*`) disappears, `CubeTracker` dead-reckons it in the remembered robot's frame until that robot reverses (`CUBE_CARRY_MAX_BACKWARD_STEP_M`), then freezes it in place with `CUBE_CARRIED_GRACE_S` (`30.0 s`) once `x >= CUBE_CARRIED_ZONE_X_M` (`1.165 m`).
 - **Asynchronous HTTP frame source (`HttpFrameSource`):** `read()` never blocks on network I/O because a background thread polls a persistent `http.client.HTTPConnection` (keep-alive), preventing slow WSL2 mirrored-network TCP setups or isolated timeouts from stalling the 20 Hz node loop past `NO_FRAME_TIMEOUT_S = 0.5`.
-- **Hand/skin marker rejection & temporal pose gate (`world_frame.py`, `robot_gate.py`):** `_select_robot_marker` rejects non-triangular, oversized (`> ROBOT_MARKER_MAX_AREA_PX = 4600`), or low-saturation/value skin blobs while still excluding cubes inside large rejected blobs' dilated hulls; `RobotGate` sits in front of `RobotHoldFilter` and requires `ROBOT_GATE_CONFIRM_FRAMES = 4` consecutive frames within `0.05 m` to accept jumps beyond `0.20 + 0.40 * dt` m.
+- **Hand/skin marker rejection & temporal pose gate (`world_frame.py`, `robot_gate.py`):** `_select_robot_marker` rejects non-triangular, oversized (`> ROBOT_MARKER_MAX_AREA_PX = 22000`, accommodating ~14300-15000 px purple/green arrows measured 2026-12-02), or low-saturation/value blobs while still excluding cubes inside large rejected blobs' dilated hulls; as of 2026-12-02, Phineas's purple lower hue is `118` (covering auto-exposure drift H 124-134), both robot HSV value floors and `ROBOT_MARKER_MIN_VALUE` are `10` (auto-exposure drops the green arrow to V 17-26), and `DEFAULT_ROBOT_MIN_AREA_PX = 5000` (so five-cube blue piles ~2250 px never become a robot). `RobotGate` sits in front of `RobotHoldFilter` and requires `ROBOT_GATE_CONFIRM_FRAMES = 4` consecutive frames within `0.05 m` to accept jumps beyond `0.20 + 0.40 * dt` m.

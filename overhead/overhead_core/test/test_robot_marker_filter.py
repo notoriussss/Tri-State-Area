@@ -20,6 +20,17 @@ from overhead_core.world_frame import (
 )
 
 FIXTURES_DIR: Path = Path(__file__).parent / "fixtures"
+
+# The 2026-11-24 fixtures show the retired red (Phineas) and orange (Ferb) roof triangles.
+LEGACY_ROBOT_HSV_RANGES: dict[str, list[tuple[tuple[int, int, int], tuple[int, int, int]]]] = {
+    RobotName.PHINEAS.value: [
+        ((0, 100, 100), (4, 255, 255)),
+        ((170, 100, 100), (180, 255, 255)),
+    ],
+    RobotName.FERB.value: [
+        ((6, 150, 60), (20, 255, 255)),
+    ],
+}
 FERB_EAST_FIXTURE_PATH: Path = FIXTURES_DIR / "arena_ferb_east_2026-11-24.jpg"
 TWO_ROBOTS_FIXTURE_PATH: Path = FIXTURES_DIR / "arena_two_robots_2026-11-24.jpg"
 
@@ -96,21 +107,21 @@ def _draw_skin_hand_blob(
     )
 
 
-def test_should_detect_orange_triangle_when_valid_marker_on_light_floor() -> None:
+def test_should_detect_green_triangle_when_valid_marker_on_light_floor() -> None:
     frame, homography = _make_blank_arena()
-    orange_bgr = _hsv_to_bgr(9, 227, 122)
+    green_bgr = _hsv_to_bgr(64, 193, 44)
     triangle_pts = np.array(
         [
-            [390, 300],
-            [300, 260],
-            [300, 340],
+            [450, 300],
+            [300, 250],
+            [300, 350],
         ],
         dtype=np.int32,
     )
     cv2.fillPoly(
         frame,
         [triangle_pts],
-        orange_bgr,
+        green_bgr,
     )
     config = WorldFrameConfig(robot_names=(RobotName.FERB.value,))
 
@@ -137,19 +148,19 @@ def test_should_ignore_skin_blob_and_still_find_adjacent_robot_triangle() -> Non
         config=config,
     )
 
-    orange_bgr = _hsv_to_bgr(9, 227, 122)
+    green_bgr = _hsv_to_bgr(64, 193, 44)
     triangle_pts = np.array(
         [
-            [390, 300],
-            [300, 260],
-            [300, 340],
+            [450, 300],
+            [300, 250],
+            [300, 350],
         ],
         dtype=np.int32,
     )
     cv2.fillPoly(
         frame,
         [triangle_pts],
-        orange_bgr,
+        green_bgr,
     )
     with_robot_poses = detect_robot_poses(
         frame,
@@ -177,7 +188,11 @@ def test_should_not_create_cubes_when_skin_blobs_are_near_rejected_hand() -> Non
             skin_bgr,
             -1,
         )
-    config = WorldFrameConfig(robot_names=(RobotName.FERB.value,))
+    # Skin only hides cubes when it falls in a marker hue band, as it did with orange markers.
+    config = WorldFrameConfig(
+        robot_names=(RobotName.FERB.value,),
+        robot_hsv_ranges=LEGACY_ROBOT_HSV_RANGES,
+    )
 
     cubes = detect_filtered_cubes(
         frame,
@@ -187,8 +202,14 @@ def test_should_not_create_cubes_when_skin_blobs_are_near_rejected_hand() -> Non
     assert cubes == []
 
 
+LEGACY_ROBOT_MIN_AREA_PX: int = 1200
+
+
 def test_should_detect_the_visible_robots_in_real_photos_when_marker_filter_active() -> None:
-    config = WorldFrameConfig()
+    config = WorldFrameConfig(
+        robot_hsv_ranges=LEGACY_ROBOT_HSV_RANGES,
+        robot_min_area_px=LEGACY_ROBOT_MIN_AREA_PX,
+    )
     expected_robots_by_path = {
         FERB_EAST_FIXTURE_PATH: {RobotName.FERB.value},
         TWO_ROBOTS_FIXTURE_PATH: {

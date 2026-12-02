@@ -91,15 +91,18 @@ class ViewerView(StrEnum):
 
 # Viewer pipeline geometry and detection defaults
 DEFAULT_DARK_THRESH: int = 70
-DEFAULT_ROBOT_MIN_AREA_PX: int = 1200
-# Measured hull areas: orange triangle 3600-4200 px, red triangle 5800-6100 px, hand and arm
-# 1500-6900 px. Hull area / minimum enclosing triangle: triangles 0.82-0.97, hand 0.63. Median
-# saturation: orange 201-231, red 143-198, hand 170 (so saturation cannot tell them apart and is
-# only a sanity floor). Median value: triangles 110-181, shaded hand 62-66.
-ROBOT_MARKER_MAX_AREA_PX: int = 9000
+# Phineas's purple range (H >= 118) overlaps blue cubes (H 118-125); five touching cubes are
+# ~2250 px whereas roof arrows are 14300-15000 px, so 5000 px keeps cube piles from becoming robots.
+DEFAULT_ROBOT_MIN_AREA_PX: int = 5000
+# Measured 2026-12-02 on the live 1280x720 frame: green and purple roof arrows have hull areas
+# 14300-15000 px and hull / minimum enclosing triangle 0.98-0.99 (a hand is 0.63). Median
+# saturation: green 193, purple 183. Median value: green 44, purple 71 (dark cardstock), so the
+# value floor only drops near-black pixels; skin does not fall in the green or purple hue bands.
+ROBOT_MARKER_MAX_AREA_PX: int = 22000
 ROBOT_MARKER_MIN_TRIANGLE_FILL: float = 0.75
 ROBOT_MARKER_MIN_SATURATION: int = 110
-ROBOT_MARKER_MIN_VALUE: int = 85
+# Green arrow drops to V 17-26 (median 17-22) under dark auto-exposure; 10 keeps the full arrow.
+ROBOT_MARKER_MIN_VALUE: int = 10
 # Rejected marker-colored blobs at least this big also hide cubes; a pile of five touching red
 # cubes is about 2250 px and must stay visible.
 ROBOT_MARKER_REJECT_EXCLUDE_MIN_AREA_PX: int = 3000
@@ -115,9 +118,10 @@ DEFAULT_CUBE_HSV_RANGES: dict[
     str,
     list[tuple[tuple[int, int, int], tuple[int, int, int]]],
 ] = {
-    # Lower hue 110 excludes the blue delivery-zone background (~101); cubes are 118-125
+    # Lower hue 110 excludes the blue delivery-zone background (~101); cubes are 118-125.
+    # Upper hue 126 leaves 127+ to Phineas's purple arrow (128-134).
     CubeColor.BLUE.value: [
-        ((110, 45, 25), (135, 255, 255)),
+        ((110, 45, 25), (126, 255, 255)),
     ],
     CubeColor.YELLOW.value: [
         ((20, 100, 55), (35, 255, 255)),
@@ -128,17 +132,19 @@ DEFAULT_CUBE_HSV_RANGES: dict[
     ],
 }
 
-# Provisional name-to-color mapping until the team confirms which robot wears which triangle.
+# Roof arrows measured 2026-12-02: Phineas purple spans H 124-134 across auto-exposure drift
+# (dim frames H 124-129, median 126, S ~203, V ~53; normal frames H 128-134); Ferb green H 59-69
+# (V 17-26 under dark auto-exposure, so value floor 10 keeps the 14984 px arrow intact).
+# Green hue floor 50 stays above the yellow-green zone strip (36-52 and below 5000 px area).
 DEFAULT_ROBOT_HSV_RANGES: dict[
     str,
     list[tuple[tuple[int, int, int], tuple[int, int, int]]],
 ] = {
     RobotName.PHINEAS.value: [
-        ((0, 100, 100), (4, 255, 255)),
-        ((170, 100, 100), (180, 255, 255)),
+        ((118, 100, 10), (155, 255, 255)),
     ],
     RobotName.FERB.value: [
-        ((6, 150, 60), (20, 255, 255)),
+        ((50, 100, 10), (85, 255, 255)),
     ],
 }
 
@@ -174,8 +180,8 @@ CUBE_COLOR_BGR: dict[str, tuple[int, int, int]] = {
 }
 
 ROBOT_COLOR_BGR: dict[str, tuple[int, int, int]] = {
-    RobotName.PHINEAS.value: COLOR_BGR_GREEN,
-    RobotName.FERB.value: COLOR_BGR_MAGENTA,
+    RobotName.PHINEAS.value: COLOR_BGR_MAGENTA,
+    RobotName.FERB.value: COLOR_BGR_GREEN,
 }
 
 VIEWER_CORNER_LABELS: tuple[str, str, str, str] = (
@@ -447,7 +453,7 @@ class TriangleHeadingRule(StrEnum):
 
 # ArUco and triangle robot marker detection defaults
 DEFAULT_ROBOT_DETECTOR: RobotDetector = RobotDetector.TRIANGLE
-DEFAULT_TRIANGLE_HEADING_RULE: TriangleHeadingRule = TriangleHeadingRule.LONGEST_SIDE_NORMAL
+DEFAULT_TRIANGLE_HEADING_RULE: TriangleHeadingRule = TriangleHeadingRule.OPPOSITE_SHORTEST_SIDE
 DEFAULT_ARUCO_DICTIONARY: str = "DICT_4X4_50"
 ARUCO_ID_PHINEAS: int = 0
 ARUCO_ID_FERB: int = 1

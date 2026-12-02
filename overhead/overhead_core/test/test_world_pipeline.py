@@ -46,30 +46,30 @@ def _make_arena_scene(
     if include_phineas:
         phineas_pts = np.array(
             [
-                [315, 300],
-                [255, 235],
-                [255, 365],
+                [335, 300],
+                [175, 255],
+                [175, 345],
             ],
             dtype=np.int32,
         )
         cv2.fillPoly(
             frame,
             [phineas_pts],
-            (0, 0, 255),
+            (200, 0, 133),
         )
     if include_ferb:
         ferb_pts = np.array(
             [
-                [615, 300],
-                [555, 235],
-                [555, 365],
+                [695, 300],
+                [535, 255],
+                [535, 345],
             ],
             dtype=np.int32,
         )
         cv2.fillPoly(
             frame,
             [ferb_pts],
-            (0, 75, 255),
+            (0, 255, 0),
         )
     if include_red_cube:
         cv2.rectangle(
@@ -219,19 +219,19 @@ def _make_ferb_push_scene(
     )
     ferb_pts = np.array(
         [
-            [ferb_centroid_u + 40, 300],
-            [ferb_centroid_u - 20, 250],
-            [ferb_centroid_u - 20, 350],
+            [ferb_centroid_u + 106, 300],
+            [ferb_centroid_u - 53, 255],
+            [ferb_centroid_u - 53, 345],
         ],
         dtype=np.int32,
     )
     cv2.fillPoly(
         frame,
         [ferb_pts],
-        (0, 75, 255),
+        (0, 255, 0),
     )
     if include_yellow_cube:
-        cube_u = ferb_centroid_u + 98
+        cube_u = ferb_centroid_u + 146
         cv2.rectangle(
             frame,
             (cube_u - 10, 290),
@@ -258,15 +258,15 @@ def test_should_dead_reckon_carried_cube_into_zone_then_leave_it_when_robot_reve
     )
     pipeline = WorldPipeline(config)
     start_frame, homography = _make_ferb_push_scene(
-        ferb_centroid_u=673,
+        ferb_centroid_u=600,
         include_yellow_cube=True,
     )
     zone_frame, _ = _make_ferb_push_scene(
-        ferb_centroid_u=800,
+        ferb_centroid_u=735,
         include_yellow_cube=False,
     )
     reverse_frame, _ = _make_ferb_push_scene(
-        ferb_centroid_u=673,
+        ferb_centroid_u=600,
         include_yellow_cube=False,
     )
 

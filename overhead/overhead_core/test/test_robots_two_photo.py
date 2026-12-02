@@ -11,8 +11,6 @@ from overhead_core.constants import (
     CAM_HEIGHT_M,
     CUBE_HEIGHT_M,
     DEFAULT_CAMERA_CENTER_WORLD,
-    DEFAULT_ROBOT_HSV_RANGES,
-    DEFAULT_ROBOT_MIN_AREA_PX,
     ROBOT_HULL_DILATION_PX,
     ROBOT_MARKER_HEIGHT_M,
     CubeColor,
@@ -32,6 +30,17 @@ from overhead_core.world_pipeline import WorldPipeline
 
 FIXTURE_PATH: Path = Path(__file__).parent / "fixtures" / "arena_two_robots_2026-11-24.jpg"
 
+# The 2026-11-24 fixtures show the retired red (Phineas) and orange (Ferb) roof triangles.
+LEGACY_ROBOT_HSV_RANGES: dict[str, list[tuple[tuple[int, int, int], tuple[int, int, int]]]] = {
+    RobotName.PHINEAS.value: [
+        ((0, 100, 100), (4, 255, 255)),
+        ((170, 100, 100), (180, 255, 255)),
+    ],
+    RobotName.FERB.value: [
+        ((6, 150, 60), (20, 255, 255)),
+    ],
+}
+
 EXPECTED_ROBOT_CENTROID_PX: dict[str, tuple[float, float]] = {
     RobotName.PHINEAS.value: (480.0, 360.0),
     RobotName.FERB.value: (245.0, 580.0),
@@ -43,6 +52,7 @@ EXPECTED_RED_CUBE_CENTERS_PX: tuple[tuple[float, float], ...] = (
     (1061.0, 486.0),
     (460.0, 620.0),
 )
+LEGACY_ROBOT_MIN_AREA_PX: int = 1200
 MAX_CENTROID_ERROR_PX: float = 30.0
 MAX_CUBE_CENTER_ERROR_PX: float = 15.0
 ROBOT_MASK_RADIUS_PX: int = 80
@@ -127,7 +137,7 @@ def _robot_triangle_hulls(frame_bgr: np.ndarray) -> dict[str, np.ndarray]:
         cv2.COLOR_BGR2HSV,
     )
     hulls: dict[str, np.ndarray] = {}
-    for robot_name, ranges in DEFAULT_ROBOT_HSV_RANGES.items():
+    for robot_name, ranges in LEGACY_ROBOT_HSV_RANGES.items():
         mask = _build_hsv_mask(
             hsv_frame,
             ranges,
@@ -142,7 +152,7 @@ def _robot_triangle_hulls(frame_bgr: np.ndarray) -> dict[str, np.ndarray]:
             contours,
             key=cv2.contourArea,
         )
-        assert cv2.contourArea(largest) >= DEFAULT_ROBOT_MIN_AREA_PX
+        assert cv2.contourArea(largest) >= LEGACY_ROBOT_MIN_AREA_PX
         hulls[robot_name] = cv2.convexHull(largest)
     return hulls
 
@@ -165,6 +175,8 @@ def test_should_detect_both_robots_near_centroids_when_two_robots_photo_processe
     frame = _load_bgr_image(FIXTURE_PATH)
     homography = _calibrate_homography(frame)
     zero_offset_config = WorldFrameConfig(
+        robot_hsv_ranges=LEGACY_ROBOT_HSV_RANGES,
+        robot_min_area_px=LEGACY_ROBOT_MIN_AREA_PX,
         robot_position_offsets_m={
             RobotName.PHINEAS.value: (0.0, 0.0),
             RobotName.FERB.value: (0.0, 0.0),
@@ -202,7 +214,10 @@ def test_should_detect_both_robots_near_centroids_when_two_robots_photo_processe
 def test_should_detect_four_red_cubes_and_exclude_robots_when_two_robots_present() -> None:
     frame = _load_bgr_image(FIXTURE_PATH)
     homography = _calibrate_homography(frame)
-    config = WorldFrameConfig()
+    config = WorldFrameConfig(
+        robot_hsv_ranges=LEGACY_ROBOT_HSV_RANGES,
+        robot_min_area_px=LEGACY_ROBOT_MIN_AREA_PX,
+    )
     pipeline = WorldPipeline(config)
     triangle_hulls = _robot_triangle_hulls(frame)
     frame_without_robots = _mask_out_robots(frame)
