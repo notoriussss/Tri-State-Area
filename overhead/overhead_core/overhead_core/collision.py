@@ -1,7 +1,7 @@
 """Forward-cone collision level assessment and time-to-collision calculation."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from overhead_core.constants import (
     COLLISION_CONE_HALF_ANGLE_RAD,
@@ -227,15 +227,20 @@ def assess_collision(
         CollisionAssessment combining distance and time-to-collision severity levels.
     """
     cfg = config if config is not None else CollisionConfig()
+    # The robot's line sensor owns the black arena border; keep ZONE segments (Perry's rule).
+    filtered_obstacles = replace(
+        obstacles,
+        walls=[segment for segment in obstacles.walls if segment.kind != ObstacleKind.WALL],
+    )
     free_dist_m, nearest_kind, nearest_dist_m, nearest_bearing_rad = _nearest_cone_hit(
         pose,
-        obstacles,
+        filtered_obstacles,
         config=cfg,
     )
     ttc_s = _min_cone_ttc_s(
         pose,
         velocity,
-        obstacles,
+        filtered_obstacles,
         config=cfg,
     )
     dist_level = _distance_level(

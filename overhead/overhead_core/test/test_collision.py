@@ -7,10 +7,13 @@ from overhead_core.collision import (
     closest_approach_time_s,
 )
 from overhead_core.constants import (
+    ARENA_HEIGHT_M,
+    ARENA_WIDTH_M,
     COLLISION_SLOW_DIST_M,
     COLLISION_SLOW_TTC_S,
     COLLISION_STOP_DIST_M,
     COLLISION_STOP_TTC_S,
+    DEFAULT_ZONE_RECT,
     RED_CUBE_SAFETY_M,
     ROBOT_SAFETY_M,
     CollisionLevel,
@@ -21,6 +24,7 @@ from overhead_core.types import (
     Obstacle,
     ObstacleSet,
     RobotPose,
+    WallSegment,
 )
 
 
@@ -399,3 +403,89 @@ def test_should_return_slow_or_clear_when_red_cube_gap_is_twenty_or_thirty_five_
         clear_gap_m,
         abs_tol=1e-6,
     )
+
+
+def test_should_return_clear_when_robot_near_bottom_wall_facing_east() -> None:
+    pose = _pose(
+        0.24,
+        0.10,
+        0.0,
+    )
+    obstacles = ObstacleSet(
+        circles=[],
+        walls=[
+            WallSegment(
+                kind=ObstacleKind.WALL,
+                x0_m=0.0,
+                y0_m=0.0,
+                x1_m=ARENA_WIDTH_M,
+                y1_m=0.0,
+            ),
+        ],
+    )
+
+    assessment = assess_collision(
+        pose,
+        (0.0, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.CLEAR
+
+
+def test_should_return_clear_when_robot_faces_straight_into_wall() -> None:
+    pose = _pose(
+        ARENA_WIDTH_M - 0.05,
+        0.35,
+        0.0,
+    )
+    obstacles = ObstacleSet(
+        circles=[],
+        walls=[
+            WallSegment(
+                kind=ObstacleKind.WALL,
+                x0_m=ARENA_WIDTH_M,
+                y0_m=0.0,
+                x1_m=ARENA_WIDTH_M,
+                y1_m=ARENA_HEIGHT_M,
+            ),
+        ],
+    )
+
+    assessment = assess_collision(
+        pose,
+        (0.0, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.CLEAR
+
+
+def test_should_return_stop_when_non_occupant_faces_delivery_zone_border() -> None:
+    zone_x_min_m, zone_y_min_m, _zone_x_max_m, zone_y_max_m = DEFAULT_ZONE_RECT
+    pose = _pose(
+        zone_x_min_m - 0.10,
+        (zone_y_min_m + zone_y_max_m) / 2.0,
+        0.0,
+    )
+    obstacles = ObstacleSet(
+        circles=[],
+        walls=[
+            WallSegment(
+                kind=ObstacleKind.ZONE,
+                x0_m=zone_x_min_m,
+                y0_m=zone_y_min_m,
+                x1_m=zone_x_min_m,
+                y1_m=zone_y_max_m,
+            ),
+        ],
+    )
+
+    assessment = assess_collision(
+        pose,
+        (0.0, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.STOP
+    assert assessment.nearest_kind == ObstacleKind.ZONE

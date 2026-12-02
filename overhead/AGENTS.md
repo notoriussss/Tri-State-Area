@@ -210,8 +210,10 @@ the cone of ±60° around the scoop:
 | SLOW | 0.15 to 0.30 m | 0.6 to 1.2 s |
 | STOP | less than 0.15 m | less than 0.6 s |
 
-All thresholds are constants. Tests: head-on robots → STOP, diverging robots → CLEAR,
-obstacle behind the robot does not raise the level.
+All thresholds are constants. Arena walls (`ObstacleKind.WALL`) are excluded from the collision
+level because each robot's line sensor owns the black border (the radar still reports wall
+distances). Tests: head-on robots → STOP, diverging robots → CLEAR, obstacle behind the robot
+does not raise the level.
 **Status:** Done — implemented and tested in `overhead_core/collision.py`.
 
 **O12. Corridor query (core + ros).** `overhead_core/corridor.py`: is the segment A → G at
@@ -338,3 +340,4 @@ note the question in the PR.
 - **Carried-cube dead reckoning (`CubeTracker`, `cube_carry.py`):** on the real arena the zone side of the camera view ends at `x = 1.265 m` while the delivery zone rectangle extends to `1.30 m`, and a pushed cube is often hidden under or right in front of the robot body. When a cube last seen inside the scoop envelope (`CUBE_CARRY_*`) disappears, `CubeTracker` dead-reckons it in the remembered robot's frame until that robot reverses (`CUBE_CARRY_MAX_BACKWARD_STEP_M`), then freezes it in place with `CUBE_CARRIED_GRACE_S` (`30.0 s`) once `x >= CUBE_CARRIED_ZONE_X_M` (`1.165 m`).
 - **Asynchronous HTTP frame source (`HttpFrameSource`):** `read()` never blocks on network I/O because a background thread polls a persistent `http.client.HTTPConnection` (keep-alive), preventing slow WSL2 mirrored-network TCP setups or isolated timeouts from stalling the 20 Hz node loop past `NO_FRAME_TIMEOUT_S = 0.5`.
 - **Hand/skin marker rejection & temporal pose gate (`world_frame.py`, `robot_gate.py`):** `_select_robot_marker` rejects non-triangular, oversized (`> ROBOT_MARKER_MAX_AREA_PX = 22000`, accommodating ~14300-15000 px purple/green arrows measured 2026-12-02), or low-saturation/value blobs while still excluding cubes inside large rejected blobs' dilated hulls; as of 2026-12-02, Phineas's purple lower hue is `118` (covering auto-exposure drift H 124-134), both robot HSV value floors and `ROBOT_MARKER_MIN_VALUE` are `10` (auto-exposure drops the green arrow to V 17-26), and `DEFAULT_ROBOT_MIN_AREA_PX = 5000` (so five-cube blue piles ~2250 px never become a robot). `RobotGate` sits in front of `RobotHoldFilter` and requires `ROBOT_GATE_CONFIRM_FRAMES = 4` consecutive frames within `0.05 m` to accept jumps beyond `0.20 + 0.40 * dt` m.
+- **Arena walls excluded from collision level (`collision.py`):** as of 2026-12-02, `assess_collision` filters out `ObstacleKind.WALL` segments because each robot's line sensor owns the black arena border, while keeping `ObstacleKind.ZONE` segments and leaving `radar.py` wall distances untouched.
