@@ -1494,3 +1494,42 @@ def test_should_escape_line_without_camera_by_undoing_reverse_and_excluding_cube
     assert fsm.excluded_reasons == {116: ExclusionReason.LINE_ESCAPE.value}
     assert out_after.state == PlannerState.GO_TO_APPROACH
     assert out_after.plan.target_cube_id == 117
+
+
+def test_should_cycle_line_escape_strategies_after_timeout_before_exhaustion() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.75, 0.45, -math.pi / 2.0),
+        cubes=(CubeObservation(116, CubeColor.YELLOW, 0.75, 0.54, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+
+    # Enter line escape without camera at t=5.0
+    model.update_world(WorldSnapshot(received_at_s=5.0, cubes=(), robots=()))
+    out_attempt0 = fsm.step(model, CycleInputs(now_s=5.0, dt_s=0.05, line_detected=True))
+    # Still on black after 1.5 s -> switch to attempt 1 (slow reverse + positive turn)
+    model.update_world(WorldSnapshot(received_at_s=6.6, cubes=(), robots=()))
+    out_attempt1 = fsm.step(model, CycleInputs(now_s=6.6, dt_s=0.05, line_detected=True))
+    # Still on black after another 1.5 s -> switch to attempt 2 (opposite turn)
+    model.update_world(WorldSnapshot(received_at_s=8.2, cubes=(), robots=()))
+    out_attempt2 = fsm.step(model, CycleInputs(now_s=8.2, dt_s=0.05, line_detected=True))
+    # All retries exhausted -> stop with distinct stall reason
+    model.update_world(WorldSnapshot(received_at_s=9.8, cubes=(), robots=()))
+    out_exhausted = fsm.step(model, CycleInputs(now_s=9.8, dt_s=0.05, line_detected=True))
+
+    assert out_attempt0.allow_line_escape is True
+    assert out_attempt0.cmd.vx_mps > 0.0
+    assert out_attempt1.allow_line_escape is True
+    assert out_attempt1.cmd != out_attempt0.cmd
+    assert out_attempt1.cmd.wz_radps > 0.0
+    assert out_attempt2.allow_line_escape is True
+    assert out_attempt2.cmd.wz_radps < 0.0
+    assert out_exhausted.cmd == ZERO_VELOCITY_CMD
+    assert out_exhausted.stall_reason == StallReason.LINE_ESCAPE_EXHAUSTED

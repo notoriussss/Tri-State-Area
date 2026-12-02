@@ -122,7 +122,13 @@ class HalGuard:
             self._motors.stop()
             return self.status(now_s)
 
-        self._pre_line_vx_mps = cmd.vx_mps
+        has_motion = (
+            abs(cmd.vx_mps) > POINT_EPSILON_M
+            or abs(cmd.vy_mps) > POINT_EPSILON_M
+            or abs(cmd.wz_radps) > POINT_EPSILON_M
+        )
+        if has_motion:
+            self._pre_line_vx_mps = cmd.vx_mps
         self._escaping_line = False
         self._crossing_border = False
         self._mode = RobotMode.RUN

@@ -435,6 +435,7 @@ class StallReason(StrEnum):
     NO_CUBE = "no_cube"
     ZONE_DENIED = "zone_denied"
     LINE_STOP = "line_stop"
+    LINE_ESCAPE_EXHAUSTED = "line_escape_exhausted"
     TRAFFIC_WAIT = "traffic_wait"
     SCOOP_LOSS_WAIT = "scoop_loss_wait"
     STAGE_TRANSITION = "stage_transition"

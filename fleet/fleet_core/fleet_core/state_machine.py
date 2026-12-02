@@ -211,6 +211,19 @@ class CycleOutput:
     blind_s: float = 0.0
 
 
+@dataclass
+class _LineEscapeTracker:
+    """Mutable state tracking multi-attempt black-line escape without requiring a pose."""
+
+    active: bool = False
+    attempt: int = 0
+    started_s: float | None = None
+    clear_since_s: float | None = None
+    cmd: VelocityCmd = ZERO_VELOCITY_CMD
+    from_state: PlannerState = PlannerState.IDLE
+    exhausted: bool = False
+
+
 def is_cube_in_scoop(
     robot_pose: Pose2D,
     cube: CubeObservation,
@@ -447,18 +460,10 @@ class CollectorStateMachine:
         """Initializes the collector FSM in IDLE with no assigned cube."""
         self._config = config
         self._controller = PoseController(config.controller)
-        mental_cfg = config.mental_model or MentalModelConfig(
-            robot_name=config.mission.robot_name,
-            max_blind_nav_s=DEFAULT_MAX_BLIND_NAV_S + config.return_to_fov_timeout_s,
-        )
-        self._mental_model = MentalModel(mental_cfg)
-        self._return_to_fov_after_s = max(
-            0.0,
-            mental_cfg.max_blind_nav_s - config.return_to_fov_timeout_s,
-        )
+        self._mental_model, self._return_to_fov_after_s = self._build_mental_model(config)
         self._last_world_rx_s: float | None = None
         self._last_camera_seen_s: float | None = None
-        self._last_estimated_state: EstimatedState = EstimatedState(
+        self._last_estimated_state = EstimatedState(
             pose=None,
             source=PoseSource.STALE,
             blind_s=0.0,
@@ -488,21 +493,29 @@ class CollectorStateMachine:
         self._delivered_ok: bool = False
         self._last_cmd: VelocityCmd = ZERO_VELOCITY_CMD
         self._last_nonzero_cmd: VelocityCmd = ZERO_VELOCITY_CMD
-        self._line_escape_active: bool = False
-        self._line_escape_started_s: float | None = None
-        self._line_escape_clear_since_s: float | None = None
-        self._line_escape_cmd: VelocityCmd = ZERO_VELOCITY_CMD
-        self._line_escape_from_state: PlannerState = PlannerState.IDLE
+        self._escape = _LineEscapeTracker()
         self._last_target_pose: Pose2D | None = None
         self._last_path: tuple[Point2D, ...] = ()
-        self._last_plan_result: PlanResultRecord = PlanResultRecord(
-            status=PlanResultKind.NONE,
-            t_s=0.0,
-        )
+        self._last_plan_result = PlanResultRecord(status=PlanResultKind.NONE, t_s=0.0)
         self._last_stall_reason: StallReason = StallReason.NONE
         self._last_logged_stall_reason: StallReason = StallReason.NONE
         self._last_logged_state: PlannerState = PlannerState.IDLE
         self._pending_events: list[PlannerEvent] = []
+
+    @staticmethod
+    def _build_mental_model(
+        config: StateMachineConfig,
+    ) -> tuple[MentalModel, float]:
+        """Builds the onboard MentalModel estimator and return-to-FOV threshold."""
+        mental_cfg = config.mental_model or MentalModelConfig(
+            robot_name=config.mission.robot_name,
+            max_blind_nav_s=DEFAULT_MAX_BLIND_NAV_S + config.return_to_fov_timeout_s,
+        )
+        return_after_s = max(
+            0.0,
+            mental_cfg.max_blind_nav_s - config.return_to_fov_timeout_s,
+        )
+        return MentalModel(mental_cfg), return_after_s
 
     @property
     def state(self) -> PlannerState:
@@ -586,7 +599,7 @@ class CollectorStateMachine:
         own_pose = est.pose
 
         is_crossing_allowed = self._should_allow_border_crossing(est)
-        if self._line_escape_active or (inputs.line_detected and not is_crossing_allowed):
+        if self._escape.active or (inputs.line_detected and not is_crossing_allowed):
             line_output = self._step_line_escape(
                 own_pose,
                 est_source=est.source,
@@ -803,51 +816,115 @@ class CollectorStateMachine:
         line_detected: bool,
         now_s: float,
     ) -> CycleOutput | None:
-        """Escapes black tape with optional pose, then continues for line_escape_margin_s."""
-        if not self._line_escape_active:
-            self._line_escape_active = True
-            self._line_escape_started_s = now_s
-            self._line_escape_clear_since_s = None
-            self._line_escape_from_state = self._state
-            self._line_escape_cmd = self._select_line_escape_cmd(
-                own_pose,
-                est_source=est_source,
+        """Escapes black tape with multi-strategy retries before reporting exhaustion."""
+        if not self._escape.active:
+            self._escape = _LineEscapeTracker(
+                active=True,
+                attempt=0,
+                started_s=now_s,
+                clear_since_s=None,
+                cmd=self._select_line_escape_cmd(
+                    own_pose,
+                    est_source=est_source,
+                ),
+                from_state=self._state,
+                exhausted=False,
             )
 
         self._controller.reset()
         self._state = PlannerState.STOPPED
         if line_detected:
-            self._line_escape_clear_since_s = None
-            started_s = (
-                now_s if self._line_escape_started_s is None else self._line_escape_started_s
-            )
+            self._escape.clear_since_s = None
+            started_s = now_s if self._escape.started_s is None else self._escape.started_s
             if (now_s - started_s) >= self._config.line_escape_max_s:
+                self._advance_line_escape_strategy(
+                    own_pose,
+                    est_source=est_source,
+                    now_s=now_s,
+                )
+
+            if self._escape.exhausted:
                 return self._make_output(
                     cmd=ZERO_VELOCITY_CMD,
                     now_s=now_s,
-                    stall_reason=StallReason.LINE_STOP,
+                    stall_reason=StallReason.LINE_ESCAPE_EXHAUSTED,
                 )
 
             self._set_line_escape_telemetry(own_pose)
             return self._make_output(
-                cmd=self._line_escape_cmd,
+                cmd=self._escape.cmd,
                 now_s=now_s,
                 allow_line_escape=True,
             )
 
-        if self._line_escape_clear_since_s is None:
-            self._line_escape_clear_since_s = now_s
+        if self._escape.clear_since_s is None:
+            self._escape.clear_since_s = now_s
 
-        if (now_s - self._line_escape_clear_since_s) < self._config.line_escape_margin_s:
+        if (now_s - self._escape.clear_since_s) < self._config.line_escape_margin_s:
             self._set_line_escape_telemetry(own_pose)
             return self._make_output(
-                cmd=self._line_escape_cmd,
+                cmd=self._escape.cmd,
                 now_s=now_s,
                 allow_line_escape=True,
             )
 
         self._finish_line_escape(now_s=now_s)
         return None
+
+    def _advance_line_escape_strategy(
+        self,
+        own_pose: Pose2D | None,
+        *,
+        est_source: PoseSource,
+        now_s: float,
+    ) -> None:
+        """Cycles escape direction/turn after line_escape_max_s before stopping."""
+        if self._escape.attempt >= 2:
+            if not self._escape.exhausted:
+                self._escape.exhausted = True
+                self._record_event(
+                    PlannerLogEventKind.STALL,
+                    "line_escape_exhausted",
+                    now_s=now_s,
+                )
+            return
+
+        self._escape.attempt += 1
+        self._escape.started_s = now_s
+        speed = self._config.line_escape_speed_mps
+        if self._escape.attempt == 1:
+            if own_pose is not None and est_source == PoseSource.CAMERA:
+                center_cmd = compute_line_escape_cmd(
+                    own_pose,
+                    escape_speed_mps=speed,
+                )
+                if center_cmd != self._escape.cmd:
+                    self._escape.cmd = center_cmd
+                else:
+                    self._escape.cmd = VelocityCmd(
+                        vx_mps=-0.5 * speed,
+                        vy_mps=0.0,
+                        wz_radps=DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
+                    )
+            else:
+                self._escape.cmd = VelocityCmd(
+                    vx_mps=-0.5 * speed,
+                    vy_mps=0.0,
+                    wz_radps=DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
+                )
+        else:
+            turn_sign = -1.0 if self._escape.cmd.wz_radps >= 0.0 else 1.0
+            self._escape.cmd = VelocityCmd(
+                vx_mps=-0.5 * speed,
+                vy_mps=0.0,
+                wz_radps=turn_sign * DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
+            )
+
+        self._record_event(
+            PlannerLogEventKind.STALL,
+            f"line_escape_retry attempt={self._escape.attempt}",
+            now_s=now_s,
+        )
 
     def _select_line_escape_cmd(
         self,
@@ -892,11 +969,8 @@ class CollectorStateMachine:
 
     def _finish_line_escape(self, *, now_s: float) -> None:
         """Clears escape state and excludes failed border approach so it will not loop."""
-        was_approach = self._line_escape_from_state == PlannerState.GO_TO_APPROACH
-        self._line_escape_active = False
-        self._line_escape_started_s = None
-        self._line_escape_clear_since_s = None
-        self._line_escape_cmd = ZERO_VELOCITY_CMD
+        was_approach = self._escape.from_state == PlannerState.GO_TO_APPROACH
+        self._escape = _LineEscapeTracker()
         if was_approach and self._target_cube_id is not None:
             self._exclude_cube(
                 self._target_cube_id,

@@ -157,3 +157,21 @@ def test_should_allow_forward_undo_escape_only_after_reversing_onto_black_line()
 
     assert escape_status.mode == RobotMode.STOPPED_LINE
     assert motors.duties[WheelName.FR] > 0.0
+
+
+def test_should_keep_pre_line_reverse_memory_across_zero_commands() -> None:
+    guard, motors, sensor = _build_guard()
+    reverse_cmd = VelocityCmd(vx_mps=-0.10, vy_mps=0.0, wz_radps=0.0)
+    forward_undo = VelocityCmd(vx_mps=0.10, vy_mps=0.0, wz_radps=0.0)
+
+    guard.drive(reverse_cmd, now_s=1.0)
+    guard.drive(VelocityCmd(vx_mps=0.0, vy_mps=0.0, wz_radps=0.0), now_s=1.05)
+    sensor.set_reading(do_value=1, ao_counts=3000)
+    escape_status = guard.drive(
+        forward_undo,
+        now_s=1.10,
+        allow_line_escape=True,
+    )
+
+    assert escape_status.mode == RobotMode.STOPPED_LINE
+    assert motors.duties[WheelName.FR] > 0.0

@@ -160,7 +160,7 @@ def is_rear_clear_for_camera(
 ) -> bool:
     """Returns True when the rear roof arrow edge stays inside the overhead camera FOV.
 
-    Keeps robot centers >= 0.17 m from left/bottom/top black tape whenever the
+    Keeps robot centers >= 0.16 m from left/bottom/top black tape whenever the
     rear faces that border, preventing blind pose loss during approach.
     """
     rear_x = pose.x_m - rear_edge_m * math.cos(pose.theta_rad)
