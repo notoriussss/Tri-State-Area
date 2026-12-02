@@ -5,7 +5,6 @@ import math
 from dataclasses import dataclass, field
 
 from fleet_core.constants import (
-    APPROACH_CLEARANCE_FACTOR,
     ARENA_CENTER_X_M,
     ARENA_CENTER_Y_M,
     ARENA_HEIGHT_M,
@@ -29,6 +28,7 @@ from fleet_core.constants import (
     DEFAULT_DELIVER_SIDE_WALL_MARGIN_M,
     DEFAULT_DELIVER_SLOT_X_M,
     DEFAULT_DELIVER_SLOT_Y_M,
+    DEFAULT_DELIVER_STALL_TIMEOUT_S,
     DEFAULT_DELIVER_STRAIGHT_TOL_RAD,
     DEFAULT_EXCLUSION_TTL_S,
     DEFAULT_EXTRACT_PIVOT_RADPS,
@@ -63,6 +63,7 @@ from fleet_core.constants import (
     DEFAULT_SCOOP_MAX_AHEAD_M,
     DEFAULT_SCOOP_MAX_LATERAL_M,
     DEFAULT_SCOOP_MIN_AHEAD_M,
+    DEFAULT_SIDESTEP_SPEED_MPS,
     DEFAULT_STAGE_ARRIVAL_M,
     DEFAULT_TRAFFIC_WAIT_COOLDOWN_S,
     DEFAULT_TRAFFIC_WAIT_MAX_S,
@@ -79,12 +80,17 @@ from fleet_core.constants import (
     PREMATURE_SCOOP_RETREAT_MPS,
     PUSH_TURN_SLOW_MIN_SCALE,
     QUARTER_TURN_RAD,
+    RED_FORWARD_STOP_RADIUS_M,
     RED_MOTION_STOP_RADIUS_M,
     RED_PUSH_CORRIDOR_CHECK_M,
     ROBOT_SAFETY_RADIUS_M,
+    SCOOP_FORWARD_HAZARD_HALF_WIDTH_M,
     TARGET_CUBE_AVOID_MARGIN_M,
     TARGET_CUBE_AVOID_RADIUS_M,
+    TRANSIENT_EXCLUSION_REASONS,
     UNREACHABLE_EXCLUDE_THRESHOLD,
+    ZONE_EXIT_CORRIDOR_MARGIN_M,
+    ZONE_EXIT_YIELD_S,
     ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
@@ -101,9 +107,9 @@ from fleet_core.constants import (
     PoseSource,
     PushMode,
     StallReason,
-    VirtualSensorEvent,
 )
 from fleet_core.contact_pivot import (
+    best_safe_pivot_delta,
     find_stage_pivot,
     plan_contact_and_pivot,
 )
@@ -291,6 +297,8 @@ class _MissionRuntime:
     pivot_target_theta_rad: float | None = None
     pivot_direction: int = 0
     pivot_started_s: float | None = None
+    zone_yield_until_s: float | None = None
+    deliver_stall_since_s: float | None = None
 
 
 def is_cube_in_scoop(
@@ -430,17 +438,17 @@ def apply_obstacle_guard(
     if not is_toward_hazard:
         return cmd
 
+    result = cmd
     if obstacles.level == ObstacleLevel.STOP:
-        return ZERO_VELOCITY_CMD
-
-    if obstacles.level == ObstacleLevel.SLOW:
-        return VelocityCmd(
+        result = ZERO_VELOCITY_CMD
+    elif obstacles.level == ObstacleLevel.SLOW:
+        result = VelocityCmd(
             vx_mps=cmd.vx_mps * slow_scale,
             vy_mps=cmd.vy_mps * slow_scale,
             wz_radps=cmd.wz_radps,
         )
 
-    return cmd
+    return result
 
 
 def compute_line_escape_cmd(
@@ -863,10 +871,16 @@ class CollectorStateMachine:
                 blind_s=output.blind_s,
             )
 
+        stop_radius_m = (
+            RED_FORWARD_STOP_RADIUS_M
+            if cmd.vx_mps > POINT_EPSILON_M
+            else RED_MOTION_STOP_RADIUS_M
+        )
         if self._has_red_in_motion_cone(
             own_pose,
             move_dir_rad=math.atan2(vy_w, vx_w),
             red_cubes=red_cubes,
+            stop_radius_m=stop_radius_m,
         ):
             self._last_cmd = ZERO_VELOCITY_CMD
             return CycleOutput(
@@ -892,12 +906,23 @@ class CollectorStateMachine:
         *,
         move_dir_rad: float,
         red_cubes: tuple[CubeObservation, ...],
+        stop_radius_m: float = RED_MOTION_STOP_RADIUS_M,
     ) -> bool:
-        """Returns True when a red cube lies within RED_MOTION_STOP_RADIUS_M in motion dir."""
+        """Returns True when a red cube blocks the active motion sweep."""
+        cos_dir = math.cos(move_dir_rad)
+        sin_dir = math.sin(move_dir_rad)
+        is_forward_corridor = stop_radius_m > RED_MOTION_STOP_RADIUS_M
         for red in red_cubes:
             dx = red.x_m - own_pose.x_m
             dy = red.y_m - own_pose.y_m
-            if math.hypot(dx, dy) > RED_MOTION_STOP_RADIUS_M:
+            if is_forward_corridor:
+                along_m = cos_dir * dx + sin_dir * dy
+                perp_m = abs(-sin_dir * dx + cos_dir * dy)
+                if 0.0 < along_m <= stop_radius_m and perp_m <= SCOOP_FORWARD_HAZARD_HALF_WIDTH_M:
+                    return True
+                continue
+
+            if math.hypot(dx, dy) > stop_radius_m:
                 continue
 
             if abs(wrap_angle(math.atan2(dy, dx) - move_dir_rad)) < OBSTACLE_HAZARD_CONE_RAD:
@@ -1278,11 +1303,17 @@ class CollectorStateMachine:
         if is_zone_critical:
             return None
 
+        is_yielding_after_leave = (
+            self._state in (PlannerState.IDLE, PlannerState.PARKED, PlannerState.GO_TO_APPROACH)
+            and self._runtime.zone_yield_until_s is not None
+            and inputs.now_s < self._runtime.zone_yield_until_s
+            and own_pose.x_m > self._config.leave_clear_x_m
+        )
         in_cooldown = (
             self._runtime.wait_cooldown_until_s is not None
             and inputs.now_s < self._runtime.wait_cooldown_until_s
         )
-        if inputs.traffic_must_wait and not in_cooldown:
+        if inputs.traffic_must_wait and not in_cooldown and not is_yielding_after_leave:
             if self._state != PlannerState.WAIT:
                 self._resume_state = self._state
                 self._state = PlannerState.WAIT
@@ -1463,7 +1494,17 @@ class CollectorStateMachine:
                 inputs,
             )
 
-        park_pose = self._config.mission.park_pose
+        raw_park = self._config.mission.park_pose
+        safe_theta = self._safe_transit_theta(
+            own_pose,
+            (raw_park.x_m, raw_park.y_m),
+            desired_theta=raw_park.theta_rad,
+        )
+        park_pose = Pose2D(
+            x_m=raw_park.x_m,
+            y_m=raw_park.y_m,
+            theta_rad=safe_theta,
+        )
         cmd = self._drive_transit(
             own_pose,
             park_pose,
@@ -2014,7 +2055,7 @@ class CollectorStateMachine:
         world_model: WorldModel,
         inputs: CycleInputs,
     ) -> CycleOutput:
-        """Waits cleanly at the pre-zone line until Perry grants the delivery lease."""
+        """Aligns before requesting Perry's lease, then waits for grant at pre-zone."""
         cube = self._current_cube(
             world_model,
             inputs.now_s,
@@ -2038,12 +2079,107 @@ class CollectorStateMachine:
                 inputs,
             )
 
+        slot_xy = self._resolve_delivery_slot(inputs)
+        slot_heading = wrap_angle(
+            math.atan2(
+                slot_xy[1] - cube.y_m,
+                slot_xy[0] - cube.x_m,
+            )
+        )
+        in_scoop = is_cube_in_scoop(
+            own_pose,
+            cube,
+            config=self._config,
+            max_lateral_m=self._config.deliver_scoop_max_lateral_m,
+        )
+        is_aligned = (
+            abs(wrap_angle(slot_heading - own_pose.theta_rad)) <= self._config.deliver_realign_rad
+            and abs(wrap_angle(own_pose.theta_rad)) <= self._config.deliver_max_zone_angle_rad
+        )
+        if not inputs.zone_granted and not (in_scoop and is_aligned):
+            return self._align_before_zone_request(
+                own_pose,
+                in_scoop=in_scoop,
+                slot_heading=slot_heading,
+                world_model=world_model,
+                inputs=inputs,
+            )
+
         self._controller.reset()
         return self._make_output(
             cmd=ZERO_VELOCITY_CMD,
             now_s=inputs.now_s,
             want_zone=inputs.zone_ready,
             stall_reason=StallReason.ZONE_DENIED,
+        )
+
+    def _align_before_zone_request(
+        self,
+        own_pose: Pose2D,
+        *,
+        in_scoop: bool,
+        slot_heading: float,
+        world_model: WorldModel,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        """Pivots in place toward the delivery slot before asking for a zone lease."""
+        red_obs = tuple(
+            (red.x_m, red.y_m, self._config.navigation.red_transit_radius_m)
+            for red in world_model.cubes_by_color(CubeColor.RED, inputs.now_s)
+        )
+        can_slot_pivot = (
+            in_scoop
+            and abs(wrap_angle(slot_heading)) <= self._config.deliver_max_zone_angle_rad
+        )
+        pivot = (
+            best_safe_pivot_delta(
+                own_pose,
+                slot_heading,
+                red_obs=red_obs,
+                config=self._config.navigation,
+            )
+            if can_slot_pivot
+            else None
+        )
+        if pivot is None:
+            self._push_plan = None
+            self._clear_pivot_state()
+            self._controller.reset()
+            self._state = PlannerState.GO_TO_APPROACH
+            return self._make_output(
+                cmd=ZERO_VELOCITY_CMD,
+                now_s=inputs.now_s,
+                want_zone=False,
+                stall_reason=StallReason.STAGE_TRANSITION,
+            )
+
+        err_rad, pivot_dir = pivot
+        sign = float(pivot_dir) if (pivot_dir != 0 and abs(err_rad) > QUARTER_TURN_RAD) else (
+            1.0 if err_rad >= 0.0 else -1.0
+        )
+        min_wz = min(
+            self._config.controller.min_angular_radps,
+            self._config.extract_pivot_radps,
+        )
+        wz_mag = clamp(
+            self._config.controller.kp_angular * abs(err_rad),
+            min_wz,
+            self._config.extract_pivot_radps,
+        )
+        cmd = ramp_velocity(
+            self._last_cmd,
+            VelocityCmd(
+                vx_mps=0.0,
+                vy_mps=0.0,
+                wz_radps=sign * wz_mag,
+            ),
+            dt_s=inputs.dt_s,
+            config=self._config.controller,
+        )
+        return self._make_output(
+            cmd=cmd,
+            now_s=inputs.now_s,
+            want_zone=False,
         )
 
     def _is_deliver_point_safe(self, point_xy: Point2D) -> bool:
@@ -2099,8 +2235,9 @@ class CollectorStateMachine:
         *,
         delivered_ok: bool = False,
     ) -> CycleOutput:
-        """Ends DELIVER cleanly into LEAVE while keeping Perry's lease until clear."""
+        """Ends DELIVER cleanly into LEAVE, releasing immediately when outside."""
         self._delivered_ok = delivered_ok
+        self._runtime.deliver_stall_since_s = None
         self._controller.reset()
         self._state = PlannerState.LEAVE
         return self._step_leave(
@@ -2128,6 +2265,7 @@ class CollectorStateMachine:
         zone_angle_rad = abs(wrap_angle(own_pose.theta_rad))
         self._scoop_lost_since_s = None
         self._deliver_occlusion_since_s = None
+        self._runtime.deliver_stall_since_s = None
         self._controller.reset()
         self._last_cmd = ZERO_VELOCITY_CMD
         in_scoop = is_cube_in_scoop(
@@ -2306,6 +2444,26 @@ class CollectorStateMachine:
                 want_zone=True,
             )
 
+        red_cubes = world_model.cubes_by_color(
+            CubeColor.RED,
+            inputs.now_s,
+        )
+        is_reverse_blocked = not self._is_reverse_pose_fov_safe(
+            own_pose,
+            distance_m=LINE_ESCAPE_FOV_BACKUP_STEP_M,
+        ) or self._has_red_in_motion_cone(
+            own_pose,
+            move_dir_rad=wrap_angle(own_pose.theta_rad + math.pi),
+            red_cubes=red_cubes,
+        )
+        if is_reverse_blocked:
+            return self._abort_deliver_to_leave(
+                own_pose,
+                world_model,
+                inputs,
+                delivered_ok=False,
+            )
+
         reverse_cmd = VelocityCmd(
             vx_mps=-self._config.leave_speed_mps,
             vy_mps=0.0,
@@ -2377,6 +2535,29 @@ class CollectorStateMachine:
                 approach_pose,
             ),
         )
+        if self._last_plan_result.status == PlanResultKind.NO_PATH:
+            return self._abort_deliver_to_leave(
+                own_pose,
+                world_model,
+                inputs,
+                delivered_ok=False,
+            )
+
+        if cmd == ZERO_VELOCITY_CMD:
+            if self._runtime.deliver_stall_since_s is None:
+                self._runtime.deliver_stall_since_s = inputs.now_s
+            else:
+                stalled_s = inputs.now_s - self._runtime.deliver_stall_since_s
+                if stalled_s >= DEFAULT_DELIVER_STALL_TIMEOUT_S:
+                    return self._abort_deliver_to_leave(
+                        own_pose,
+                        world_model,
+                        inputs,
+                        delivered_ok=False,
+                    )
+        else:
+            self._runtime.deliver_stall_since_s = None
+
         stall_reason = (
             self._last_stall_reason if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
         )
@@ -2421,6 +2602,26 @@ class CollectorStateMachine:
             )
 
         if not self._is_deliver_corridor_safe(own_pose):
+            return self._abort_deliver_to_leave(
+                own_pose,
+                world_model,
+                inputs,
+                delivered_ok=False,
+            )
+
+        red_cubes = world_model.cubes_by_color(
+            CubeColor.RED,
+            inputs.now_s,
+        )
+        is_reverse_blocked = not self._is_reverse_pose_fov_safe(
+            own_pose,
+            distance_m=LINE_ESCAPE_FOV_BACKUP_STEP_M,
+        ) or self._has_red_in_motion_cone(
+            own_pose,
+            move_dir_rad=wrap_angle(own_pose.theta_rad + math.pi),
+            red_cubes=red_cubes,
+        )
+        if is_reverse_blocked:
             return self._abort_deliver_to_leave(
                 own_pose,
                 world_model,
@@ -2548,22 +2749,24 @@ class CollectorStateMachine:
         world_model: WorldModel,
         inputs: CycleInputs,
     ) -> CycleOutput:
-        """Backs out straight (-vx, wz=0) until left:zone, then releases Perry's lease."""
-        has_left_event = world_model.has_virtual_event(
-            VirtualSensorEvent.LEFT_ZONE.value,
-            inputs.now_s,
+        """Clears the zone entrance before exiting, releasing aborted leases at once."""
+        in_zone = world_model.is_own_in_zone(inputs.now_s)
+        is_outside_funnel = (
+            own_pose.y_m < ZONE_MIN_Y_M - ZONE_EXIT_CORRIDOR_MARGIN_M
+            or own_pose.y_m > ZONE_MAX_Y_M + ZONE_EXIT_CORRIDOR_MARGIN_M
         )
-        is_physically_clear = (
-            not world_model.is_own_in_zone(inputs.now_s)
-            and own_pose.x_m <= self._config.leave_clear_x_m
+        is_physically_clear = not in_zone and (
+            own_pose.x_m <= self._config.leave_clear_x_m
+            or (is_outside_funnel and own_pose.x_m <= PRE_ZONE_X_M + DEFAULT_PRE_ZONE_TOLERANCE_M)
         )
-        if has_left_event or is_physically_clear:
+        if is_physically_clear:
             delivered_color = (
                 self._config.mission.target_color if self._delivered_ok else None
             )
             self._target_cube_id = None
             self._last_cube_xy = None
             self._push_plan = None
+            self._clear_pivot_state()
             self._push_stage_start_xy = None
             self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
             self._deliver_backoff_start = None
@@ -2571,6 +2774,7 @@ class CollectorStateMachine:
             self._deliver_occlusion_since_s = None
             self._scoop_lost_since_s = None
             self._delivered_ok = False
+            self._runtime.zone_yield_until_s = inputs.now_s + ZONE_EXIT_YIELD_S
             self._last_target_pose = None
             self._last_path = ()
             self._controller.reset()
@@ -2583,24 +2787,87 @@ class CollectorStateMachine:
                 stall_reason=StallReason.NO_CUBE,
             )
 
-        reverse_cmd = VelocityCmd(
-            vx_mps=-self._config.leave_speed_mps,
-            vy_mps=0.0,
-            wz_radps=0.0,
+        exit_cmd, target_pose = self._leave_exit_cmd(
+            own_pose,
+            world_model=world_model,
+            inputs=inputs,
         )
-        self._last_target_pose = Pose2D(
-            x_m=self._config.leave_clear_x_m,
-            y_m=own_pose.y_m,
-            theta_rad=own_pose.theta_rad,
-        )
+        self._last_target_pose = target_pose
         self._last_path = (
             (own_pose.x_m, own_pose.y_m),
-            (self._config.leave_clear_x_m, own_pose.y_m),
+            (target_pose.x_m, target_pose.y_m),
         )
+        release_aborted = not self._delivered_ok and not in_zone
         return self._make_output(
-            cmd=reverse_cmd,
+            cmd=exit_cmd,
             now_s=inputs.now_s,
-            want_zone=True,
+            want_zone=not release_aborted,
+            release_zone=release_aborted,
+        )
+
+    def _leave_exit_cmd(
+        self,
+        own_pose: Pose2D,
+        *,
+        world_model: WorldModel,
+        inputs: CycleInputs,
+    ) -> tuple[VelocityCmd, Pose2D]:
+        """Computes reverse exit velocity, sidestepping clear of the funnel if blocked."""
+        red_cubes = world_model.cubes_by_color(
+            CubeColor.RED,
+            inputs.now_s,
+        )
+        rev_theta = wrap_angle(own_pose.theta_rad + math.pi)
+        peer_pose = world_model.peer_pose(inputs.now_s)
+        is_peer_behind = (
+            peer_pose is not None
+            and peer_pose.x_m < own_pose.x_m
+            and math.hypot(peer_pose.x_m - own_pose.x_m, peer_pose.y_m - own_pose.y_m)
+            < ROBOT_SAFETY_RADIUS_M + self._config.navigation.approach_offset_m
+        )
+        can_reverse = (
+            self._is_reverse_pose_fov_safe(own_pose, distance_m=LINE_ESCAPE_FOV_BACKUP_STEP_M)
+            and not self._has_red_in_motion_cone(
+                own_pose,
+                move_dir_rad=rev_theta,
+                red_cubes=red_cubes,
+            )
+            and not is_peer_behind
+        )
+        if can_reverse:
+            return (
+                VelocityCmd(
+                    vx_mps=-self._config.leave_speed_mps,
+                    vy_mps=0.0,
+                    wz_radps=0.0,
+                ),
+                Pose2D(
+                    x_m=self._config.leave_clear_x_m,
+                    y_m=own_pose.y_m,
+                    theta_rad=own_pose.theta_rad,
+                ),
+            )
+
+        y_dir = -1.0 if own_pose.y_m <= ARENA_CENTER_Y_M else 1.0
+        target_y = (
+            ZONE_MIN_Y_M - ZONE_EXIT_CORRIDOR_MARGIN_M
+            if y_dir < 0.0
+            else ZONE_MAX_Y_M + ZONE_EXIT_CORRIDOR_MARGIN_M
+        )
+        world_vy = y_dir * DEFAULT_SIDESTEP_SPEED_MPS
+        cos_theta = math.cos(own_pose.theta_rad)
+        sin_theta = math.sin(own_pose.theta_rad)
+        return (
+            VelocityCmd(
+                vx_mps=sin_theta * world_vy,
+                vy_mps=cos_theta * world_vy,
+                wz_radps=0.0,
+            ),
+            Pose2D(
+                x_m=own_pose.x_m,
+                y_m=target_y,
+                theta_rad=own_pose.theta_rad,
+            ),
         )
 
     def _step_recover(
@@ -3498,10 +3765,13 @@ class CollectorStateMachine:
         now_s: float,
     ) -> None:
         """Expires timed-out exclusions or cubes that visibly shifted away."""
+        transient_values = frozenset(reason.value for reason in TRANSIENT_EXCLUSION_REASONS)
         for cube_id in list(self._excluded_reasons):
             excluded_t = self._runtime.excluded_at_s.get(cube_id)
+            is_transient = self._excluded_reasons.get(cube_id) in transient_values
             is_expired = (
-                excluded_t is not None
+                is_transient
+                and excluded_t is not None
                 and (now_s - excluded_t) >= self._config.exclusion_ttl_s
             )
             cube = world_model.cube_by_id(cube_id, now_s)
@@ -3601,7 +3871,7 @@ class CollectorStateMachine:
             status=status,
             t_s=now_s,
         )
-        if status != PlanResultKind.OK and status != prev_status:
+        if status not in (PlanResultKind.OK, prev_status):
             self._record_event(
                 PlannerLogEventKind.PLAN,
                 f"status={status.value} {detail}".strip(),

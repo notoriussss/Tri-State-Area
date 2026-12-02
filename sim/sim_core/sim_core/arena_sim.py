@@ -34,6 +34,7 @@ DEFAULT_SCOOP_CONTACT_DIST_M: float = 0.115
 DEFAULT_SCOOP_HALF_WIDTH_M: float = 0.07
 DEFAULT_SCOOP_HOLD_AHEAD_M: float = 0.105
 DEFAULT_BUMPER_RADIUS_M: float = 0.095
+MIN_ROBOTS_FOR_DISTANCE: int = 2
 SIM_CONFIDENCE: float = 1.0
 
 
@@ -253,7 +254,7 @@ class ArenaSimulator:
         """Computes robot_distance, zone containment, and near:red / near:robot events."""
         robot_dist = -1.0
         names = sorted(self.robots.keys())
-        if len(names) >= 2:
+        if len(names) >= MIN_ROBOTS_FOR_DISTANCE:
             p0 = self.robots[names[0]]
             p1 = self.robots[names[1]]
             robot_dist = math.hypot(

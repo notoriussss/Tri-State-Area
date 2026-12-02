@@ -228,3 +228,54 @@ def test_should_stop_yielding_after_peer_remains_static_past_timeout() -> None:
 
     assert later.must_wait is False
     assert later.action == TrafficAction.HOLD_COURSE
+
+
+def test_should_yield_parked_robot_even_when_zone_requester_peer_is_static() -> None:
+    coord = TrafficCoordinator(TrafficConfig(robot_name=RobotName.FERB.value))
+    own = Pose2D(x_m=0.98, y_m=0.34, theta_rad=0.0)
+    peer = Pose2D(x_m=0.79, y_m=0.27, theta_rad=0.0)
+    requester_plan = PlanSnapshot(
+        name=RobotName.PHINEAS.value,
+        state=PlannerState.REQUEST_ZONE,
+        target_cube_id=1,
+        target_pose=peer,
+        path=(),
+        received_at_s=5.0,
+    )
+
+    coord.evaluate(
+        own,
+        peer,
+        own_state=PlannerState.PARKED,
+        red_positions=(),
+        now_s=1.0,
+        peer_plan=PlanSnapshot(
+            name=RobotName.PHINEAS.value,
+            state=PlannerState.REQUEST_ZONE,
+            target_cube_id=1,
+            target_pose=peer,
+            path=(),
+            received_at_s=1.0,
+        ),
+        overhead_alert=True,
+    )
+    later = coord.evaluate(
+        own,
+        peer,
+        own_state=PlannerState.PARKED,
+        red_positions=(),
+        now_s=1.0 + PEER_STATIC_TIMEOUT_S + 0.1,
+        peer_plan=PlanSnapshot(
+            name=RobotName.PHINEAS.value,
+            state=PlannerState.REQUEST_ZONE,
+            target_cube_id=1,
+            target_pose=peer,
+            path=(),
+            received_at_s=5.0,
+        ),
+        overhead_alert=True,
+    )
+    # Silence unused variable warning from clarity above while keeping same snapshot
+    assert requester_plan.state == PlannerState.REQUEST_ZONE
+    assert later.situation == TrafficSituation.SEE_RED
+    assert later.action != TrafficAction.HOLD_COURSE

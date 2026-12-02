@@ -46,6 +46,21 @@ RESTRICTED_STATES: frozenset[PlannerState] = frozenset(
         PlannerState.PUSH,
     )
 )
+ZONE_PRIORITY_STATES: frozenset[PlannerState] = frozenset(
+    (
+        PlannerState.REQUEST_ZONE,
+        PlannerState.DELIVER,
+        PlannerState.LEAVE,
+    )
+)
+YIELD_TO_ZONE_STATES: frozenset[PlannerState] = frozenset(
+    (
+        PlannerState.IDLE,
+        PlannerState.PARKED,
+        PlannerState.WAIT,
+        PlannerState.GO_TO_APPROACH,
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -124,10 +139,13 @@ def classify_encounter(
     """
     own_restricted = own_state in RESTRICTED_STATES
     peer_restricted = peer_state in RESTRICTED_STATES if peer_state is not None else False
+    is_peer_zone_priority = (
+        peer_state in ZONE_PRIORITY_STATES and own_state in YIELD_TO_ZONE_STATES
+    )
 
     if own_restricted and not peer_restricted:
         return TrafficSituation.HOLD_PRIORITY
-    if peer_restricted and not own_restricted:
+    if (peer_restricted and not own_restricted) or is_peer_zone_priority:
         return TrafficSituation.SEE_RED
 
     bearing = relative_bearing(
@@ -296,7 +314,11 @@ class TrafficCoordinator:
             PlannerState.STOPPED,
             PlannerState.PARKED,
         )
-        if is_peer_inactive or is_peer_static:
+        is_peer_zone_waiting = peer_state in ZONE_PRIORITY_STATES and own_state in (
+            PlannerState.IDLE,
+            PlannerState.PARKED,
+        )
+        if is_peer_inactive or (is_peer_static and not is_peer_zone_waiting):
             self.reset()
             return TrafficDecision(
                 situation=TrafficSituation.HOLD_PRIORITY,

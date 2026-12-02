@@ -31,6 +31,7 @@ SLOT_MIN_SEPARATION_M: float = 0.015
 ROBOT_CHASSIS_LENGTH_M: float = 0.186
 ROBOT_CHASSIS_WIDTH_M: float = 0.161
 SCOOP_CORRIDOR_WIDTH_M: float = 0.18
+CUBE_SIZE_M: float = 0.025
 WHEEL_RADIUS_M: float = 0.0325
 HALF_WHEELBASE_M: float = 0.0605
 HALF_TRACK_M: float = 0.0655
@@ -229,11 +230,11 @@ PLANNER_LOG_CAPACITY: int = 500
 DEFAULT_PRE_ZONE_UPPER_Y_M: float = 0.40
 DEFAULT_PRE_ZONE_LOWER_Y_M: float = 0.31
 DEFAULT_PARK_UPPER_XY: tuple[float, float] = (
-    0.18,
+    0.26,
     0.52,
 )
 DEFAULT_PARK_LOWER_XY: tuple[float, float] = (
-    0.18,
+    0.26,
     0.18,
 )
 DEFAULT_CROSS_PENALTY_M: float = 0.40
@@ -270,14 +271,16 @@ DEFAULT_DELIVER_MAX_ZONE_ANGLE_RAD: float = math.radians(45.0)
 DEFAULT_DELIVER_STRAIGHT_TOL_RAD: float = math.radians(5.0)
 DEFAULT_DELIVER_PUSH_SPEED_MPS: float = 0.12
 DEFAULT_DELIVER_MAX_ANGULAR_RADPS: float = 0.50
+DEFAULT_DELIVER_STALL_TIMEOUT_S: float = 1.5
 DEFAULT_PUSH_SPEED_MPS: float = 0.12
 DEFAULT_PUSH_MAX_ANGULAR_RADPS: float = 0.35
 PUSH_TURN_SLOW_MIN_SCALE: float = 0.50
 RED_MOTION_STOP_RADIUS_M: float = 0.14
+RED_FORWARD_STOP_RADIUS_M: float = 0.165
+SCOOP_FORWARD_HAZARD_HALF_WIDTH_M: float = ROBOT_CHASSIS_WIDTH_M / 2.0 + CUBE_SIZE_M
 RED_PUSH_CORRIDOR_CHECK_M: float = 0.12
 PREMATURE_SCOOP_RETREAT_MPS: float = 0.08
 DELIVER_FINAL_PUSH_MARGIN_M: float = ROBOT_CHASSIS_LENGTH_M / 2.0
-APPROACH_CLEARANCE_FACTOR: float = 2.0
 DEFAULT_RECOVER_BACKUP_M: float = 0.12
 DEFAULT_MAX_RECOVER_RETRIES: int = 2
 DEFAULT_APPROACH_STALL_TIMEOUT_S: float = 2.0
@@ -303,7 +306,9 @@ CAMERA_EDGE_MARGIN_M: float = 0.01
 CAMERA_RIGHT_EDGE_X_M: float = 1.265
 LINE_ESCAPE_FOV_BACKUP_STEP_M: float = 0.08
 DEFAULT_LEAVE_SPEED_MPS: float = 0.12
-DEFAULT_LEAVE_CLEAR_X_M: float = 0.90
+DEFAULT_LEAVE_CLEAR_X_M: float = 0.80
+ZONE_EXIT_CORRIDOR_MARGIN_M: float = 0.14
+ZONE_EXIT_YIELD_S: float = 4.0
 DEFAULT_DELIVER_SLOT_X_M: float = 1.21
 DEFAULT_DELIVER_SLOT_Y_M: float = 0.355
 
@@ -324,7 +329,7 @@ PEER_STATIC_TIMEOUT_S: float = 4.0
 
 # Perry delivery zone protocol and slot-selection constants
 ZONE_CALL_TIMEOUT_S: float = 3.0
-CUBE_SIZE_M: float = 0.025
+ZONE_REQUEST_RETRY_S: float = 1.0
 ZONE_SLOT_X_CANDIDATES_M: tuple[float, ...] = (
     1.205,
     1.245,
@@ -528,6 +533,15 @@ class ExclusionReason(StrEnum):
     NO_PATH = "no_path"
     RECOVER_LIMIT = "recover_limit"
     LINE_ESCAPE = "line_escape"
+
+
+TRANSIENT_EXCLUSION_REASONS: frozenset[ExclusionReason] = frozenset(
+    (
+        ExclusionReason.APPROACH_STALL,
+        ExclusionReason.NO_PATH,
+        ExclusionReason.EXTRACT_TIMEOUT,
+    )
+)
 
 
 class PoseSource(StrEnum):

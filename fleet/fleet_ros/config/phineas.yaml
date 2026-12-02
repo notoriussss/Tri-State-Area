@@ -8,7 +8,7 @@
     target_color: "blue"
     pre_zone_x_m: 0.85
     pre_zone_y_m: 0.40
-    park_x_m: 0.18
+    park_x_m: 0.26
     park_y_m: 0.52
 
     # D7 red-cube avoidance radius: 0.12 m (two-step variant) or 0.17 m (strict radius).
@@ -32,10 +32,11 @@
     zone_call_timeout_s: 3.0
 
     # Chassis geometry (65 mm mecanum wheels, 186 x 161 mm frame).
+    # Measured 0.27 m/s at -0.12/-0.16 m/s on both_2026-12-02_run1 (~2x faster than nominal 0.24).
     wheel_radius_m: 0.0325
     half_wheelbase_m: 0.0605
     half_track_m: 0.0655
-    max_wheel_speed_mps: 0.24
+    max_wheel_speed_mps: 0.48
 
     # Motor backend: "fusion_hat" (I2C 0x17), "gpio" (Cokoino 2x DRV8833), or "fake".
     motor_driver: "fusion_hat"

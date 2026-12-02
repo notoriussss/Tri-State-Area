@@ -14,6 +14,7 @@ from fleet_core.constants import (
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
+    ZONE_REQUEST_RETRY_S,
     ZONE_SLOT_X_CANDIDATES_M,
     ZONE_SLOT_Y_CANDIDATES_M,
     CubeColor,
@@ -128,10 +129,12 @@ class ZoneClient:
         robot_name: str,
         *,
         renew_period_s: float = ZONE_LEASE_RENEW_S,
+        request_retry_period_s: float = ZONE_REQUEST_RETRY_S,
     ) -> None:
         """Starts neither wanting nor holding the delivery zone."""
         self.robot_name = robot_name
         self.renew_period_s = renew_period_s
+        self.request_retry_period_s = request_retry_period_s
         self.want: bool = False
         self.occupant: str = ""
         self.gate_closed: bool = False
@@ -140,6 +143,7 @@ class ZoneClient:
         self._was_wanting: bool = False
         self._pending_release: bool = False
         self._last_request_s: float | None = None
+        self._prev_occupant: str = ""
 
     @property
     def holds_zone(self) -> bool:
@@ -174,7 +178,10 @@ class ZoneClient:
     ) -> None:
         """Updates client state from FSM wishes, /zone/occupant, or /perry/state."""
         if occupant is not None:
+            if self._prev_occupant and not occupant:
+                self._last_request_s = None
             self.occupant = occupant
+            self._prev_occupant = occupant
         if gate_closed is not None:
             self.gate_closed = gate_closed
         if want is not None:
@@ -202,10 +209,12 @@ class ZoneClient:
             return False
         if self.gate_closed and not self.holds_zone:
             return False
-        if not self.holds_zone or self._last_request_s is None:
+        if self._last_request_s is None:
             return True
+        if self.holds_zone:
+            return (now_s - self._last_request_s) >= self.renew_period_s
 
-        return (now_s - self._last_request_s) >= self.renew_period_s
+        return (now_s - self._last_request_s) >= self.request_retry_period_s
 
     def note_requested(self, now_s: float) -> None:
         """Records the local time a /zone/request call was dispatched."""

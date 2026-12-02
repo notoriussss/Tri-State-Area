@@ -4,7 +4,6 @@ from dataclasses import replace
 
 import pytest
 from fleet_core.constants import (
-    ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
     CONTROL_RATE_HZ,
     DEFAULT_ENABLED_OUTER_EXCURSION_M,

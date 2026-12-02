@@ -104,3 +104,32 @@ def test_should_return_none_when_all_delivery_slots_are_occupied() -> None:
 
     assert slot is None
     assert pytest.approx(ZONE_MAX_X_M) == 1.28
+
+
+def test_should_throttle_denied_requests_until_retry_period_or_free_occupant() -> None:
+    client = ZoneClient(
+        RobotName.PHINEAS.value,
+        renew_period_s=20.0,
+        request_retry_period_s=1.0,
+    )
+    client.update(want=True)
+
+    first = client.should_request(now_s=10.0)
+    client.note_requested(now_s=10.0)
+    client.update(occupant="perry")
+    blocked_at_50ms = client.should_request(now_s=10.05)
+    blocked_at_900ms = client.should_request(now_s=10.90)
+    allowed_at_1s = client.should_request(now_s=11.05)
+
+    client.note_requested(now_s=11.05)
+    client.update(occupant="perry")
+    blocked_again = client.should_request(now_s=11.20)
+    client.update(occupant="")
+    immediate_when_freed = client.should_request(now_s=11.25)
+
+    assert first is True
+    assert blocked_at_50ms is False
+    assert blocked_at_900ms is False
+    assert allowed_at_1s is True
+    assert blocked_again is False
+    assert immediate_when_freed is True
