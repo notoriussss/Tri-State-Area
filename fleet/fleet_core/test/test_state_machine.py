@@ -28,6 +28,7 @@ from fleet_core.navigation import (
     NavigationConfig,
     PushPlan,
     compute_approach_pose,
+    is_inside_virtual_margin,
     is_rear_clear_for_camera,
 )
 from fleet_core.state_machine import (
@@ -1265,7 +1266,10 @@ def test_should_plan_behind_cube_49_and_start_moving_instead_of_stalling() -> No
     assert out.state == PlannerState.GO_TO_APPROACH
     assert out.plan.target_pose is not None
     assert out.plan.target_pose.x_m < 0.83
-    assert out.plan.target_pose.y_m <= 0.15
+    assert is_inside_virtual_margin(
+        (out.plan.target_pose.x_m, out.plan.target_pose.y_m),
+        margin_m=fsm._config.navigation.border_pickup_margin_m,
+    )
     assert is_rear_clear_for_camera(out.plan.target_pose) is True
     assert len(out.plan.path) >= 2
     assert out.cmd != ZERO_VELOCITY_CMD
@@ -1283,6 +1287,7 @@ def test_should_replan_and_exclude_cube_when_go_to_approach_stalls_without_path(
         CubeObservation(101, CubeColor.RED, 0.62, 0.56, 0.95),
         CubeObservation(102, CubeColor.RED, 0.62, 0.38, 0.95),
         CubeObservation(103, CubeColor.RED, 0.76, 0.42, 0.95),
+        CubeObservation(104, CubeColor.RED, 0.94, 0.45, 0.95),
     )
     blocked_yellow = CubeObservation(49, CubeColor.YELLOW, 0.88, 0.56, 0.95)
     backup_yellow = CubeObservation(50, CubeColor.YELLOW, 0.35, 0.25, 0.95)
@@ -1464,11 +1469,11 @@ def test_should_escape_line_without_camera_by_undoing_reverse_and_excluding_cube
         peer_name=RobotName.PHINEAS.value,
     )
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
-    # Robot faces -90 deg (into arena center) and reverses toward top border cube (0.75, 0.54)
+    # Robot faces -90 deg (into arena center) and reverses toward top cube (0.75, 0.54)
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.75, 0.45, -math.pi / 2.0),
+        robot_pose=Pose2D(0.75, 0.35, -math.pi / 2.0),
         cubes=(CubeObservation(116, CubeColor.YELLOW, 0.75, 0.54, 0.95),),
         robot_name=RobotName.FERB.value,
     )
@@ -1483,7 +1488,7 @@ def test_should_escape_line_without_camera_by_undoing_reverse_and_excluding_cube
     _update_scene(
         model,
         now_s=5.7,
-        robot_pose=Pose2D(0.75, 0.45, -math.pi / 2.0),
+        robot_pose=Pose2D(0.75, 0.35, -math.pi / 2.0),
         cubes=(
             CubeObservation(116, CubeColor.YELLOW, 0.75, 0.54, 0.95),
             CubeObservation(117, CubeColor.YELLOW, 0.40, 0.31, 0.95),
@@ -1512,7 +1517,7 @@ def test_should_cycle_line_escape_strategies_after_timeout_before_exhaustion() -
     _update_scene(
         model,
         now_s=1.0,
-        robot_pose=Pose2D(0.75, 0.45, -math.pi / 2.0),
+        robot_pose=Pose2D(0.75, 0.35, -math.pi / 2.0),
         cubes=(CubeObservation(116, CubeColor.YELLOW, 0.75, 0.54, 0.95),),
         robot_name=RobotName.FERB.value,
     )
@@ -1671,15 +1676,23 @@ def test_should_execute_pivot_rotate_scoop_extract_and_transition() -> None:
         model,
         now_s=2.0,
         robot_pose=end_pose,
-        cubes=(CubeObservation(60, CubeColor.YELLOW, 0.71, 0.16, 0.95),),
+        cubes=(
+            CubeObservation(
+                60,
+                CubeColor.YELLOW,
+                end_pose.x_m + 0.11 * math.cos(end_pose.theta_rad),
+                end_pose.y_m + 0.11 * math.sin(end_pose.theta_rad),
+                0.95,
+            ),
+        ),
         robot_name=RobotName.FERB.value,
     )
     out_done = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
 
     assert out_extract.state == PlannerState.PUSH
     assert abs(out_extract.cmd.wz_radps) <= cfg.extract_pivot_radps + 1e-6
-    assert out_done.state == PlannerState.GO_TO_APPROACH
-    assert out_done.stall_reason == StallReason.STAGE_TRANSITION
+    assert out_done.state == PlannerState.PUSH
+    assert out_done.cmd.vx_mps > 0.0
 
 
 def test_should_exclude_cube_when_scoop_extract_times_out() -> None:
@@ -2029,6 +2042,8 @@ def test_should_advance_two_stage_push_without_replan_moved_when_stage_moves_cub
     )
     fsm._runtime.plan_cube_xy = (cube_start.x_m, cube_start.y_m)
     fsm._stage_idx = 0
+    fsm._clear_pivot_state()
+    fsm._runtime.pivot_done = True
 
     _update_scene(
         model,
@@ -2062,8 +2077,7 @@ def test_should_advance_two_stage_push_without_replan_moved_when_stage_moves_cub
     ]
 
     assert out_push.state == PlannerState.PUSH
-    assert out_stage_done.state == PlannerState.GO_TO_APPROACH
-    assert out_stage_done.stall_reason == StallReason.STAGE_TRANSITION
+    assert out_stage_done.state == PlannerState.PUSH
     assert fsm._stage_idx == 1
     assert out_stage2.state == PlannerState.PUSH
     assert replan_moved_logs == []
@@ -2343,3 +2357,62 @@ def test_should_expire_exclusion_after_ttl_and_recheck_while_parked() -> None:
     assert out_before_recheck.state == PlannerState.PARKED
     assert out_woken.state == PlannerState.GO_TO_APPROACH
     assert 98 not in fsm.excluded_reasons
+
+
+def test_should_contact_pivot_in_place_then_push_continuously_without_retreat() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    cube = CubeObservation(99, CubeColor.YELLOW, 0.50, 0.35, 0.95)
+    # Robot starts directly above cube -> contacts from top (-90 deg) and pivots in place
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.50, 0.53, -math.pi / 2.0),
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_approach = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+    assert fsm._push_plan is not None
+    engage_pose = fsm._push_plan.approach_pose
+    target_theta = fsm._runtime.pivot_target_theta_rad
+    assert engage_pose is not None
+    assert target_theta is not None
+
+    # Arrive in contact at engage_pose -> immediately pivots in place inside PUSH
+    _update_scene(
+        model,
+        now_s=1.2,
+        robot_pose=engage_pose,
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_pivot = fsm.step(model, CycleInputs(now_s=1.2, dt_s=0.05, line_detected=False))
+
+    # Finish rotation -> continues straight into forward PUSH on same tick without GO_TO_APPROACH
+    rotated_pose = Pose2D(engage_pose.x_m, engage_pose.y_m, target_theta)
+    rotated_cube = CubeObservation(
+        99,
+        CubeColor.YELLOW,
+        engage_pose.x_m + 0.11 * math.cos(target_theta),
+        engage_pose.y_m + 0.11 * math.sin(target_theta),
+        0.95,
+    )
+    _update_scene(
+        model,
+        now_s=2.0,
+        robot_pose=rotated_pose,
+        cubes=(rotated_cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_push = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
+    replan_events = [e for e in fsm.drain_events() if "replan_moved" in e.detail]
+
+    assert out_approach.state == PlannerState.GO_TO_APPROACH
+    assert out_pivot.state == PlannerState.PUSH
+    assert abs(out_pivot.cmd.wz_radps) > 0.0
+    assert out_push.state == PlannerState.PUSH
+    assert out_push.cmd.vx_mps > 0.0
+    assert replan_events == []

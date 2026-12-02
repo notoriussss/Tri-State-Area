@@ -121,6 +121,8 @@ class PushPlan:
     waypoints: tuple[Point2D, ...]
     extract_motion: ExtractMotion = ExtractMotion.NONE
     extract_end_pose: Pose2D | None = None
+    pivot_target_theta_rad: float | None = None
+    pivot_direction: int = 0
 
 
 def is_inside_virtual_margin(

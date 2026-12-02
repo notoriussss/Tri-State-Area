@@ -46,6 +46,10 @@ from fleet_core.constants import (
     DEFAULT_OBSTACLE_SLOW_SCALE,
     DEFAULT_OBSTACLE_STOP_TIMEOUT_S,
     DEFAULT_PARKED_RECHECK_S,
+    DEFAULT_PIVOT_CONTACT_AHEAD_MAX_M,
+    DEFAULT_PIVOT_CONTACT_LATERAL_MAX_M,
+    DEFAULT_PIVOT_ENTRY_HEADING_TOL_RAD,
+    DEFAULT_PIVOT_HEADING_TOL_RAD,
     DEFAULT_PRE_ZONE_TOLERANCE_M,
     DEFAULT_PUSH_CTE_GAIN_RAD_PER_M,
     DEFAULT_PUSH_MAX_ANGULAR_RADPS,
@@ -74,6 +78,7 @@ from fleet_core.constants import (
     PRE_ZONE_X_M,
     PREMATURE_SCOOP_RETREAT_MPS,
     PUSH_TURN_SLOW_MIN_SCALE,
+    QUARTER_TURN_RAD,
     RED_MOTION_STOP_RADIUS_M,
     RED_PUSH_CORRIDOR_CHECK_M,
     ROBOT_SAFETY_RADIUS_M,
@@ -97,6 +102,10 @@ from fleet_core.constants import (
     PushMode,
     StallReason,
     VirtualSensorEvent,
+)
+from fleet_core.contact_pivot import (
+    find_stage_pivot,
+    plan_contact_and_pivot,
 )
 from fleet_core.controller import (
     ControllerConfig,
@@ -278,6 +287,10 @@ class _MissionRuntime:
     excluded_at_s: dict[int, float] = field(default_factory=dict)
     excluded_xy: dict[int, Point2D] = field(default_factory=dict)
     parked_recheck_at_s: float | None = None
+    pivot_done: bool = False
+    pivot_target_theta_rad: float | None = None
+    pivot_direction: int = 0
+    pivot_started_s: float | None = None
 
 
 def is_cube_in_scoop(
@@ -1364,7 +1377,31 @@ class CollectorStateMachine:
             decision.target_cube.x_m,
             decision.target_cube.y_m,
         )
-        self._push_plan = decision.push_plan
+        red_positions = tuple(
+            (red.x_m, red.y_m)
+            for red in world_model.cubes_by_color(CubeColor.RED, inputs.now_s)
+        )
+        goal_xy = push_goal_for_cube(
+            self._last_cube_xy,
+            self._config.mission,
+        )
+        contact_plan = plan_contact_and_pivot(
+            (own_pose.x_m, own_pose.y_m),
+            self._last_cube_xy,
+            goal_xy,
+            red_positions=red_positions,
+            config=self._config.navigation,
+        )
+        chosen_plan = (
+            contact_plan
+            if contact_plan.mode != PushMode.UNREACHABLE
+            else decision.push_plan
+        )
+        self._push_plan = chosen_plan
+        self._runtime.pivot_target_theta_rad = chosen_plan.pivot_target_theta_rad
+        self._runtime.pivot_direction = chosen_plan.pivot_direction
+        self._runtime.pivot_done = chosen_plan.pivot_target_theta_rad is None
+        self._runtime.pivot_started_s = None
         self._stage_idx = 0
         self._scoop_lost_since_s = None
         self._runtime.plan_cube_xy = self._last_cube_xy
@@ -1378,7 +1415,7 @@ class CollectorStateMachine:
         self._set_plan_result(
             PlanResultKind.OK,
             now_s=inputs.now_s,
-            detail=f"target={self._target_cube_id} mode={decision.push_plan.mode.value}",
+            detail=f"target={self._target_cube_id} mode={chosen_plan.mode.value}",
         )
         self._state = PlannerState.GO_TO_APPROACH
         return self._step_go_to_approach(
@@ -1470,6 +1507,7 @@ class CollectorStateMachine:
             )
             if cube_shift_m > self._config.cube_drift_replan_m:
                 self._push_plan = None
+                self._clear_pivot_state()
                 self._stage_idx = 0
                 self._approach_stall_since_s = None
                 self._controller.reset()
@@ -1519,14 +1557,10 @@ class CollectorStateMachine:
             )
             return self._reset_to_idle(inputs.now_s)
 
-        is_aligned_with_cube = is_at_pose(
+        is_aligned_with_cube = self._is_ready_for_push(
             own_pose,
-            approach_pose,
-            self._config.controller,
-        ) and is_cube_in_scoop(
-            own_pose,
-            cube,
-            config=self._config,
+            cube=cube,
+            approach_pose=approach_pose,
         )
         if is_aligned_with_cube:
             self._scoop_lost_since_s = None
@@ -1534,6 +1568,7 @@ class CollectorStateMachine:
             self._runtime.approach_elapsed_s = 0.0
             self._runtime.approach_last_tick_s = None
             self._approach_stall_count = 0
+            self._runtime.pivot_started_s = inputs.now_s if self._is_pivot_pending() else None
             self._push_stage_start_xy = (
                 cube.x_m,
                 cube.y_m,
@@ -1607,14 +1642,15 @@ class CollectorStateMachine:
         world_model: WorldModel,
         inputs: CycleInputs,
     ) -> CycleOutput:
-        """Pushes the cube straight toward the current stage goal or pre-zone line."""
+        """Executes in-place pivot when needed, then pushes straight toward stage goal."""
         cube = self._current_cube(
             world_model,
             inputs.now_s,
         )
+        is_pivoting = self._is_pivot_pending()
         lateral_limit_m = (
             self._config.deliver_scoop_max_lateral_m
-            if self._is_scoop_extract_stage0()
+            if (is_pivoting or self._is_scoop_extract_stage0())
             else self._config.scoop_max_lateral_m
         )
         is_lost = cube is None or not is_cube_in_scoop(
@@ -1631,6 +1667,15 @@ class CollectorStateMachine:
             )
 
         self._scoop_lost_since_s = None
+        if is_pivoting:
+            pivot_out = self._step_pivot_in_place(
+                own_pose,
+                cube=cube,
+                inputs=inputs,
+            )
+            if pivot_out is not None:
+                return pivot_out
+
         if self._is_scoop_extract_stage0():
             return self._step_scoop_extract(
                 own_pose,
@@ -1663,26 +1708,206 @@ class CollectorStateMachine:
             stage_goal[1] - cube.y_m,
         )
         if not is_final_stage and dist_to_stage <= self._config.stage_arrival_m:
-            self._stage_idx += 1
-            self._push_stage_start_xy = None
+            next_out = self._advance_push_stage(
+                own_pose,
+                cube=cube,
+                world_model=world_model,
+                inputs=inputs,
+            )
+        else:
+            next_out = self._continue_straight_push(
+                own_pose,
+                cube=cube,
+                stage_goal=stage_goal,
+                world_model=world_model,
+                inputs=inputs,
+            )
+
+        return next_out
+
+    def _is_pivot_pending(self) -> bool:
+        """Returns True when the current stage requires an in-place pivot first."""
+        return (
+            self._runtime.pivot_target_theta_rad is not None
+            and not self._runtime.pivot_done
+        )
+
+    def _clear_pivot_state(self) -> None:
+        """Resets pending in-place pivot metadata."""
+        self._runtime.pivot_done = False
+        self._runtime.pivot_target_theta_rad = None
+        self._runtime.pivot_direction = 0
+        self._runtime.pivot_started_s = None
+
+    def _is_ready_for_push(
+        self,
+        own_pose: Pose2D,
+        *,
+        cube: CubeObservation,
+        approach_pose: Pose2D,
+    ) -> bool:
+        """Returns True once aligned behind cube (or in contact prior to pivoting)."""
+        is_standard_ready = is_at_pose(
+            own_pose,
+            approach_pose,
+            self._config.controller,
+        ) and is_cube_in_scoop(
+            own_pose,
+            cube,
+            config=self._config,
+        )
+        if is_standard_ready or not self._is_pivot_pending():
+            return is_standard_ready
+
+        pos_err_m = math.hypot(
+            approach_pose.x_m - own_pose.x_m,
+            approach_pose.y_m - own_pose.y_m,
+        )
+        heading_err_rad = abs(wrap_angle(approach_pose.theta_rad - own_pose.theta_rad))
+        return (
+            pos_err_m <= self._config.controller.pos_deadband_m
+            and heading_err_rad <= DEFAULT_PIVOT_ENTRY_HEADING_TOL_RAD
+            and is_cube_in_scoop(
+                own_pose,
+                cube,
+                config=self._config,
+                max_ahead_m=DEFAULT_PIVOT_CONTACT_AHEAD_MAX_M,
+                max_lateral_m=DEFAULT_PIVOT_CONTACT_LATERAL_MAX_M,
+            )
+        )
+
+    def _step_pivot_in_place(
+        self,
+        own_pose: Pose2D,
+        *,
+        cube: CubeObservation,
+        inputs: CycleInputs,
+    ) -> CycleOutput | None:
+        """Rotates purely on the robot axis until facing the next push direction."""
+        target_theta = self._runtime.pivot_target_theta_rad
+        if target_theta is None or self._runtime.pivot_done:
+            return None
+
+        if self._runtime.pivot_started_s is None:
+            self._runtime.pivot_started_s = inputs.now_s
+
+        if (inputs.now_s - self._runtime.pivot_started_s) >= self._config.extract_timeout_s:
+            self._exclude_cube(
+                cube.cube_id,
+                ExclusionReason.EXTRACT_TIMEOUT,
+                now_s=inputs.now_s,
+            )
+            return self._reset_to_idle(inputs.now_s)
+
+        err_rad = wrap_angle(target_theta - own_pose.theta_rad)
+        if abs(err_rad) <= DEFAULT_PIVOT_HEADING_TOL_RAD:
+            self._runtime.pivot_done = True
+            self._runtime.pivot_started_s = None
+            self._push_stage_start_xy = (
+                cube.x_m,
+                cube.y_m,
+            )
             self._runtime.plan_cube_xy = (
                 cube.x_m,
                 cube.y_m,
             )
             self._controller.reset()
-            self._state = PlannerState.GO_TO_APPROACH
-            return self._make_output(
-                cmd=ZERO_VELOCITY_CMD,
-                now_s=inputs.now_s,
-                stall_reason=StallReason.STAGE_TRANSITION,
-            )
+            return None
 
-        return self._continue_straight_push(
-            own_pose,
-            cube=cube,
-            stage_goal=stage_goal,
-            world_model=world_model,
-            inputs=inputs,
+        pivot_dir = self._runtime.pivot_direction
+        sign = (
+            float(pivot_dir)
+            if (pivot_dir != 0 and abs(err_rad) > QUARTER_TURN_RAD)
+            else (1.0 if err_rad >= 0.0 else -1.0)
+        )
+        min_wz = min(
+            self._config.controller.min_angular_radps,
+            self._config.extract_pivot_radps,
+        )
+        wz_mag = clamp(
+            self._config.controller.kp_angular * abs(err_rad),
+            min_wz,
+            self._config.extract_pivot_radps,
+        )
+        cmd = ramp_velocity(
+            self._last_cmd,
+            VelocityCmd(
+                vx_mps=0.0,
+                vy_mps=0.0,
+                wz_radps=sign * wz_mag,
+            ),
+            dt_s=inputs.dt_s,
+            config=self._config.controller,
+        )
+        target_pose = Pose2D(
+            x_m=own_pose.x_m,
+            y_m=own_pose.y_m,
+            theta_rad=target_theta,
+        )
+        self._last_target_pose = target_pose
+        self._last_path = ((own_pose.x_m, own_pose.y_m),)
+        return self._make_output(
+            cmd=cmd,
+            now_s=inputs.now_s,
+        )
+
+    def _advance_push_stage(
+        self,
+        own_pose: Pose2D,
+        *,
+        cube: CubeObservation,
+        world_model: WorldModel,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        """Transitions between multi-stage push segments, pivoting in place when safe."""
+        self._stage_idx += 1
+        self._push_stage_start_xy = None
+        self._runtime.plan_cube_xy = (
+            cube.x_m,
+            cube.y_m,
+        )
+        self._controller.reset()
+        if self._push_plan is not None and self._stage_idx < len(self._push_plan.waypoints):
+            next_goal_xy = self._push_plan.waypoints[self._stage_idx]
+            red_positions = tuple(
+                (red.x_m, red.y_m)
+                for red in world_model.cubes_by_color(CubeColor.RED, inputs.now_s)
+            )
+            stage_pivot = find_stage_pivot(
+                own_pose,
+                next_goal_xy,
+                red_positions,
+                config=self._config.navigation,
+            )
+            if stage_pivot is not None:
+                target_theta, pivot_dir = stage_pivot
+                self._runtime.pivot_target_theta_rad = target_theta
+                self._runtime.pivot_direction = pivot_dir
+                self._runtime.pivot_done = False
+                self._runtime.pivot_started_s = inputs.now_s
+                pivot_out = self._step_pivot_in_place(
+                    own_pose,
+                    cube=cube,
+                    inputs=inputs,
+                )
+                if pivot_out is not None:
+                    return pivot_out
+
+                return self._continue_straight_push(
+                    own_pose,
+                    cube=cube,
+                    stage_goal=next_goal_xy,
+                    world_model=world_model,
+                    inputs=inputs,
+                )
+
+        self._clear_pivot_state()
+        self._runtime.pivot_done = True
+        self._state = PlannerState.GO_TO_APPROACH
+        return self._make_output(
+            cmd=ZERO_VELOCITY_CMD,
+            now_s=inputs.now_s,
+            stall_reason=StallReason.STAGE_TRANSITION,
         )
 
     def _continue_straight_push(
@@ -2486,6 +2711,7 @@ class CollectorStateMachine:
         self._deliver_occlusion_since_s = None
         self._scoop_lost_since_s = None
         self._runtime.extract_started_s = None
+        self._clear_pivot_state()
         self._runtime.approach_elapsed_s = 0.0
         self._runtime.approach_last_tick_s = None
         self._recover_start_pose = own_pose
@@ -2509,6 +2735,7 @@ class CollectorStateMachine:
         self._deliver_occlusion_since_s = None
         self._scoop_lost_since_s = None
         self._runtime.extract_started_s = None
+        self._clear_pivot_state()
         self._runtime.approach_elapsed_s = 0.0
         self._runtime.approach_last_tick_s = None
         self._runtime.wait_started_s = None
@@ -2604,12 +2831,34 @@ class CollectorStateMachine:
                 (cube.x_m, cube.y_m),
                 self._config.mission,
             )
-            self._push_plan = plan_push(
-                (cube.x_m, cube.y_m),
-                goal_xy,
-                red_positions,
-                config=self._config.navigation,
+            own_pose = world_model.own_pose(now_s)
+            plan = (
+                plan_contact_and_pivot(
+                    (own_pose.x_m, own_pose.y_m),
+                    (cube.x_m, cube.y_m),
+                    goal_xy,
+                    red_positions=red_positions,
+                    config=self._config.navigation,
+                )
+                if own_pose is not None
+                else PushPlan(
+                    mode=PushMode.UNREACHABLE,
+                    approach_pose=None,
+                    waypoints=(),
+                )
             )
+            if plan.mode == PushMode.UNREACHABLE:
+                plan = plan_push(
+                    (cube.x_m, cube.y_m),
+                    goal_xy,
+                    red_positions,
+                    config=self._config.navigation,
+                )
+            self._push_plan = plan
+            self._runtime.pivot_target_theta_rad = plan.pivot_target_theta_rad
+            self._runtime.pivot_direction = plan.pivot_direction
+            self._runtime.pivot_done = plan.pivot_target_theta_rad is None
+            self._runtime.pivot_started_s = None
             self._runtime.plan_cube_xy = (
                 cube.x_m,
                 cube.y_m,
@@ -2658,15 +2907,21 @@ class CollectorStateMachine:
             cube,
             stage_goal,
         )
+        is_pickup_stage = (
+            self._is_border_sweep_stage0()
+            or self._is_pivot_pending()
+            or self._is_scoop_extract_stage0()
+        )
         approach_margin = (
             self._config.navigation.border_pickup_margin_m
-            if self._is_border_sweep_stage0()
+            if is_pickup_stage
             else self._config.navigation.border_margin_m
         )
         if self._is_approach_in_bounds(approach_pose, margin_m=approach_margin):
             return approach_pose
 
         self._push_plan = None
+        self._clear_pivot_state()
         stage_goal = self._active_stage_goal(
             cube,
             world_model,
@@ -2679,9 +2934,14 @@ class CollectorStateMachine:
             cube,
             stage_goal,
         )
+        retry_pickup_stage = (
+            self._is_border_sweep_stage0()
+            or self._is_pivot_pending()
+            or self._is_scoop_extract_stage0()
+        )
         retry_margin = (
             self._config.navigation.border_pickup_margin_m
-            if self._is_border_sweep_stage0()
+            if retry_pickup_stage
             else self._config.navigation.border_margin_m
         )
         if not self._is_approach_in_bounds(retry_pose, margin_m=retry_margin):
@@ -2720,6 +2980,18 @@ class CollectorStateMachine:
             own_pose.y_m - approach_pose.y_m,
         )
         if approach_dist_m <= DEFAULT_APPROACH_FINAL_DIST_M:
+            return None
+
+        seg_dx = approach_pose.x_m - own_pose.x_m
+        seg_dy = approach_pose.y_m - own_pose.y_m
+        seg_len_sq = seg_dx * seg_dx + seg_dy * seg_dy
+        if seg_len_sq <= POINT_EPSILON_M * POINT_EPSILON_M:
+            return None
+
+        proj = (
+            (cube.x_m - own_pose.x_m) * seg_dx + (cube.y_m - own_pose.y_m) * seg_dy
+        ) / seg_len_sq
+        if not (0.0 < proj < 1.0):
             return None
 
         seg_dist_m = distance_point_to_segment(
@@ -2925,6 +3197,7 @@ class CollectorStateMachine:
         )
         if is_extract_done:
             self._push_plan = None
+            self._clear_pivot_state()
             self._push_stage_start_xy = None
             self._runtime.extract_started_s = None
             self._runtime.plan_cube_xy = (
@@ -2996,10 +3269,27 @@ class CollectorStateMachine:
         cube: CubeObservation,
         stage_goal: Point2D,
     ) -> Pose2D:
-        """Recomputes the cube-aligned approach pose or preserves clamped border sweep."""
+        """Recomputes the cube-aligned approach pose or tracks contact-pivot pose."""
         if self._is_scoop_extract_stage0() and self._push_plan is not None:
             if self._push_plan.approach_pose is not None:
                 return self._push_plan.approach_pose
+
+        has_pivot_plan = (
+            self._stage_idx == 0
+            and self._push_plan is not None
+            and self._push_plan.pivot_target_theta_rad is not None
+            and self._push_plan.approach_pose is not None
+        )
+        if has_pivot_plan:
+            assert self._push_plan is not None
+            assert self._push_plan.approach_pose is not None
+            engage_theta = self._push_plan.approach_pose.theta_rad
+            offset_m = self._config.navigation.scoop_engage_offset_m
+            return Pose2D(
+                x_m=cube.x_m - offset_m * math.cos(engage_theta),
+                y_m=cube.y_m - offset_m * math.sin(engage_theta),
+                theta_rad=engage_theta,
+            )
 
         if self._is_border_sweep_stage0() and self._push_plan is not None:
             sweep_pose = self._push_plan.approach_pose

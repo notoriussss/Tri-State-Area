@@ -30,9 +30,9 @@ from fleet_core.types import (
 
 DEFAULT_LEASE_DURATION_S: float = 60.0
 DEFAULT_LINE_SENSOR_AHEAD_M: float = 0.08
-DEFAULT_SCOOP_CONTACT_DIST_M: float = 0.10
+DEFAULT_SCOOP_CONTACT_DIST_M: float = 0.115
 DEFAULT_SCOOP_HALF_WIDTH_M: float = 0.07
-DEFAULT_SCOOP_HOLD_AHEAD_M: float = 0.11
+DEFAULT_SCOOP_HOLD_AHEAD_M: float = 0.105
 DEFAULT_BUMPER_RADIUS_M: float = 0.095
 SIM_CONFIDENCE: float = 1.0
 
@@ -207,6 +207,7 @@ class ArenaSimulator:
         """Pushes any cube contacting the robot scoop or chassis forward smoothly."""
         cos_theta = math.cos(pose.theta_rad)
         sin_theta = math.sin(pose.theta_rad)
+        forward_step_m = dx_world * cos_theta + dy_world * sin_theta
 
         for cube in self.cubes:
             rel_x = cube.x_m - pose.x_m
@@ -214,7 +215,8 @@ class ArenaSimulator:
             ahead_m = cos_theta * rel_x + sin_theta * rel_y
             lateral_m = -sin_theta * rel_x + cos_theta * rel_y
             is_in_scoop_pocket = (
-                0.0 <= ahead_m <= DEFAULT_SCOOP_CONTACT_DIST_M
+                forward_step_m >= -POINT_EPSILON_M
+                and 0.0 <= ahead_m <= DEFAULT_SCOOP_CONTACT_DIST_M
                 and abs(lateral_m) <= DEFAULT_SCOOP_HALF_WIDTH_M
             )
             if is_in_scoop_pocket:

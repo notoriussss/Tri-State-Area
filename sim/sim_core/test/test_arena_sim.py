@@ -17,7 +17,10 @@ from fleet_core.constants import (
     VirtualSensorEvent,
 )
 from fleet_core.mission import is_cube_in_delivery_zone
-from fleet_core.navigation import NavigationConfig
+from fleet_core.navigation import (
+    NavigationConfig,
+    is_rear_clear_for_camera,
+)
 from fleet_core.state_machine import (
     CollectorStateMachine,
     CycleInputs,
@@ -322,7 +325,7 @@ def test_should_collect_border_cube_using_mental_model_when_outside_fov() -> Non
         visible_robots = tuple(
             r
             for r in world.robots
-            if 0.0 <= r.x_m <= ARENA_WIDTH_M and 0.0 <= r.y_m <= ARENA_HEIGHT_M
+            if is_rear_clear_for_camera(Pose2D(r.x_m, r.y_m, r.theta_rad))
         )
         wm.update_world(
             WorldSnapshot(
@@ -374,3 +377,67 @@ def test_should_collect_border_cube_using_mental_model_when_outside_fov() -> Non
     assert saw_predicted is True
     assert never_invaded_right is True
     assert arbiter.delivered_counts[CubeColor.YELLOW.value] == 1
+
+
+def test_should_collect_cube_via_contact_and_pivot_when_robot_starts_opposite_zone() -> None:
+    sim = ArenaSimulator(
+        robots={
+            RobotName.FERB.value: Pose2D(x_m=0.88, y_m=0.35, theta_rad=3.14159),
+        },
+        cubes=[
+            SimCube(1, CubeColor.YELLOW, 0.50, 0.35),
+            SimCube(2, CubeColor.RED, 0.36, 0.35),
+        ],
+    )
+    arbiter = MockPerryArbiter()
+    wm, _traffic, hb, zc, fsm = _build_agent(
+        RobotName.FERB.value,
+        RobotName.PHINEAS.value,
+    )
+    dt_s = 1.0 / CONTROL_RATE_HZ
+    saw_pivot_spin = False
+
+    for step_idx in range(1000):
+        now_s = step_idx * dt_s
+        world, sensors = sim.snapshot(now_s)
+        wm.update_world(world)
+        wm.update_sensors(sensors)
+        hb.beat(now_s)
+        zc.update(occupant=arbiter.occupant(now_s), gate_closed=arbiter.gate_closed)
+
+        out = fsm.step(
+            wm,
+            CycleInputs(
+                now_s=now_s,
+                dt_s=dt_s,
+                line_detected=sim.is_on_black_line(RobotName.FERB.value),
+                zone_granted=zc.is_granted(hb, now_s),
+                zone_ready=zc.is_ready_to_enter(hb, now_s),
+                delivery_slot_xy=select_free_delivery_slot(wm.all_cubes(now_s)),
+            ),
+        )
+        if out.state == PlannerState.PUSH and abs(out.cmd.wz_radps) > 0.2:
+            saw_pivot_spin = True
+
+        if out.release_zone:
+            zc.request_release(out.delivered_color)
+        else:
+            zc.update(want=out.want_zone)
+
+        if zc.should_release():
+            delivered, color = zc.pop_release()
+            arbiter.release_zone(RobotName.FERB.value, delivered=delivered, color=color)
+        elif zc.should_request(now_s):
+            zc.note_requested(now_s)
+            granted, holder, _ = arbiter.request_zone(RobotName.FERB.value, now_s)
+            zc.update(occupant=RobotName.FERB.value if granted else holder)
+
+        sim.step({RobotName.FERB.value: out.cmd}, dt_s)
+        if fsm.state == PlannerState.PARKED and arbiter.delivered_total >= 1:
+            break
+
+    red_cube = next(c for c in sim.cubes if c.color == CubeColor.RED)
+    assert saw_pivot_spin is True
+    assert arbiter.delivered_counts[CubeColor.YELLOW.value] == 1
+    assert abs(red_cube.x_m - 0.36) < 1e-6
+    assert abs(red_cube.y_m - 0.35) < 1e-6
