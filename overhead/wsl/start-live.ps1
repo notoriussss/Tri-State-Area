@@ -17,7 +17,7 @@ param(
     [int]$ViewerPort = 8082,
     [int]$PanelPort = 8083,
     [int]$RobotWebPort = 8081,
-    [string[]]$RobotHosts = @("10.76.16.46", "10.76.16.45"),
+    [string[]]$RobotHosts = @("192.168.1.105", "192.168.1.106"),
     [int]$StartupTimeoutS = 120
 )
 

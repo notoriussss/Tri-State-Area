@@ -516,8 +516,8 @@ STATUS_FLOAT_PRECISION: int = 3
 
 # Robot link check defaults, web status schema keys, and diagnostic messages
 DEFAULT_ROBOT_HOSTS: tuple[str, ...] = (
-    "10.76.16.46",
-    "10.76.16.45",
+    "192.168.1.105",
+    "192.168.1.106",
 )
 DEFAULT_ROBOT_WEB_PORT: int = 8081
 DEFAULT_ROBOT_LINK_LISTEN_S: float = 15.0
