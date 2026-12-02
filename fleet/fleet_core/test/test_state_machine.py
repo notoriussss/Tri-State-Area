@@ -1449,3 +1449,48 @@ def test_should_block_border_crossing_on_right_side_even_when_enabled() -> None:
     assert out_right.allow_border_crossing is False
     assert out_right.allow_line_escape is True
     assert out_right.cmd.vx_mps <= 0.0
+
+
+def test_should_escape_line_without_camera_by_undoing_reverse_and_excluding_cube() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    # Robot faces -90 deg (into arena center) and reverses toward top border cube (0.75, 0.54)
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.75, 0.45, -math.pi / 2.0),
+        cubes=(CubeObservation(116, CubeColor.YELLOW, 0.75, 0.54, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    out_drive = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+
+    # Camera drops completely (> 3 s -> pose stale/None) and robot hits black line
+    model.update_world(WorldSnapshot(received_at_s=5.0, cubes=(), robots=()))
+    out_escape = fsm.step(model, CycleInputs(now_s=5.0, dt_s=0.05, line_detected=True))
+    # Line clears at 5.1 s: escape must continue for 0.5 s margin, then finish and exclude cube
+    model.update_world(WorldSnapshot(received_at_s=5.1, cubes=(), robots=()))
+    out_margin = fsm.step(model, CycleInputs(now_s=5.1, dt_s=0.05, line_detected=False))
+    _update_scene(
+        model,
+        now_s=5.7,
+        robot_pose=Pose2D(0.75, 0.45, -math.pi / 2.0),
+        cubes=(
+            CubeObservation(116, CubeColor.YELLOW, 0.75, 0.54, 0.95),
+            CubeObservation(117, CubeColor.YELLOW, 0.40, 0.31, 0.95),
+        ),
+        robot_name=RobotName.FERB.value,
+    )
+    out_after = fsm.step(model, CycleInputs(now_s=5.7, dt_s=0.05, line_detected=False))
+
+    assert out_drive.state == PlannerState.GO_TO_APPROACH
+    assert out_drive.cmd.vx_mps < 0.0
+    assert out_escape.allow_line_escape is True
+    assert out_escape.cmd.vx_mps > 0.0
+    assert out_margin.allow_line_escape is True
+    assert out_margin.cmd.vx_mps > 0.0
+    assert fsm.excluded_reasons == {116: ExclusionReason.LINE_ESCAPE.value}
+    assert out_after.state == PlannerState.GO_TO_APPROACH
+    assert out_after.plan.target_cube_id == 117

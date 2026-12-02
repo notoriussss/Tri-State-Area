@@ -140,3 +140,20 @@ def test_should_allow_border_crossing_on_black_line_only_when_authorized() -> No
     assert crossing_status.line_detected is True
     assert tick_status.mode == RobotMode.RUN
     assert crossing_duties[WheelName.FR] > 0.0
+
+
+def test_should_allow_forward_undo_escape_only_after_reversing_onto_black_line() -> None:
+    guard, motors, sensor = _build_guard()
+    reverse_cmd = VelocityCmd(vx_mps=-0.10, vy_mps=0.0, wz_radps=0.0)
+    forward_undo = VelocityCmd(vx_mps=0.10, vy_mps=0.0, wz_radps=0.0)
+
+    guard.drive(reverse_cmd, now_s=1.0)
+    sensor.set_reading(do_value=1, ao_counts=3000)
+    escape_status = guard.drive(
+        forward_undo,
+        now_s=1.05,
+        allow_line_escape=True,
+    )
+
+    assert escape_status.mode == RobotMode.STOPPED_LINE
+    assert motors.duties[WheelName.FR] > 0.0

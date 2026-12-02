@@ -8,6 +8,7 @@ from fleet_core.constants import (
     ARENA_WIDTH_M,
     BORDER_PICKUP_MARGIN_M,
     BORDER_SWEEP_ANGLE_STEPS,
+    CAMERA_EDGE_MARGIN_M,
     DEFAULT_APPROACH_OFFSET_M,
     DEFAULT_BORDER_APPROACH_OFFSET_M,
     DEFAULT_BORDER_SCOOP_LATERAL_M,
@@ -22,6 +23,7 @@ from fleet_core.constants import (
     MAX_TRANSIT_SEGMENTS,
     OUTER_EXCURSION_COST_PENALTY_M,
     POINT_EPSILON_M,
+    REAR_ARROW_EDGE_OFFSET_M,
     RED_TRANSIT_RADIUS_M,
     VIRTUAL_BORDER_MARGIN_M,
     ZONE_MAX_X_M,
@@ -148,6 +150,25 @@ def is_inside_virtual_margin(
         and ZONE_MIN_Y_M <= y_m <= ZONE_MAX_Y_M
     )
     return is_in_delivery_notch
+
+
+def is_rear_clear_for_camera(
+    pose: Pose2D,
+    *,
+    rear_edge_m: float = REAR_ARROW_EDGE_OFFSET_M,
+    margin_m: float = CAMERA_EDGE_MARGIN_M,
+) -> bool:
+    """Returns True when the rear roof arrow edge stays inside the overhead camera FOV.
+
+    Keeps robot centers >= 0.17 m from left/bottom/top black tape whenever the
+    rear faces that border, preventing blind pose loss during approach.
+    """
+    rear_x = pose.x_m - rear_edge_m * math.cos(pose.theta_rad)
+    rear_y = pose.y_m - rear_edge_m * math.sin(pose.theta_rad)
+    return (
+        rear_x >= margin_m
+        and margin_m <= rear_y <= ARENA_HEIGHT_M - margin_m
+    )
 
 
 def distance_point_to_segment(
@@ -320,14 +341,19 @@ def plan_push(
         approach_xy,
         bounds=cfg.outer_bounds(),
     )
-    is_direct_valid = is_point_clear_of_obstacles(
-        approach_xy,
-        red_obstacles,
-    ) and is_corridor_clear(
-        approach_xy,
-        goal_xy,
-        red_positions,
-        half_width_m=cfg.corridor_half_width_m,
+    is_rear_visible = cfg.outer_excursion_m > 0.0 or is_rear_clear_for_camera(direct_approach)
+    is_direct_valid = (
+        is_rear_visible
+        and is_point_clear_of_obstacles(
+            approach_xy,
+            red_obstacles,
+        )
+        and is_corridor_clear(
+            approach_xy,
+            goal_xy,
+            red_positions,
+            half_width_m=cfg.corridor_half_width_m,
+        )
     )
     if (is_inside_inner or is_inside_outer) and is_direct_valid:
         return PushPlan(
@@ -336,7 +362,7 @@ def plan_push(
             waypoints=(goal_xy,),
         )
 
-    if not is_inside_inner:
+    if not is_inside_inner or not is_rear_visible:
         return _plan_border_sweep(
             cube_xy,
             goal_xy,
@@ -495,8 +521,12 @@ def _find_border_sweep_candidate(
             config.outer_excursion_m > 0.0
             and is_inside_virtual_margin(approach_xy, bounds=config.outer_bounds())
         )
+        is_rear_visible = (
+            config.outer_excursion_m > 0.0 or is_rear_clear_for_camera(approach)
+        )
         is_valid = (
             (is_approach_inner or is_approach_outer)
+            and is_rear_visible
             and is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
             and is_point_clear_of_obstacles(approach_xy, red_obstacles)
             and is_corridor_clear(
@@ -673,8 +703,12 @@ def _evaluate_break_candidate(
         stage2_approach.y_m,
     )
 
+    is_rear_stage1_ok = (
+        config.outer_excursion_m > 0.0 or is_rear_clear_for_camera(stage1_approach)
+    )
     is_stage1_ok = (
-        is_inside_virtual_margin(a1_xy, margin_m=config.border_margin_m)
+        is_rear_stage1_ok
+        and is_inside_virtual_margin(a1_xy, margin_m=config.border_margin_m)
         and is_point_clear_of_obstacles(a1_xy, red_obstacles)
         and is_corridor_clear(
             a1_xy,

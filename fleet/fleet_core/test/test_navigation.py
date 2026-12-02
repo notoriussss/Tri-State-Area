@@ -17,6 +17,7 @@ from fleet_core.navigation import (
     distance_point_to_segment,
     is_corridor_clear,
     is_inside_virtual_margin,
+    is_rear_clear_for_camera,
     plan_push,
     plan_transit_waypoints,
 )
@@ -196,3 +197,13 @@ def test_should_allow_outer_excursion_on_left_bottom_top_and_block_right_border(
     assert len(detour_waypoints) == 2
     assert detour_waypoints[0][1] > 0.70
     assert detour_waypoints[0][1] <= 0.70 + DEFAULT_ENABLED_OUTER_EXCURSION_M
+
+
+def test_should_never_place_rear_marker_outside_camera_for_top_right_cube_116() -> None:
+    strict_cfg = NavigationConfig(outer_excursion_m=0.0)
+
+    plan = plan_push((1.016, 0.563), (1.21, 0.355), (), config=strict_cfg)
+
+    if plan.mode != PushMode.UNREACHABLE:
+        assert plan.approach_pose is not None
+        assert is_rear_clear_for_camera(plan.approach_pose) is True

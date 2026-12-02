@@ -9,6 +9,7 @@ from fleet_core.constants import (
     HALF_TRACK_M,
     HALF_WHEELBASE_M,
     MS_PER_SECOND,
+    POINT_EPSILON_M,
     WHEEL_RADIUS_M,
     RobotMode,
 )
@@ -62,6 +63,7 @@ class HalGuard:
             self._config.geometry.wheel_radius_m,
         )
         self._last_cmd_s: float | None = None
+        self._pre_line_vx_mps: float = 0.0
         self._line_detected: bool = False
         self._escaping_line: bool = False
         self._crossing_border: bool = False
@@ -79,16 +81,16 @@ class HalGuard:
         """Applies a local velocity command subject to black-line safety reflexes.
 
         When the bottom sensor detects black tape, normal motion is stopped
-        immediately. If allow_line_escape is True and the command does not drive
-        forward (vx_mps <= 0.0), the inward escape pulse is permitted while
-        still reporting STOPPED_LINE until the tape clears. When
+        immediately. If allow_line_escape is True, non-forward escape motion
+        (vx_mps <= 0.0) is permitted, and positive vx_mps undo escapes are
+        permitted only when the pre-line command was reversing (vx < 0). When
         allow_border_crossing is True, Approach B outer-border excursions on
         the three non-zone sides are permitted while keeping line_detected=True.
 
         Args:
             cmd: Body-frame velocity command in REP 103 units.
             now_s: Current local monotonic time in seconds.
-            allow_line_escape: Permits non-forward escape motion off the border tape.
+            allow_line_escape: Permits safe escape motion off the border tape.
             allow_border_crossing: Permits crossing black tape under MentalModel control.
 
         Returns:
@@ -98,7 +100,8 @@ class HalGuard:
         self._line_detected = self._line_sensor.is_black()
 
         if self._line_detected:
-            is_valid_escape = allow_line_escape and cmd.vx_mps <= 0.0
+            is_undo_reverse = self._pre_line_vx_mps < -POINT_EPSILON_M
+            is_valid_escape = allow_line_escape and (cmd.vx_mps <= 0.0 or is_undo_reverse)
             if is_valid_escape:
                 self._mode = RobotMode.STOPPED_LINE
                 self._escaping_line = True
@@ -119,6 +122,7 @@ class HalGuard:
             self._motors.stop()
             return self.status(now_s)
 
+        self._pre_line_vx_mps = cmd.vx_mps
         self._escaping_line = False
         self._crossing_border = False
         self._mode = RobotMode.RUN

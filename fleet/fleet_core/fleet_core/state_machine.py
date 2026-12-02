@@ -26,6 +26,9 @@ from fleet_core.constants import (
     DEFAULT_DELIVER_STRAIGHT_TOL_RAD,
     DEFAULT_LEAVE_CLEAR_X_M,
     DEFAULT_LEAVE_SPEED_MPS,
+    DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
+    DEFAULT_LINE_ESCAPE_MARGIN_S,
+    DEFAULT_LINE_ESCAPE_MAX_S,
     DEFAULT_LINE_ESCAPE_SPEED_MPS,
     DEFAULT_MAX_BLIND_NAV_S,
     DEFAULT_MAX_RECOVER_RETRIES,
@@ -98,6 +101,7 @@ from fleet_core.navigation import (
     PushPlan,
     compute_approach_pose,
     is_inside_virtual_margin,
+    is_rear_clear_for_camera,
     plan_push,
     plan_transit_waypoints,
 )
@@ -159,6 +163,8 @@ class StateMachineConfig:
     stage_arrival_m: float = DEFAULT_STAGE_ARRIVAL_M
     pre_zone_tolerance_m: float = DEFAULT_PRE_ZONE_TOLERANCE_M
     line_escape_speed_mps: float = DEFAULT_LINE_ESCAPE_SPEED_MPS
+    line_escape_max_s: float = DEFAULT_LINE_ESCAPE_MAX_S
+    line_escape_margin_s: float = DEFAULT_LINE_ESCAPE_MARGIN_S
     leave_speed_mps: float = DEFAULT_LEAVE_SPEED_MPS
     leave_clear_x_m: float = DEFAULT_LEAVE_CLEAR_X_M
     default_delivery_slot: Point2D = (
@@ -399,6 +405,41 @@ def compute_line_escape_cmd(
     )
 
 
+def compute_undo_line_escape_cmd(
+    last_cmd: VelocityCmd,
+    *,
+    escape_speed_mps: float = DEFAULT_LINE_ESCAPE_SPEED_MPS,
+    max_angular_radps: float = DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
+) -> VelocityCmd:
+    """Computes a pose-free escape velocity by reversing the last non-zero motion."""
+    inv_vx = -last_cmd.vx_mps
+    inv_vy = -last_cmd.vy_mps
+    linear_norm = math.hypot(
+        inv_vx,
+        inv_vy,
+    )
+    if linear_norm > POINT_EPSILON_M:
+        vx_mps = escape_speed_mps * (inv_vx / linear_norm)
+        vy_mps = escape_speed_mps * (inv_vy / linear_norm)
+    elif abs(last_cmd.wz_radps) <= POINT_EPSILON_M:
+        vx_mps = -escape_speed_mps
+        vy_mps = 0.0
+    else:
+        vx_mps = 0.0
+        vy_mps = 0.0
+
+    wz_radps = clamp(
+        -last_cmd.wz_radps,
+        -max_angular_radps,
+        max_angular_radps,
+    )
+    return VelocityCmd(
+        vx_mps=vx_mps,
+        vy_mps=vy_mps,
+        wz_radps=wz_radps,
+    )
+
+
 class CollectorStateMachine:
     """Deterministic 20 Hz state machine implementing the 6-pillar strategy."""
 
@@ -446,6 +487,12 @@ class CollectorStateMachine:
         self._excluded_reasons: dict[int, str] = {}
         self._delivered_ok: bool = False
         self._last_cmd: VelocityCmd = ZERO_VELOCITY_CMD
+        self._last_nonzero_cmd: VelocityCmd = ZERO_VELOCITY_CMD
+        self._line_escape_active: bool = False
+        self._line_escape_started_s: float | None = None
+        self._line_escape_clear_since_s: float | None = None
+        self._line_escape_cmd: VelocityCmd = ZERO_VELOCITY_CMD
+        self._line_escape_from_state: PlannerState = PlannerState.IDLE
         self._last_target_pose: Pose2D | None = None
         self._last_path: tuple[Point2D, ...] = ()
         self._last_plan_result: PlanResultRecord = PlanResultRecord(
@@ -537,6 +584,21 @@ class CollectorStateMachine:
         )
         self._last_estimated_state = est
         own_pose = est.pose
+
+        is_crossing_allowed = self._should_allow_border_crossing(est)
+        if self._line_escape_active or (inputs.line_detected and not is_crossing_allowed):
+            line_output = self._step_line_escape(
+                own_pose,
+                est_source=est.source,
+                line_detected=inputs.line_detected,
+                now_s=inputs.now_s,
+            )
+            if line_output is not None:
+                return self._finalize_output(
+                    line_output,
+                    now_s=inputs.now_s,
+                )
+
         if own_pose is None:
             return self._finalize_output(
                 self._handle_camera_loss(inputs.now_s),
@@ -544,15 +606,6 @@ class CollectorStateMachine:
             )
 
         self._pose_lost_since_s = None
-        if inputs.line_detected and not self._should_allow_border_crossing(est):
-            return self._finalize_output(
-                self._handle_line_escape(
-                    own_pose,
-                    inputs.now_s,
-                ),
-                now_s=inputs.now_s,
-            )
-
         if self._state == PlannerState.STOPPED:
             self._state = PlannerState.IDLE
 
@@ -742,18 +795,91 @@ class CollectorStateMachine:
             stall_reason=StallReason.POSE_LOST,
         )
 
-    def _handle_line_escape(
+    def _step_line_escape(
         self,
-        own_pose: Pose2D,
+        own_pose: Pose2D | None,
+        *,
+        est_source: PoseSource,
+        line_detected: bool,
         now_s: float,
-    ) -> CycleOutput:
-        """Commands a safe inward escape pulse off the black border tape."""
+    ) -> CycleOutput | None:
+        """Escapes black tape with optional pose, then continues for line_escape_margin_s."""
+        if not self._line_escape_active:
+            self._line_escape_active = True
+            self._line_escape_started_s = now_s
+            self._line_escape_clear_since_s = None
+            self._line_escape_from_state = self._state
+            self._line_escape_cmd = self._select_line_escape_cmd(
+                own_pose,
+                est_source=est_source,
+            )
+
         self._controller.reset()
         self._state = PlannerState.STOPPED
-        escape_cmd = compute_line_escape_cmd(
-            own_pose,
+        if line_detected:
+            self._line_escape_clear_since_s = None
+            started_s = (
+                now_s if self._line_escape_started_s is None else self._line_escape_started_s
+            )
+            if (now_s - started_s) >= self._config.line_escape_max_s:
+                return self._make_output(
+                    cmd=ZERO_VELOCITY_CMD,
+                    now_s=now_s,
+                    stall_reason=StallReason.LINE_STOP,
+                )
+
+            self._set_line_escape_telemetry(own_pose)
+            return self._make_output(
+                cmd=self._line_escape_cmd,
+                now_s=now_s,
+                allow_line_escape=True,
+            )
+
+        if self._line_escape_clear_since_s is None:
+            self._line_escape_clear_since_s = now_s
+
+        if (now_s - self._line_escape_clear_since_s) < self._config.line_escape_margin_s:
+            self._set_line_escape_telemetry(own_pose)
+            return self._make_output(
+                cmd=self._line_escape_cmd,
+                now_s=now_s,
+                allow_line_escape=True,
+            )
+
+        self._finish_line_escape(now_s=now_s)
+        return None
+
+    def _select_line_escape_cmd(
+        self,
+        own_pose: Pose2D | None,
+        *,
+        est_source: PoseSource,
+    ) -> VelocityCmd:
+        """Uses center-directed escape when pose faces border, else undoes last motion."""
+        if own_pose is not None and est_source == PoseSource.CAMERA:
+            dx = ARENA_CENTER_X_M - own_pose.x_m
+            dy = ARENA_CENTER_Y_M - own_pose.y_m
+            forward_to_center = (
+                math.cos(own_pose.theta_rad) * dx + math.sin(own_pose.theta_rad) * dy
+            )
+            if forward_to_center <= 0.0:
+                return compute_line_escape_cmd(
+                    own_pose,
+                    escape_speed_mps=self._config.line_escape_speed_mps,
+                )
+
+        return compute_undo_line_escape_cmd(
+            self._last_nonzero_cmd,
             escape_speed_mps=self._config.line_escape_speed_mps,
         )
+
+    def _set_line_escape_telemetry(self, own_pose: Pose2D | None) -> None:
+        """Updates target_pose and path during an active line escape."""
+        if own_pose is None:
+            self._last_target_pose = None
+            self._last_path = ()
+            return
+
         self._last_target_pose = Pose2D(
             x_m=ARENA_CENTER_X_M,
             y_m=ARENA_CENTER_Y_M,
@@ -763,11 +889,21 @@ class CollectorStateMachine:
             (own_pose.x_m, own_pose.y_m),
             (ARENA_CENTER_X_M, ARENA_CENTER_Y_M),
         )
-        return self._make_output(
-            cmd=escape_cmd,
-            now_s=now_s,
-            allow_line_escape=True,
-        )
+
+    def _finish_line_escape(self, *, now_s: float) -> None:
+        """Clears escape state and excludes failed border approach so it will not loop."""
+        was_approach = self._line_escape_from_state == PlannerState.GO_TO_APPROACH
+        self._line_escape_active = False
+        self._line_escape_started_s = None
+        self._line_escape_clear_since_s = None
+        self._line_escape_cmd = ZERO_VELOCITY_CMD
+        if was_approach and self._target_cube_id is not None:
+            self._exclude_cube(
+                self._target_cube_id,
+                ExclusionReason.LINE_ESCAPE,
+                now_s=now_s,
+            )
+            self._reset_to_idle(now_s)
 
     def _handle_traffic_interrupt(
         self,
@@ -1933,17 +2069,16 @@ class CollectorStateMachine:
         *,
         margin_m: float,
     ) -> bool:
-        """Returns True when an approach pose fits inner margin or allowed outer excursion."""
+        """Returns True when approach stays inside bounds and keeps rear visible in camera."""
         point_xy = (pose.x_m, pose.y_m)
-        if is_inside_virtual_margin(point_xy, margin_m=margin_m):
-            return True
+        if self._config.navigation.outer_excursion_m > 0.0:
+            return is_inside_virtual_margin(
+                point_xy,
+                bounds=self._config.navigation.outer_bounds(),
+            )
 
-        if self._config.navigation.outer_excursion_m <= 0.0:
-            return False
-
-        return is_inside_virtual_margin(
-            point_xy,
-            bounds=self._config.navigation.outer_bounds(),
+        return is_inside_virtual_margin(point_xy, margin_m=margin_m) and (
+            is_rear_clear_for_camera(pose)
         )
 
     def _target_cube_obstacles(
@@ -2231,6 +2366,9 @@ class CollectorStateMachine:
                 f"reason={stall_reason.value} cube={self._target_cube_id or 0}",
                 now_s=now_s,
             )
+
+        if output.cmd != ZERO_VELOCITY_CMD and not output.allow_line_escape:
+            self._last_nonzero_cmd = output.cmd
 
         allow_crossing = self._should_allow_border_crossing(
             self._last_estimated_state,
