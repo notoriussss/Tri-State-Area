@@ -302,7 +302,8 @@ Messages are shared by three groups. To add or change anything in `interfaces/ts
 
 ## 7. Open questions (do not decide them alone)
 
-- Red safety radius: overhead now uses 0.113 m, derived from measured geometry (decision D7 asked 0.17 m, or 0.12 m plus a free corridor, to be tested in `sim/`; fleet has not confirmed).
+- Red safety radius: overhead now uses 0.0505 m (robot half width 0.0805 m minus a 0.03 m trim
+  asked by the team on 2026-12-02) (decision D7 asked 0.17 m, or 0.12 m plus a free corridor, to be tested in `sim/`; fleet has not confirmed).
 - Do the robots read their own `RobotObstacles` for a braking reflex, or only the fleet?
 - Is the camera exactly above the red dot?
 - Should `WorldState` carry a capture-to-publish latency field?

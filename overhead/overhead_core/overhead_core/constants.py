@@ -330,7 +330,10 @@ VELOCITY_MAX_GAP_S: float = 0.5
 ROBOT_HALF_WIDTH_M: float = 0.0805
 CUBE_HALF_DIAGONAL_M: float = 0.0177
 POSE_ERROR_MARGIN_M: float = 0.015
-RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M
+# Trimmed by 3 cm after the 2026-12-02 runs: the half-width circle looked too wide in the viewer
+# and the team asked for a tighter red keep-out.
+RED_CUBE_SAFETY_TRIM_M: float = 0.03
+RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M - RED_CUBE_SAFETY_TRIM_M
 # Robot keep-out radius against other robots: the scoop reaches 0.145 m ahead of the centre
 # (measured from the photos) plus half of the pose error margin, since both robots carry it.
 ROBOT_SCOOP_REACH_M: float = 0.145
