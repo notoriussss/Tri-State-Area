@@ -48,6 +48,8 @@ from fleet_core.constants import (
     DEFAULT_SCOOP_MIN_AHEAD_M,
     DEFAULT_STAGE_ARRIVAL_M,
     DELIVER_REALIGN_MARGIN_M,
+    LINE_ESCAPE_FALLBACK_SPEED_RATIO,
+    LINE_ESCAPE_MAX_ATTEMPTS,
     OBSTACLE_HAZARD_CONE_RAD,
     POINT_EPSILON_M,
     POSE_LOST_REPORT_S,
@@ -879,51 +881,56 @@ class CollectorStateMachine:
         now_s: float,
     ) -> None:
         """Cycles escape direction/turn after line_escape_max_s before stopping."""
-        if self._escape.attempt >= 2:
+        if self._escape.attempt >= LINE_ESCAPE_MAX_ATTEMPTS:
             if not self._escape.exhausted:
                 self._escape.exhausted = True
                 self._record_event(
                     PlannerLogEventKind.STALL,
-                    "line_escape_exhausted",
+                    StallReason.LINE_ESCAPE_EXHAUSTED.value,
                     now_s=now_s,
                 )
             return
 
         self._escape.attempt += 1
         self._escape.started_s = now_s
-        speed = self._config.line_escape_speed_mps
-        if self._escape.attempt == 1:
-            if own_pose is not None and est_source == PoseSource.CAMERA:
-                center_cmd = compute_line_escape_cmd(
-                    own_pose,
-                    escape_speed_mps=speed,
-                )
-                if center_cmd != self._escape.cmd:
-                    self._escape.cmd = center_cmd
-                else:
-                    self._escape.cmd = VelocityCmd(
-                        vx_mps=-0.5 * speed,
-                        vy_mps=0.0,
-                        wz_radps=DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
-                    )
-            else:
-                self._escape.cmd = VelocityCmd(
-                    vx_mps=-0.5 * speed,
-                    vy_mps=0.0,
-                    wz_radps=DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
-                )
-        else:
-            turn_sign = -1.0 if self._escape.cmd.wz_radps >= 0.0 else 1.0
-            self._escape.cmd = VelocityCmd(
-                vx_mps=-0.5 * speed,
-                vy_mps=0.0,
-                wz_radps=turn_sign * DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
-            )
-
+        self._escape.cmd = self._fallback_line_escape_cmd(
+            own_pose,
+            est_source=est_source,
+        )
         self._record_event(
             PlannerLogEventKind.STALL,
             f"line_escape_retry attempt={self._escape.attempt}",
             now_s=now_s,
+        )
+
+    def _fallback_line_escape_cmd(
+        self,
+        own_pose: Pose2D | None,
+        *,
+        est_source: PoseSource,
+    ) -> VelocityCmd:
+        """Chooses the next escape velocity without repeating the arrival direction."""
+        speed = self._config.line_escape_speed_mps
+        is_attempt_one = self._escape.attempt == 1
+        has_camera = own_pose is not None and est_source == PoseSource.CAMERA
+        if is_attempt_one and has_camera:
+            center_cmd = compute_line_escape_cmd(
+                own_pose,
+                escape_speed_mps=speed,
+            )
+            if center_cmd != self._escape.cmd:
+                return center_cmd
+
+        was_reversing = self._last_nonzero_cmd.vx_mps < -POINT_EPSILON_M
+        vx_sign = 1.0 if was_reversing else -1.0
+        turn_sign = 1.0
+        if not is_attempt_one:
+            turn_sign = -1.0 if self._escape.cmd.wz_radps >= 0.0 else 1.0
+
+        return VelocityCmd(
+            vx_mps=vx_sign * LINE_ESCAPE_FALLBACK_SPEED_RATIO * speed,
+            vy_mps=0.0,
+            wz_radps=turn_sign * DEFAULT_LINE_ESCAPE_ANGULAR_RADPS,
         )
 
     def _select_line_escape_cmd(
