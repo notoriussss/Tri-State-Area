@@ -75,6 +75,7 @@ INDEX_HTML: str = """<!DOCTYPE html>
       <span id="angleVal">-</span>
     </div>
     <div class="k">Position (x, y)</div><div class="v" id="poseVal">-</div>
+    <div class="k">Pose Source</div><div class="v" id="poseSrc">-</div>
     <div class="k">Pose Lost</div><div class="v" id="poseLostVal">no</div>
     <div class="k">Camera Age</div><div class="v" id="camAge">-</div>
     <div class="k">Target Cube</div><div class="v" id="cubeId">-</div>
@@ -175,19 +176,47 @@ setInterval(() => {
 
 function drawArena(s) {
   const a = s.arena || {width_m:1.165, height_m:0.7, zone_max_x_m:1.28,
-                        zone_min_y_m:0.27, zone_max_y_m:0.44};
+                        zone_min_y_m:0.27, zone_max_y_m:0.44, outer_excursion_m:0};
+  const outer = a.outer_excursion_m || 0;
   const pad = 22;
-  const scale = Math.min((canvas.width - pad * 2) / a.zone_max_x_m,
-                         (canvas.height - pad * 2) / a.height_m);
-  const toX = (x) => pad + x * scale;
-  const toY = (y) => canvas.height - pad - y * scale;
+  const spanX = a.zone_max_x_m + outer;
+  const spanY = a.height_m + outer * 2;
+  const scale = Math.min((canvas.width - pad * 2) / spanX,
+                         (canvas.height - pad * 2) / spanY);
+  const toX = (x) => pad + (x + outer) * scale;
+  const toY = (y) => canvas.height - pad - (y + outer) * scale;
 
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Allowed outer excursion band (left, bottom, top) when enabled
+  if (outer > 0) {
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(
+      toX(-outer),
+      toY(a.height_m + outer),
+      (a.width_m + outer) * scale,
+      (a.height_m + outer * 2) * scale
+    );
+    ctx.restore();
+  }
 
   // Main arena floor and border
   ctx.strokeStyle = '#64748b';
   ctx.lineWidth = 2;
   ctx.strokeRect(toX(0), toY(a.height_m), a.width_m * scale, a.height_m * scale);
+
+  // Blocked right border (above and below delivery notch)
+  ctx.strokeStyle = '#ef4444';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(toX(a.width_m), toY(0));
+  ctx.lineTo(toX(a.width_m), toY(a.zone_min_y_m));
+  ctx.moveTo(toX(a.width_m), toY(a.zone_max_y_m));
+  ctx.lineTo(toX(a.width_m), toY(a.height_m));
+  ctx.stroke();
 
   // Pre-zone dashed line (x = 0.85 m)
   ctx.save();
@@ -272,7 +301,9 @@ function drawArena(s) {
     ctx.fillText(label, rx - 14, ry - 14);
   }
   drawBot(s.peer_pose, '#a855f7', 'peer');
-  drawBot(s.own_pose, '#22c55e', s.robot_name);
+  const activePose = s.own_pose || s.estimated_pose;
+  const botColor = s.pose_source === 'predicted' ? '#f59e0b' : '#22c55e';
+  drawBot(activePose, botColor, s.robot_name);
 }
 
 function renderCubesList(cubes, targetId) {
@@ -316,6 +347,11 @@ setInterval(async () => {
       arrow.style.opacity = '0.3';
     }
     document.getElementById('poseVal').textContent = s.pose_text;
+    const srcEl = document.getElementById('poseSrc');
+    srcEl.textContent = s.pose_source === 'predicted'
+      ? ('predicted (' + (s.blind_s || 0).toFixed(2) + 's)')
+      : (s.pose_source || '-');
+    srcEl.style.color = s.pose_source === 'predicted' ? '#f59e0b' : '#e2e8f0';
     const lostEl = document.getElementById('poseLostVal');
     lostEl.textContent = s.pose_lost ? ('YES (' + s.pose_lost_s.toFixed(1) + ' s)') : 'no';
     lostEl.style.color = s.pose_lost ? '#f87171' : '#e2e8f0';

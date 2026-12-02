@@ -27,6 +27,7 @@ from fleet_core.constants import (
     DEFAULT_LEAVE_CLEAR_X_M,
     DEFAULT_LEAVE_SPEED_MPS,
     DEFAULT_LINE_ESCAPE_SPEED_MPS,
+    DEFAULT_MAX_BLIND_NAV_S,
     DEFAULT_MAX_RECOVER_RETRIES,
     DEFAULT_OBSTACLE_RETREAT_SPEED_MPS,
     DEFAULT_OBSTACLE_SLOW_SCALE,
@@ -36,6 +37,8 @@ from fleet_core.constants import (
     DEFAULT_PUSH_MAX_CROSS_TRACK_M,
     DEFAULT_PUSH_MAX_CTE_CORR_RAD,
     DEFAULT_RECOVER_BACKUP_M,
+    DEFAULT_RETURN_TO_FOV_TIMEOUT_S,
+    DEFAULT_RIGHT_SAFE_CROSSING_X_M,
     DEFAULT_SCOOP_LOST_TIMEOUT_S,
     DEFAULT_SCOOP_MAX_AHEAD_M,
     DEFAULT_SCOOP_MAX_LATERAL_M,
@@ -61,6 +64,7 @@ from fleet_core.constants import (
     PlannerLogEventKind,
     PlannerState,
     PlanResultKind,
+    PoseSource,
     PushMode,
     StallReason,
     VirtualSensorEvent,
@@ -74,6 +78,11 @@ from fleet_core.controller import (
 from fleet_core.math_utils import (
     clamp,
     wrap_angle,
+)
+from fleet_core.mental_model import (
+    EstimatedState,
+    MentalModel,
+    MentalModelConfig,
 )
 from fleet_core.mission import (
     MissionConfig,
@@ -114,6 +123,11 @@ class StateMachineConfig:
     mission: MissionConfig
     controller: ControllerConfig = field(default_factory=ControllerConfig)
     navigation: NavigationConfig = field(default_factory=NavigationConfig)
+    mental_model: MentalModelConfig | None = None
+    use_mental_model: bool = True
+    allow_border_crossing: bool = False
+    right_safe_crossing_x_m: float = DEFAULT_RIGHT_SAFE_CROSSING_X_M
+    return_to_fov_timeout_s: float = DEFAULT_RETURN_TO_FOV_TIMEOUT_S
     scoop_max_lateral_m: float = DEFAULT_SCOOP_MAX_LATERAL_M
     deliver_scoop_max_lateral_m: float = DEFAULT_DELIVER_SCOOP_MAX_LATERAL_M
     scoop_max_ahead_m: float = DEFAULT_SCOOP_MAX_AHEAD_M
@@ -186,6 +200,9 @@ class CycleOutput:
     plan: PlanSnapshot
     cmd_raw: VelocityCmd = ZERO_VELOCITY_CMD
     stall_reason: StallReason = StallReason.NONE
+    allow_border_crossing: bool = False
+    pose_source: PoseSource = PoseSource.CAMERA
+    blind_s: float = 0.0
 
 
 def is_cube_in_scoop(
@@ -389,6 +406,23 @@ class CollectorStateMachine:
         """Initializes the collector FSM in IDLE with no assigned cube."""
         self._config = config
         self._controller = PoseController(config.controller)
+        mental_cfg = config.mental_model or MentalModelConfig(
+            robot_name=config.mission.robot_name,
+            max_blind_nav_s=DEFAULT_MAX_BLIND_NAV_S + config.return_to_fov_timeout_s,
+        )
+        self._mental_model = MentalModel(mental_cfg)
+        self._return_to_fov_after_s = max(
+            0.0,
+            mental_cfg.max_blind_nav_s - config.return_to_fov_timeout_s,
+        )
+        self._last_world_rx_s: float | None = None
+        self._last_camera_seen_s: float | None = None
+        self._last_estimated_state: EstimatedState = EstimatedState(
+            pose=None,
+            source=PoseSource.STALE,
+            blind_s=0.0,
+            uncertainty_m=0.0,
+        )
         self._state: PlannerState = PlannerState.IDLE
         self._resume_state: PlannerState = PlannerState.IDLE
         self._target_cube_id: int | None = None
@@ -458,6 +492,11 @@ class CollectorStateMachine:
         """Returns the reason for the last zero command, or StallReason.NONE."""
         return self._last_stall_reason
 
+    @property
+    def last_estimated_state(self) -> EstimatedState:
+        """Returns the latest MentalModel pose estimate evaluated by step()."""
+        return self._last_estimated_state
+
     def drain_events(self) -> list[PlannerEvent]:
         """Returns and clears buffered planner telemetry events."""
         events = list(self._pending_events)
@@ -492,7 +531,12 @@ class CollectorStateMachine:
         Returns:
             CycleOutput with velocity command, zone requests, and plan snapshot.
         """
-        own_pose = world_model.own_pose(inputs.now_s)
+        est = self._resolve_estimated_pose(
+            world_model,
+            inputs,
+        )
+        self._last_estimated_state = est
+        own_pose = est.pose
         if own_pose is None:
             return self._finalize_output(
                 self._handle_camera_loss(inputs.now_s),
@@ -500,7 +544,7 @@ class CollectorStateMachine:
             )
 
         self._pose_lost_since_s = None
-        if inputs.line_detected:
+        if inputs.line_detected and not self._should_allow_border_crossing(est):
             return self._finalize_output(
                 self._handle_line_escape(
                     own_pose,
@@ -511,6 +555,15 @@ class CollectorStateMachine:
 
         if self._state == PlannerState.STOPPED:
             self._state = PlannerState.IDLE
+
+        if est.source == PoseSource.PREDICTED and est.blind_s >= self._return_to_fov_after_s:
+            return self._finalize_output(
+                self._step_return_to_fov(
+                    own_pose,
+                    inputs,
+                ),
+                now_s=inputs.now_s,
+            )
 
         traffic_output = self._handle_traffic_interrupt(
             own_pose,
@@ -673,7 +726,9 @@ class CollectorStateMachine:
     def _handle_camera_loss(self, now_s: float) -> CycleOutput:
         """Stops immediately when overhead pose is missing or stale (> 0.5 s)."""
         if self._pose_lost_since_s is None:
-            self._pose_lost_since_s = now_s
+            self._pose_lost_since_s = (
+                self._last_camera_seen_s if self._last_camera_seen_s is not None else now_s
+            )
         self._obstacle_stop_since_s = None
         self._approach_stall_since_s = None
         self._last_guard_log = None
@@ -761,7 +816,10 @@ class CollectorStateMachine:
         inputs: CycleInputs,
     ) -> CycleOutput:
         """Selects the lowest-cost cube of own color or transitions to PARKED."""
-        cubes = world_model.all_cubes(inputs.now_s)
+        cubes = self._available_cubes(
+            world_model,
+            inputs.now_s,
+        )
         decision = select_target_cube(
             own_pose,
             cubes,
@@ -817,7 +875,10 @@ class CollectorStateMachine:
         inputs: CycleInputs,
     ) -> CycleOutput:
         """Drives to the safe left parking corner and wakes if a new own cube appears."""
-        cubes = world_model.all_cubes(inputs.now_s)
+        cubes = self._available_cubes(
+            world_model,
+            inputs.now_s,
+        )
         decision = select_target_cube(
             own_pose,
             cubes,
@@ -1067,7 +1128,8 @@ class CollectorStateMachine:
         self._last_target_pose = own_pose
         self._last_path = ((own_pose.x_m, own_pose.y_m),)
 
-        if inputs.zone_ready and inputs.zone_granted:
+        has_camera_pose = self._last_estimated_state.source == PoseSource.CAMERA
+        if has_camera_pose and inputs.zone_ready and inputs.zone_granted:
             self._enter_deliver(
                 own_pose,
                 cube,
@@ -1724,9 +1786,10 @@ class CollectorStateMachine:
         if self._target_cube_id is None:
             return None
 
-        cube = world_model.cube_by_id(
+        cube = self._lookup_cube_by_id(
             self._target_cube_id,
-            now_s,
+            world_model=world_model,
+            now_s=now_s,
         )
         if cube is not None:
             self._last_cube_xy = (
@@ -1757,9 +1820,10 @@ class CollectorStateMachine:
             return None
 
         last_x, last_y = self._last_cube_xy
-        candidates = world_model.cubes_by_color(
+        candidates = self._available_cubes_by_color(
             self._config.mission.target_color,
-            now_s,
+            world_model=world_model,
+            now_s=now_s,
         )
         best_cube: CubeObservation | None = None
         best_dist = self._config.cube_reid_radius_m
@@ -1837,10 +1901,7 @@ class CollectorStateMachine:
             if self._is_border_sweep_stage0()
             else self._config.navigation.border_margin_m
         )
-        if is_inside_virtual_margin(
-            (approach_pose.x_m, approach_pose.y_m),
-            margin_m=approach_margin,
-        ):
+        if self._is_approach_in_bounds(approach_pose, margin_m=approach_margin):
             return approach_pose
 
         self._push_plan = None
@@ -1861,13 +1922,29 @@ class CollectorStateMachine:
             if self._is_border_sweep_stage0()
             else self._config.navigation.border_margin_m
         )
-        if not is_inside_virtual_margin(
-            (retry_pose.x_m, retry_pose.y_m),
-            margin_m=retry_margin,
-        ):
+        if not self._is_approach_in_bounds(retry_pose, margin_m=retry_margin):
             return None
 
         return retry_pose
+
+    def _is_approach_in_bounds(
+        self,
+        pose: Pose2D,
+        *,
+        margin_m: float,
+    ) -> bool:
+        """Returns True when an approach pose fits inner margin or allowed outer excursion."""
+        point_xy = (pose.x_m, pose.y_m)
+        if is_inside_virtual_margin(point_xy, margin_m=margin_m):
+            return True
+
+        if self._config.navigation.outer_excursion_m <= 0.0:
+            return False
+
+        return is_inside_virtual_margin(
+            point_xy,
+            bounds=self._config.navigation.outer_bounds(),
+        )
 
     def _target_cube_obstacles(
         self,
@@ -2155,6 +2232,10 @@ class CollectorStateMachine:
                 now_s=now_s,
             )
 
+        allow_crossing = self._should_allow_border_crossing(
+            self._last_estimated_state,
+            state=output.state,
+        )
         return CycleOutput(
             state=output.state,
             cmd=output.cmd,
@@ -2165,7 +2246,169 @@ class CollectorStateMachine:
             plan=output.plan,
             cmd_raw=output.cmd_raw,
             stall_reason=stall_reason,
+            allow_border_crossing=allow_crossing,
+            pose_source=self._last_estimated_state.source,
+            blind_s=self._last_estimated_state.blind_s,
         )
+
+    def _resolve_estimated_pose(
+        self,
+        world_model: WorldModel,
+        inputs: CycleInputs,
+    ) -> EstimatedState:
+        """Updates MentalModel on fresh camera frames and predicts through brief gaps."""
+        fresh_world = world_model.latest_world_if_fresh(inputs.now_s)
+        if fresh_world is not None and fresh_world.received_at_s != self._last_world_rx_s:
+            self._last_world_rx_s = fresh_world.received_at_s
+            est = self._mental_model.update_from_camera(fresh_world, inputs.now_s)
+            if est.source == PoseSource.CAMERA and est.blind_s == 0.0:
+                self._last_camera_seen_s = inputs.now_s
+                return est
+
+        raw_pose = world_model.own_pose(inputs.now_s)
+        if raw_pose is not None:
+            self._last_camera_seen_s = inputs.now_s
+            return EstimatedState(
+                pose=raw_pose,
+                source=PoseSource.CAMERA,
+                blind_s=0.0,
+                uncertainty_m=0.0,
+            )
+
+        if not self._config.use_mental_model:
+            return EstimatedState(
+                pose=None,
+                source=PoseSource.STALE,
+                blind_s=0.0,
+                uncertainty_m=0.0,
+            )
+
+        return self._mental_model.predict(
+            self._last_cmd,
+            inputs.dt_s,
+            now_s=inputs.now_s,
+        )
+
+    def _should_allow_border_crossing(
+        self,
+        est: EstimatedState,
+        *,
+        state: PlannerState | None = None,
+    ) -> bool:
+        """Returns True only during authorized non-right-edge excursions with valid pose."""
+        if not self._config.allow_border_crossing:
+            return False
+
+        if est.pose is None or est.source == PoseSource.STALE:
+            return False
+
+        if est.pose.x_m > self._config.right_safe_crossing_x_m:
+            return False
+
+        active_state = self._state if state is None else state
+        if active_state in (
+            PlannerState.REQUEST_ZONE,
+            PlannerState.DELIVER,
+            PlannerState.LEAVE,
+            PlannerState.STOPPED,
+        ):
+            return False
+
+        return (
+            active_state in (PlannerState.IDLE, PlannerState.GO_TO_APPROACH)
+            or self._is_border_sweep_stage0()
+        )
+
+    def _step_return_to_fov(
+        self,
+        own_pose: Pose2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        """Guides the robot back toward arena center when blind_s reaches max_blind_nav_s."""
+        heading = wrap_angle(
+            math.atan2(
+                ARENA_CENTER_Y_M - own_pose.y_m,
+                ARENA_CENTER_X_M - own_pose.x_m,
+            )
+        )
+        target_pose = Pose2D(
+            x_m=ARENA_CENTER_X_M,
+            y_m=ARENA_CENTER_Y_M,
+            theta_rad=heading,
+        )
+        self._last_target_pose = target_pose
+        self._last_path = (
+            (own_pose.x_m, own_pose.y_m),
+            (ARENA_CENTER_X_M, ARENA_CENTER_Y_M),
+        )
+        cmd = self._controller.step(
+            own_pose,
+            target_pose,
+            inputs.dt_s,
+        )
+        return self._make_output(
+            cmd=cmd,
+            now_s=inputs.now_s,
+            stall_reason=(
+                StallReason.RETURN_TO_FOV if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
+            ),
+        )
+
+    def _available_cubes(
+        self,
+        world_model: WorldModel,
+        now_s: float,
+    ) -> tuple[CubeObservation, ...]:
+        """Returns fresh cubes, or remembered cubes during MentalModel prediction."""
+        cubes = world_model.all_cubes(now_s)
+        is_blind_prediction = (
+            self._config.use_mental_model
+            and self._last_estimated_state.source == PoseSource.PREDICTED
+        )
+        if cubes or not is_blind_prediction:
+            return cubes
+
+        return self._mental_model.remembered_cubes(now_s)
+
+    def _available_cubes_by_color(
+        self,
+        color: CubeColor,
+        *,
+        world_model: WorldModel,
+        now_s: float,
+    ) -> tuple[CubeObservation, ...]:
+        """Returns fresh cubes, or remembered cubes of the given color when blind."""
+        cubes = world_model.cubes_by_color(color, now_s)
+        is_blind_prediction = (
+            self._config.use_mental_model
+            and self._last_estimated_state.source == PoseSource.PREDICTED
+        )
+        if cubes or not is_blind_prediction:
+            return cubes
+
+        return self._mental_model.cubes_by_color(color, now_s)
+
+    def _lookup_cube_by_id(
+        self,
+        cube_id: int,
+        *,
+        world_model: WorldModel,
+        now_s: float,
+    ) -> CubeObservation | None:
+        """Looks up a cube ID in fresh observations, falling back to memory only when blind."""
+        cube = world_model.cube_by_id(cube_id, now_s)
+        is_blind_prediction = (
+            self._config.use_mental_model
+            and self._last_estimated_state.source == PoseSource.PREDICTED
+        )
+        if cube is not None or not is_blind_prediction:
+            return cube
+
+        for remembered in self._mental_model.remembered_cubes(now_s):
+            if remembered.cube_id == cube_id:
+                return remembered
+
+        return None
 
     def _make_output(
         self,

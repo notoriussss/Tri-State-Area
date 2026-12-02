@@ -113,3 +113,30 @@ def test_should_close_both_backends_when_guard_closes() -> None:
 
     assert motors.closed is True
     assert sensor.closed is True
+
+
+def test_should_allow_border_crossing_on_black_line_only_when_authorized() -> None:
+    guard, motors, sensor = _build_guard()
+    sensor.set_reading(do_value=1, ao_counts=3000)
+    forward_cmd = VelocityCmd(vx_mps=0.12, vy_mps=0.0, wz_radps=0.0)
+
+    blocked_status = guard.drive(
+        forward_cmd,
+        now_s=1.0,
+        allow_border_crossing=False,
+    )
+    blocked_duties = dict(motors.duties)
+    crossing_status = guard.drive(
+        forward_cmd,
+        now_s=1.05,
+        allow_border_crossing=True,
+    )
+    tick_status = guard.tick(now_s=1.15)
+    crossing_duties = dict(motors.duties)
+
+    assert blocked_status.mode == RobotMode.STOPPED_LINE
+    assert all(duty == 0.0 for duty in blocked_duties.values())
+    assert crossing_status.mode == RobotMode.RUN
+    assert crossing_status.line_detected is True
+    assert tick_status.mode == RobotMode.RUN
+    assert crossing_duties[WheelName.FR] > 0.0

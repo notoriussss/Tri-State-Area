@@ -16,6 +16,10 @@ ARENA_CENTER_Y_M: float = ARENA_HEIGHT_M / 2.0
 VIRTUAL_BORDER_MARGIN_M: float = 0.11
 BORDER_PICKUP_MARGIN_M: float = 0.09
 DELIVER_REALIGN_MARGIN_M: float = 0.14
+DEFAULT_OUTER_EXCURSION_M: float = 0.0
+DEFAULT_ENABLED_OUTER_EXCURSION_M: float = 0.12
+DEFAULT_RIGHT_BORDER_MARGIN_M: float = VIRTUAL_BORDER_MARGIN_M
+OUTER_EXCURSION_COST_PENALTY_M: float = 0.10
 PRE_ZONE_X_M: float = 0.85
 ZONE_GREEN_LINE_X_M: float = 1.165
 ZONE_MAX_X_M: float = 1.28
@@ -143,8 +147,17 @@ ADC_REFERENCE_MV: int = 3300
 # Telemetry defaults
 DEFAULT_BATTERY_V: float = 0.0
 
-# Holonomic controller and latency compensation constants
+# Holonomic controller, latency compensation, and mental-model constants
 LATENCY_PREDICTION_THRESHOLD_S: float = 0.15
+DEFAULT_ODOM_SCALE_VX: float = 1.0
+DEFAULT_ODOM_SCALE_VY: float = 1.0
+DEFAULT_ODOM_SCALE_WZ: float = 1.0
+DEFAULT_MAX_BLIND_NAV_S: float = 2.0
+DEFAULT_RETURN_TO_FOV_TIMEOUT_S: float = 1.0
+DEFAULT_RIGHT_SAFE_CROSSING_X_M: float = 0.95
+DEFAULT_CUBE_MEMORY_TTL_S: float = 3.0
+DEFAULT_POSE_CORRECTION_ALPHA: float = 1.0
+DEFAULT_BLIND_UNCERTAINTY_RATE_MPS: float = 0.05
 DEFAULT_KP_LINEAR: float = 1.2
 DEFAULT_KP_ANGULAR: float = 1.8
 DEFAULT_MAX_LINEAR_MPS: float = 0.16
@@ -420,6 +433,7 @@ class StallReason(StrEnum):
     TRAFFIC_WAIT = "traffic_wait"
     SCOOP_LOSS_WAIT = "scoop_loss_wait"
     STAGE_TRANSITION = "stage_transition"
+    RETURN_TO_FOV = "return_to_fov"
 
 
 class PlannerLogEventKind(StrEnum):
@@ -441,3 +455,11 @@ class ExclusionReason(StrEnum):
     APPROACH_STALL = "approach_stall"
     NO_PATH = "no_path"
     RECOVER_LIMIT = "recover_limit"
+
+
+class PoseSource(StrEnum):
+    """Source backing the robot's current mental-model pose estimate."""
+
+    CAMERA = "camera"
+    PREDICTED = "predicted"
+    STALE = "stale"

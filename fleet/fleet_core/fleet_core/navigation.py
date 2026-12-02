@@ -15,9 +15,12 @@ from fleet_core.constants import (
     DEFAULT_BREAK_FRACTIONS,
     DEFAULT_BREAK_OFFSETS_M,
     DEFAULT_CORRIDOR_HALF_WIDTH_M,
+    DEFAULT_OUTER_EXCURSION_M,
+    DEFAULT_RIGHT_BORDER_MARGIN_M,
     DEFAULT_TRANSIT_DETOUR_MARGIN_M,
     FULL_TURN_RAD,
     MAX_TRANSIT_SEGMENTS,
+    OUTER_EXCURSION_COST_PENALTY_M,
     POINT_EPSILON_M,
     RED_TRANSIT_RADIUS_M,
     VIRTUAL_BORDER_MARGIN_M,
@@ -37,6 +40,34 @@ CircularObstacle = tuple[float, float, float]
 
 
 @dataclass(frozen=True)
+class ArenaBounds:
+    """Asymmetric drivable rectangle in the arena frame (meters)."""
+
+    min_x_m: float
+    max_x_m: float
+    min_y_m: float
+    max_y_m: float
+
+
+def build_asymmetric_bounds(
+    *,
+    margin_m: float = VIRTUAL_BORDER_MARGIN_M,
+    outer_excursion_m: float = 0.0,
+    right_margin_m: float = DEFAULT_RIGHT_BORDER_MARGIN_M,
+) -> ArenaBounds:
+    """Builds drivable bounds allowing outer excursion on left/bottom/top, never right."""
+    excursion = max(0.0, outer_excursion_m)
+    min_bound = -excursion if excursion > 0.0 else margin_m
+    max_y = ARENA_HEIGHT_M + excursion if excursion > 0.0 else ARENA_HEIGHT_M - margin_m
+    return ArenaBounds(
+        min_x_m=min_bound,
+        max_x_m=ARENA_WIDTH_M - right_margin_m,
+        min_y_m=min_bound,
+        max_y_m=max_y,
+    )
+
+
+@dataclass(frozen=True)
 class NavigationConfig:
     """Geometric clearances and radii for transit and guided cube pushing.
 
@@ -47,6 +78,9 @@ class NavigationConfig:
 
     border_margin_m: float = VIRTUAL_BORDER_MARGIN_M
     border_pickup_margin_m: float = BORDER_PICKUP_MARGIN_M
+    outer_excursion_m: float = DEFAULT_OUTER_EXCURSION_M
+    right_border_margin_m: float = DEFAULT_RIGHT_BORDER_MARGIN_M
+    outer_excursion_penalty_m: float = OUTER_EXCURSION_COST_PENALTY_M
     red_transit_radius_m: float = RED_TRANSIT_RADIUS_M
     corridor_half_width_m: float = DEFAULT_CORRIDOR_HALF_WIDTH_M
     approach_offset_m: float = DEFAULT_APPROACH_OFFSET_M
@@ -55,6 +89,14 @@ class NavigationConfig:
     break_fractions: tuple[float, ...] = DEFAULT_BREAK_FRACTIONS
     border_sweep_inward_m: float = DEFAULT_BORDER_SWEEP_INWARD_M
     detour_margin_m: float = DEFAULT_TRANSIT_DETOUR_MARGIN_M
+
+    def outer_bounds(self) -> ArenaBounds:
+        """Returns asymmetric drivable bounds including any configured outer excursion."""
+        return build_asymmetric_bounds(
+            margin_m=self.border_margin_m,
+            outer_excursion_m=self.outer_excursion_m,
+            right_margin_m=self.right_border_margin_m,
+        )
 
 
 @dataclass(frozen=True)
@@ -71,21 +113,29 @@ def is_inside_virtual_margin(
     *,
     margin_m: float = VIRTUAL_BORDER_MARGIN_M,
     allow_zone_entry: bool = False,
+    bounds: ArenaBounds | None = None,
 ) -> bool:
-    """Returns True when a point stays safely inside the black border tape margin.
+    """Returns True when a point stays safely inside legal drivable arena bounds.
 
     Args:
         point_xy: Position (x_m, y_m) in the arena frame.
         margin_m: Virtual interior inset from the black border tape in meters.
         allow_zone_entry: Permits crossing into the right-side delivery notch.
+        bounds: Optional asymmetric bounds overriding the symmetric margin box.
 
     Returns:
         True if the point is within legal drivable bounds.
     """
     x_m, y_m = point_xy
+    active = bounds or ArenaBounds(
+        min_x_m=margin_m,
+        max_x_m=ARENA_WIDTH_M - margin_m,
+        min_y_m=margin_m,
+        max_y_m=ARENA_HEIGHT_M - margin_m,
+    )
     is_in_main_box = (
-        margin_m <= x_m <= ARENA_WIDTH_M - margin_m
-        and margin_m <= y_m <= ARENA_HEIGHT_M - margin_m
+        active.min_x_m <= x_m <= active.max_x_m
+        and active.min_y_m <= y_m <= active.max_y_m
     )
     if is_in_main_box:
         return True
@@ -94,7 +144,7 @@ def is_inside_virtual_margin(
         return False
 
     is_in_delivery_notch = (
-        ARENA_WIDTH_M - margin_m <= x_m <= ZONE_MAX_X_M
+        active.max_x_m <= x_m <= ZONE_MAX_X_M
         and ZONE_MIN_Y_M <= y_m <= ZONE_MAX_Y_M
     )
     return is_in_delivery_notch
@@ -265,15 +315,11 @@ def plan_push(
         direct_approach.y_m,
     )
 
-    if not is_inside_virtual_margin(approach_xy, margin_m=cfg.border_margin_m):
-        return _plan_border_sweep(
-            cube_xy,
-            goal_xy,
-            red_positions,
-            red_obstacles=red_obstacles,
-            config=cfg,
-        )
-
+    is_inside_inner = is_inside_virtual_margin(approach_xy, margin_m=cfg.border_margin_m)
+    is_inside_outer = cfg.outer_excursion_m > 0.0 and is_inside_virtual_margin(
+        approach_xy,
+        bounds=cfg.outer_bounds(),
+    )
     is_direct_valid = is_point_clear_of_obstacles(
         approach_xy,
         red_obstacles,
@@ -283,11 +329,20 @@ def plan_push(
         red_positions,
         half_width_m=cfg.corridor_half_width_m,
     )
-    if is_direct_valid:
+    if (is_inside_inner or is_inside_outer) and is_direct_valid:
         return PushPlan(
             mode=PushMode.DIRECT,
             approach_pose=direct_approach,
             waypoints=(goal_xy,),
+        )
+
+    if not is_inside_inner:
+        return _plan_border_sweep(
+            cube_xy,
+            goal_xy,
+            red_positions,
+            red_obstacles=red_obstacles,
+            config=cfg,
         )
 
     return _plan_two_stage_break(
@@ -422,6 +477,7 @@ def _find_border_sweep_candidate(
                 cube_xy,
                 stage1_goal=stage1_goal,
                 pickup_margin_m=pickup_margin,
+                bounds=(config.outer_bounds() if config.outer_excursion_m > 0.0 else None),
             )
             if clamp_approach
             else raw_approach
@@ -434,8 +490,13 @@ def _find_border_sweep_candidate(
             approach.y_m,
         )
         approach_margin = pickup_margin if clamp_approach else config.border_margin_m
+        is_approach_inner = is_inside_virtual_margin(approach_xy, margin_m=approach_margin)
+        is_approach_outer = (
+            config.outer_excursion_m > 0.0
+            and is_inside_virtual_margin(approach_xy, bounds=config.outer_bounds())
+        )
         is_valid = (
-            is_inside_virtual_margin(approach_xy, margin_m=approach_margin)
+            (is_approach_inner or is_approach_outer)
             and is_inside_virtual_margin(stage1_goal, margin_m=config.border_margin_m)
             and is_point_clear_of_obstacles(approach_xy, red_obstacles)
             and is_corridor_clear(
@@ -448,9 +509,13 @@ def _find_border_sweep_candidate(
         if not is_valid:
             continue
 
-        remaining_m = math.hypot(
-            goal_xy[0] - stage1_goal[0],
-            goal_xy[1] - stage1_goal[1],
+        excursion_penalty = 0.0 if is_approach_inner else config.outer_excursion_penalty_m
+        remaining_m = (
+            math.hypot(
+                goal_xy[0] - stage1_goal[0],
+                goal_xy[1] - stage1_goal[1],
+            )
+            + excursion_penalty
         )
         if remaining_m < best_cost:
             best_cost = remaining_m
@@ -472,17 +537,24 @@ def _clamp_border_approach(
     *,
     stage1_goal: Point2D,
     pickup_margin_m: float,
+    bounds: ArenaBounds | None = None,
 ) -> Pose2D | None:
-    """Clamps a border approach inside pickup_margin_m if cube stays within scoop."""
+    """Clamps a border approach inside legal bounds if cube stays within scoop."""
+    active = bounds or ArenaBounds(
+        min_x_m=pickup_margin_m,
+        max_x_m=ARENA_WIDTH_M - pickup_margin_m,
+        min_y_m=pickup_margin_m,
+        max_y_m=ARENA_HEIGHT_M - pickup_margin_m,
+    )
     clamped_x = clamp(
         approach.x_m,
-        pickup_margin_m,
-        ARENA_WIDTH_M - pickup_margin_m,
+        active.min_x_m,
+        active.max_x_m,
     )
     clamped_y = clamp(
         approach.y_m,
-        pickup_margin_m,
-        ARENA_HEIGHT_M - pickup_margin_m,
+        active.min_y_m,
+        active.max_y_m,
     )
     dx = cube_xy[0] - clamped_x
     dy = cube_xy[1] - clamped_y
@@ -701,19 +773,26 @@ def _pick_detour_point(
             ox + sign * clearance_m * perp_x,
             oy + sign * clearance_m * perp_y,
         )
-        is_valid = (
-            is_inside_virtual_margin(candidate, margin_m=config.border_margin_m)
-            and is_point_clear_of_obstacles(candidate, obstacles)
+        is_inner = is_inside_virtual_margin(candidate, margin_m=config.border_margin_m)
+        is_outer = (
+            config.outer_excursion_m > 0.0
+            and is_inside_virtual_margin(candidate, bounds=config.outer_bounds())
         )
+        is_valid = (is_inner or is_outer) and is_point_clear_of_obstacles(candidate, obstacles)
         if not is_valid:
             continue
 
-        total_length = math.hypot(
-            candidate[0] - start_xy[0],
-            candidate[1] - start_xy[1],
-        ) + math.hypot(
-            goal_xy[0] - candidate[0],
-            goal_xy[1] - candidate[1],
+        excursion_penalty = 0.0 if is_inner else config.outer_excursion_penalty_m
+        total_length = (
+            math.hypot(
+                candidate[0] - start_xy[0],
+                candidate[1] - start_xy[1],
+            )
+            + math.hypot(
+                goal_xy[0] - candidate[0],
+                goal_xy[1] - candidate[1],
+            )
+            + excursion_penalty
         )
         if total_length < best_length:
             best_length = total_length

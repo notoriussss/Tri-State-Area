@@ -4,12 +4,15 @@ import math
 
 import pytest
 from fleet_core.constants import (
+    ARENA_WIDTH_M,
+    DEFAULT_ENABLED_OUTER_EXCURSION_M,
     RED_STRICT_RADIUS_M,
     RED_TRANSIT_RADIUS_M,
     PushMode,
 )
 from fleet_core.navigation import (
     NavigationConfig,
+    build_asymmetric_bounds,
     compute_approach_pose,
     distance_point_to_segment,
     is_corridor_clear,
@@ -162,3 +165,34 @@ def test_should_mark_cube_unreachable_when_it_is_closer_to_the_wall_than_the_rob
     )
 
     assert plan.mode == PushMode.UNREACHABLE
+
+
+def test_should_allow_outer_excursion_on_left_bottom_top_and_block_right_border() -> None:
+    bounds = build_asymmetric_bounds(outer_excursion_m=DEFAULT_ENABLED_OUTER_EXCURSION_M)
+    cfg = NavigationConfig(outer_excursion_m=DEFAULT_ENABLED_OUTER_EXCURSION_M)
+
+    bottom_edge_plan = plan_push((0.60, 0.04), (0.85, 0.25), (), config=cfg)
+    left_edge_plan = plan_push((0.04, 0.35), (0.85, 0.35), (), config=cfg)
+    right_blocked_xy = (ARENA_WIDTH_M - 0.05, 0.15)
+    zone_mouth_xy = (1.20, 0.35)
+    detour_waypoints = plan_transit_waypoints(
+        (0.40, 0.62),
+        (0.80, 0.62),
+        ((0.60, 0.56, RED_TRANSIT_RADIUS_M),),
+        config=cfg,
+    )
+
+    assert is_inside_virtual_margin((-0.10, 0.35), bounds=bounds) is True
+    assert is_inside_virtual_margin((0.60, -0.10), bounds=bounds) is True
+    assert is_inside_virtual_margin((0.60, 0.80), bounds=bounds) is True
+    assert is_inside_virtual_margin(right_blocked_xy, bounds=bounds) is False
+    assert is_inside_virtual_margin(zone_mouth_xy, allow_zone_entry=True, bounds=bounds) is True
+    assert bottom_edge_plan.mode != PushMode.UNREACHABLE
+    assert bottom_edge_plan.approach_pose is not None
+    assert -DEFAULT_ENABLED_OUTER_EXCURSION_M <= bottom_edge_plan.approach_pose.y_m < 0.0
+    assert left_edge_plan.mode != PushMode.UNREACHABLE
+    assert left_edge_plan.approach_pose is not None
+    assert -DEFAULT_ENABLED_OUTER_EXCURSION_M <= left_edge_plan.approach_pose.x_m < 0.0
+    assert len(detour_waypoints) == 2
+    assert detour_waypoints[0][1] > 0.70
+    assert detour_waypoints[0][1] <= 0.70 + DEFAULT_ENABLED_OUTER_EXCURSION_M

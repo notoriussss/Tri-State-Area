@@ -83,6 +83,13 @@ class WorldModel:
         """Stores the latest VirtualSensorsSnapshot tagged with local reception time."""
         self._sensors = snapshot
 
+    def latest_world_if_fresh(self, now_s: float) -> WorldSnapshot | None:
+        """Returns the latest WorldSnapshot when within camera_timeout_s, else None."""
+        if not self.is_world_fresh(now_s):
+            return None
+
+        return self._world
+
     def is_world_fresh(self, now_s: float) -> bool:
         """Returns True when a WorldSnapshot arrived within camera_timeout_s."""
         if self._world is None:

@@ -64,6 +64,7 @@ class HalGuard:
         self._last_cmd_s: float | None = None
         self._line_detected: bool = False
         self._escaping_line: bool = False
+        self._crossing_border: bool = False
         self._mode: RobotMode = RobotMode.STOPPED_WATCHDOG
         self._motors.stop()
 
@@ -73,18 +74,22 @@ class HalGuard:
         now_s: float,
         *,
         allow_line_escape: bool = False,
+        allow_border_crossing: bool = False,
     ) -> RobotStatusSnapshot:
         """Applies a local velocity command subject to black-line safety reflexes.
 
         When the bottom sensor detects black tape, normal motion is stopped
         immediately. If allow_line_escape is True and the command does not drive
         forward (vx_mps <= 0.0), the inward escape pulse is permitted while
-        still reporting STOPPED_LINE until the tape clears.
+        still reporting STOPPED_LINE until the tape clears. When
+        allow_border_crossing is True, Approach B outer-border excursions on
+        the three non-zone sides are permitted while keeping line_detected=True.
 
         Args:
             cmd: Body-frame velocity command in REP 103 units.
             now_s: Current local monotonic time in seconds.
             allow_line_escape: Permits non-forward escape motion off the border tape.
+            allow_border_crossing: Permits crossing black tape under MentalModel control.
 
         Returns:
             Updated RobotStatusSnapshot reflecting the applied safety state.
@@ -94,16 +99,28 @@ class HalGuard:
 
         if self._line_detected:
             is_valid_escape = allow_line_escape and cmd.vx_mps <= 0.0
-            self._mode = RobotMode.STOPPED_LINE
-            self._escaping_line = is_valid_escape
-            if not is_valid_escape:
-                self._motors.stop()
+            if is_valid_escape:
+                self._mode = RobotMode.STOPPED_LINE
+                self._escaping_line = True
+                self._crossing_border = False
+                self._apply_velocity(cmd)
                 return self.status(now_s)
 
-            self._apply_velocity(cmd)
+            if allow_border_crossing:
+                self._mode = RobotMode.RUN
+                self._escaping_line = False
+                self._crossing_border = True
+                self._apply_velocity(cmd)
+                return self.status(now_s)
+
+            self._mode = RobotMode.STOPPED_LINE
+            self._escaping_line = False
+            self._crossing_border = False
+            self._motors.stop()
             return self.status(now_s)
 
         self._escaping_line = False
+        self._crossing_border = False
         self._mode = RobotMode.RUN
         self._apply_velocity(cmd)
         return self.status(now_s)
@@ -122,11 +139,12 @@ class HalGuard:
 
         if is_stale:
             self._escaping_line = False
+            self._crossing_border = False
             self._mode = RobotMode.STOPPED_WATCHDOG
             self._motors.stop()
             return self.status(now_s)
 
-        if self._line_detected and not self._escaping_line:
+        if self._line_detected and not (self._escaping_line or self._crossing_border):
             self._mode = RobotMode.STOPPED_LINE
             self._motors.stop()
 
@@ -142,6 +160,7 @@ class HalGuard:
             RobotStatusSnapshot after stopping.
         """
         self._escaping_line = False
+        self._crossing_border = False
         self._motors.stop()
         if self._line_detected:
             self._mode = RobotMode.STOPPED_LINE
@@ -175,6 +194,7 @@ class HalGuard:
     def close(self) -> None:
         """Brakes motors and closes both hardware backends."""
         self._escaping_line = False
+        self._crossing_border = False
         self._motors.close()
         self._line_sensor.close()
 

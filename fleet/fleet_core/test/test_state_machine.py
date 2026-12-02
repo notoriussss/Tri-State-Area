@@ -1,9 +1,11 @@
 """Unit tests for the unified autonomous CollectorStateMachine."""
 
 import math
+from dataclasses import replace
 
 import pytest
 from fleet_core.constants import (
+    DEFAULT_ENABLED_OUTER_EXCURSION_M,
     DEFAULT_PRE_ZONE_LOWER_Y_M,
     DEFAULT_PRE_ZONE_UPPER_Y_M,
     CubeColor,
@@ -14,14 +16,19 @@ from fleet_core.constants import (
     PlannerLogEventKind,
     PlannerState,
     PlanResultKind,
+    PoseSource,
     RobotName,
     StallReason,
     VirtualSensorEvent,
 )
-from fleet_core.navigation import compute_approach_pose
+from fleet_core.navigation import (
+    NavigationConfig,
+    compute_approach_pose,
+)
 from fleet_core.state_machine import (
     CollectorStateMachine,
     CycleInputs,
+    StateMachineConfig,
     apply_obstacle_guard,
     compute_line_escape_cmd,
     default_state_machine_config,
@@ -1143,13 +1150,15 @@ def test_should_report_pose_lost_after_3s_and_resume_cleanly_when_pose_returns()
     )
     out_resumed = fsm.step(model, CycleInputs(now_s=5.2, dt_s=0.05, line_detected=False))
 
-    assert out_short.state == PlannerState.STOPPED
+    assert out_short.state == PlannerState.GO_TO_APPROACH
+    assert out_short.pose_source == PoseSource.PREDICTED
     assert short_lost is False
     assert out_long.state == PlannerState.STOPPED
     assert out_long.cmd == ZERO_VELOCITY_CMD
     assert long_lost is True
     assert lost_dur >= 3.0
     assert out_resumed.state == PlannerState.GO_TO_APPROACH
+    assert out_resumed.pose_source == PoseSource.CAMERA
     assert fsm.is_pose_lost(5.2) is False
 
 
@@ -1367,3 +1376,76 @@ def test_should_expose_cmd_raw_and_obstacle_stop_stall_reason_when_guard_blocks(
     assert out.cmd == ZERO_VELOCITY_CMD
     assert out.cmd_raw != ZERO_VELOCITY_CMD
     assert out.stall_reason == StallReason.OBSTACLE_STOP
+
+
+def test_should_navigate_outer_border_with_mental_model_and_return_to_fov() -> None:
+    base = default_state_machine_config(RobotName.FERB.value)
+    nav_cfg = NavigationConfig(outer_excursion_m=DEFAULT_ENABLED_OUTER_EXCURSION_M)
+    mission_cfg = replace(base.mission, navigation=nav_cfg)
+    cfg = StateMachineConfig(
+        mission=mission_cfg,
+        navigation=nav_cfg,
+        allow_border_crossing=True,
+    )
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(cfg)
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.55, 0.04, -0.3),
+        cubes=(CubeObservation(77, CubeColor.YELLOW, 0.60, 0.04, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    out_camera = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=True))
+
+    # Robot crosses outside FOV at y < 0; MentalModel keeps guiding it across the tape
+    model.update_world(WorldSnapshot(received_at_s=2.0, cubes=(), robots=()))
+    out_blind = fsm.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=True))
+
+    # Once blind_s >= max_blind_nav_s (2.0 s), RETURN_TO_FOV steers toward arena center
+    model.update_world(WorldSnapshot(received_at_s=3.2, cubes=(), robots=()))
+    out_return = fsm.step(model, CycleInputs(now_s=3.2, dt_s=0.05, line_detected=True))
+
+    assert out_camera.state == PlannerState.GO_TO_APPROACH
+    assert out_camera.allow_border_crossing is True
+    assert out_camera.allow_line_escape is False
+    assert out_blind.state == PlannerState.GO_TO_APPROACH
+    assert out_blind.pose_source == PoseSource.PREDICTED
+    assert out_blind.allow_border_crossing is True
+    assert out_blind.cmd != ZERO_VELOCITY_CMD
+    assert out_return.pose_source == PoseSource.PREDICTED
+    assert out_return.allow_border_crossing is True
+    assert out_return.plan.target_pose is not None
+    assert out_return.plan.target_pose.x_m == pytest.approx(1.165 / 2.0)
+    assert out_return.plan.target_pose.y_m == pytest.approx(0.70 / 2.0)
+
+
+def test_should_block_border_crossing_on_right_side_even_when_enabled() -> None:
+    base = default_state_machine_config(RobotName.FERB.value)
+    nav_cfg = NavigationConfig(outer_excursion_m=DEFAULT_ENABLED_OUTER_EXCURSION_M)
+    cfg = StateMachineConfig(
+        mission=replace(base.mission, navigation=nav_cfg),
+        navigation=nav_cfg,
+        allow_border_crossing=True,
+    )
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    fsm = CollectorStateMachine(cfg)
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(1.02, 0.35, 0.0),
+        cubes=(CubeObservation(78, CubeColor.YELLOW, 1.05, 0.35, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+
+    out_right = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=True))
+
+    assert out_right.allow_border_crossing is False
+    assert out_right.allow_line_escape is True
+    assert out_right.cmd.vx_mps <= 0.0

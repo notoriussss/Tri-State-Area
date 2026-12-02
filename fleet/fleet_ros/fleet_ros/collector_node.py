@@ -23,12 +23,18 @@ from fleet_core.constants import (
     DEFAULT_LINE_BLACK_VALUE,
     DEFAULT_LINE_CONFIRM_READS,
     DEFAULT_LINE_SENSOR_PIN,
+    DEFAULT_MAX_BLIND_NAV_S,
     DEFAULT_MAX_DUTY_RATIO,
     DEFAULT_MAX_WHEEL_SPEED_MPS,
     DEFAULT_NSLEEP_PINS,
+    DEFAULT_ODOM_SCALE_VX,
+    DEFAULT_ODOM_SCALE_VY,
+    DEFAULT_ODOM_SCALE_WZ,
+    DEFAULT_OUTER_EXCURSION_M,
     DEFAULT_PARK_UPPER_XY,
     DEFAULT_PRE_ZONE_UPPER_Y_M,
     DEFAULT_PWM_FREQUENCY_HZ,
+    DEFAULT_RETURN_TO_FOV_TIMEOUT_S,
     DEFAULT_RL_CHANNELS,
     DEFAULT_RL_INVERTED,
     DEFAULT_RL_PINS,
@@ -56,6 +62,7 @@ from fleet_core.constants import (
     PlannerLogEventKind,
     PlannerState,
     PlanResultKind,
+    PoseSource,
     RobotMode,
     RobotName,
     StallReason,
@@ -84,6 +91,7 @@ from fleet_core.manual_control import (
     ManualControlConfig,
     ManualControlState,
 )
+from fleet_core.mental_model import MentalModelConfig
 from fleet_core.mission import MissionConfig
 from fleet_core.navigation import NavigationConfig
 from fleet_core.state_machine import (
@@ -202,6 +210,9 @@ class CollectorNode(Node):
         self._last_cmd: VelocityCmd = ZERO_VELOCITY_CMD
         self._last_raw_cmd: VelocityCmd = ZERO_VELOCITY_CMD
         self._last_stall_reason: StallReason = StallReason.NONE
+        self._last_pose_source: PoseSource = PoseSource.STALE
+        self._last_crossing_logged: bool = False
+        self._outer_excursion_m: float = float(self.get_parameter("outer_excursion_m").value)
         self._start_s: float = time.monotonic()
         self._last_tick_s: float = self._start_s
         self._req_future = None
@@ -238,6 +249,12 @@ class CollectorNode(Node):
         self.declare_parameter("park_x_m", DEFAULT_PARK_UPPER_XY[0])
         self.declare_parameter("park_y_m", DEFAULT_PARK_UPPER_XY[1])
         self.declare_parameter("red_transit_radius_m", RED_TRANSIT_RADIUS_M)
+        self.declare_parameter("odom_scale_vx", DEFAULT_ODOM_SCALE_VX)
+        self.declare_parameter("odom_scale_vy", DEFAULT_ODOM_SCALE_VY)
+        self.declare_parameter("odom_scale_wz", DEFAULT_ODOM_SCALE_WZ)
+        self.declare_parameter("max_blind_nav_s", DEFAULT_MAX_BLIND_NAV_S)
+        self.declare_parameter("outer_excursion_m", DEFAULT_OUTER_EXCURSION_M)
+        self.declare_parameter("allow_border_crossing", False)
         self.declare_parameter("control_rate_hz", CONTROL_RATE_HZ)
         self.declare_parameter("plan_rate_hz", PLAN_RATE_HZ)
         self.declare_parameter("status_rate_hz", STATUS_RATE_HZ)
@@ -279,6 +296,15 @@ class CollectorNode(Node):
         """Builds StateMachineConfig from declared ROS parameters."""
         nav_cfg = NavigationConfig(
             red_transit_radius_m=float(self.get_parameter("red_transit_radius_m").value),
+            outer_excursion_m=float(self.get_parameter("outer_excursion_m").value),
+        )
+        max_blind_nav_s = float(self.get_parameter("max_blind_nav_s").value)
+        mental_cfg = MentalModelConfig(
+            robot_name=self._robot_name,
+            odom_scale_vx=float(self.get_parameter("odom_scale_vx").value),
+            odom_scale_vy=float(self.get_parameter("odom_scale_vy").value),
+            odom_scale_wz=float(self.get_parameter("odom_scale_wz").value),
+            max_blind_nav_s=max_blind_nav_s + DEFAULT_RETURN_TO_FOV_TIMEOUT_S,
         )
         mission_cfg = MissionConfig(
             robot_name=self._robot_name,
@@ -297,6 +323,8 @@ class CollectorNode(Node):
         return StateMachineConfig(
             mission=mission_cfg,
             navigation=nav_cfg,
+            mental_model=mental_cfg,
+            allow_border_crossing=bool(self.get_parameter("allow_border_crossing").value),
         )
 
     def _build_hal_guard(self) -> HalGuard:
@@ -561,11 +589,28 @@ class CollectorNode(Node):
         self._last_cmd = output.cmd
         self._last_raw_cmd = output.cmd_raw
         self._last_stall_reason = output.stall_reason
+        if output.pose_source != self._last_pose_source:
+            self._last_pose_source = output.pose_source
+            self._record_log_event(
+                PlannerLogEventKind.POSE_LOST,
+                f"pose_source={output.pose_source.value} blind_s={output.blind_s:.2f}",
+                t_s=now_s,
+            )
+        is_crossing = inputs.line_detected and output.allow_border_crossing
+        if is_crossing != self._last_crossing_logged:
+            self._last_crossing_logged = is_crossing
+            if is_crossing:
+                self._record_log_event(
+                    PlannerLogEventKind.MODE,
+                    "border_crossing=active",
+                    t_s=now_s,
+                )
         self._flush_fsm_events()
         self._hal.drive(
             output.cmd,
             now_s,
             allow_line_escape=output.allow_line_escape,
+            allow_border_crossing=output.allow_border_crossing,
         )
         self._sync_zone_protocol(
             output.want_zone,
@@ -805,16 +850,9 @@ class CollectorNode(Node):
             else "no camera"
         )
         age_text = f"{age_s:.2f} s" if age_s is not None else "none"
-        own_pose_dict = (
-            {
-                "x": round(pose.x_m, 3),
-                "y": round(pose.y_m, 3),
-                "theta_rad": round(pose.theta_rad, 3),
-                "theta_deg": round(math.degrees(pose.theta_rad), 1),
-            }
-            if pose is not None
-            else None
-        )
+        own_pose_dict = _serialize_pose(pose)
+        est_state = self._fsm.last_estimated_state
+        estimated_pose_dict = _serialize_pose(est_state.pose)
         peer_pose_dict = (
             {
                 "x": round(peer.x_m, 3),
@@ -883,6 +921,10 @@ class CollectorNode(Node):
             "camera_age_text": age_text,
             "target_cube_id": self._fsm.target_cube_id or 0,
             "own_pose": own_pose_dict,
+            "camera_pose": own_pose_dict,
+            "estimated_pose": estimated_pose_dict,
+            "pose_source": est_state.source.value,
+            "blind_s": round(est_state.blind_s, 2),
             "peer_pose": peer_pose_dict,
             "path": path_points,
             "target_pose": target_pose_dict,
@@ -910,6 +952,7 @@ class CollectorNode(Node):
                 "zone_max_x_m": ZONE_MAX_X_M,
                 "zone_min_y_m": ZONE_MIN_Y_M,
                 "zone_max_y_m": ZONE_MAX_Y_M,
+                "outer_excursion_m": self._outer_excursion_m,
             },
         }
 
@@ -987,6 +1030,19 @@ class CollectorNode(Node):
         if self._web_server is not None:
             self._web_server.close()
         self._hal.close()
+
+
+def _serialize_pose(pose: Pose2D | None) -> dict[str, float] | None:
+    """Serializes an optional Pose2D into JSON-friendly rounded fields."""
+    if pose is None:
+        return None
+
+    return {
+        "x": round(pose.x_m, 3),
+        "y": round(pose.y_m, 3),
+        "theta_rad": round(pose.theta_rad, 3),
+        "theta_deg": round(math.degrees(pose.theta_rad), 1),
+    }
 
 
 def main(args: list[str] | None = None) -> None:

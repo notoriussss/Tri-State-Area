@@ -14,6 +14,14 @@
     # D7 red-cube avoidance radius: 0.12 m (two-step variant) or 0.17 m (strict radius).
     red_transit_radius_m: 0.12
 
+    # Mental model odometry scales and Approach B outer-border excursion (0.0 until calibrated).
+    odom_scale_vx: 1.0
+    odom_scale_vy: 1.0
+    odom_scale_wz: 1.0
+    max_blind_nav_s: 2.0
+    outer_excursion_m: 0.0
+    allow_border_crossing: false
+
     # Loop rates and protocol timeouts.
     control_rate_hz: 20.0
     plan_rate_hz: 5.0
