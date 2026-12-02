@@ -45,9 +45,9 @@ from fleet_core.constants import (
     DEFAULT_OBSTACLE_STOP_TIMEOUT_S,
     DEFAULT_PRE_ZONE_TOLERANCE_M,
     DEFAULT_PUSH_CTE_GAIN_RAD_PER_M,
+    DEFAULT_PUSH_MAX_ANGULAR_RADPS,
     DEFAULT_PUSH_MAX_CROSS_TRACK_M,
     DEFAULT_PUSH_MAX_CTE_CORR_RAD,
-    DEFAULT_PUSH_MAX_ANGULAR_RADPS,
     DEFAULT_PUSH_SPEED_MPS,
     DEFAULT_RECOVER_BACKUP_M,
     DEFAULT_RETURN_TO_FOV_TIMEOUT_S,
@@ -57,6 +57,7 @@ from fleet_core.constants import (
     DEFAULT_SCOOP_MAX_LATERAL_M,
     DEFAULT_SCOOP_MIN_AHEAD_M,
     DEFAULT_STAGE_ARRIVAL_M,
+    DEFAULT_TRAFFIC_WAIT_COOLDOWN_S,
     DEFAULT_TRAFFIC_WAIT_MAX_S,
     DELIVER_REALIGN_MARGIN_M,
     LINE_ESCAPE_FALLBACK_SPEED_RATIO,
@@ -185,6 +186,7 @@ class StateMachineConfig:
     approach_max_s: float = DEFAULT_APPROACH_MAX_S
     cube_drift_replan_m: float = DEFAULT_CUBE_DRIFT_REPLAN_M
     traffic_wait_max_s: float = DEFAULT_TRAFFIC_WAIT_MAX_S
+    traffic_wait_cooldown_s: float = DEFAULT_TRAFFIC_WAIT_COOLDOWN_S
     stage_arrival_m: float = DEFAULT_STAGE_ARRIVAL_M
     pre_zone_tolerance_m: float = DEFAULT_PRE_ZONE_TOLERANCE_M
     line_escape_speed_mps: float = DEFAULT_LINE_ESCAPE_SPEED_MPS
@@ -257,8 +259,11 @@ class _MissionRuntime:
     """Mutable approach/wait timers and repeated-unreachable counters."""
 
     extract_started_s: float | None = None
-    approach_entered_s: float | None = None
+    approach_elapsed_s: float = 0.0
+    approach_last_tick_s: float | None = None
     wait_started_s: float | None = None
+    wait_cooldown_until_s: float | None = None
+    plan_cube_xy: Point2D | None = None
     unreachable_counts: dict[int, int] = field(default_factory=dict)
 
 
@@ -1097,7 +1102,11 @@ class CollectorStateMachine:
         if is_zone_critical:
             return None
 
-        if inputs.traffic_must_wait:
+        in_cooldown = (
+            self._runtime.wait_cooldown_until_s is not None
+            and inputs.now_s < self._runtime.wait_cooldown_until_s
+        )
+        if inputs.traffic_must_wait and not in_cooldown:
             if self._state != PlannerState.WAIT:
                 self._resume_state = self._state
                 self._state = PlannerState.WAIT
@@ -1105,11 +1114,18 @@ class CollectorStateMachine:
             elif self._runtime.wait_started_s is None:
                 self._runtime.wait_started_s = inputs.now_s
 
+            if self._runtime.approach_last_tick_s is not None:
+                self._runtime.approach_last_tick_s = inputs.now_s
+
             waited_s = inputs.now_s - self._runtime.wait_started_s
             if waited_s >= self._config.traffic_wait_max_s:
                 self._runtime.wait_started_s = None
+                self._runtime.wait_cooldown_until_s = (
+                    inputs.now_s + self._config.traffic_wait_cooldown_s
+                )
                 self._state = self._resume_state
                 self._push_plan = None
+                self._runtime.plan_cube_xy = None
                 self._controller.reset()
                 self._record_event(
                     PlannerLogEventKind.PLAN,
@@ -1184,7 +1200,9 @@ class CollectorStateMachine:
         self._push_plan = decision.push_plan
         self._stage_idx = 0
         self._scoop_lost_since_s = None
-        self._runtime.approach_entered_s = inputs.now_s
+        self._runtime.plan_cube_xy = self._last_cube_xy
+        self._runtime.approach_elapsed_s = 0.0
+        self._runtime.approach_last_tick_s = inputs.now_s
         self._approach_stall_since_s = None
         self._approach_stall_count = 0
         self._recover_retries = 0
@@ -1241,6 +1259,52 @@ class CollectorStateMachine:
             stall_reason=StallReason.NO_CUBE if cmd == ZERO_VELOCITY_CMD else StallReason.NONE,
         )
 
+    def _refresh_approach_progress(
+        self,
+        cube: CubeObservation,
+        *,
+        now_s: float,
+    ) -> CycleOutput | None:
+        """Tracks active approach duration (excluding WAIT) and invalidates drifted plans."""
+        if self._runtime.approach_last_tick_s is None:
+            self._runtime.approach_last_tick_s = now_s
+        else:
+            self._runtime.approach_elapsed_s += max(
+                0.0,
+                now_s - self._runtime.approach_last_tick_s,
+            )
+            self._runtime.approach_last_tick_s = now_s
+
+        if self._runtime.approach_elapsed_s >= self._config.approach_max_s:
+            self._exclude_cube(
+                cube.cube_id,
+                ExclusionReason.APPROACH_STALL,
+                now_s=now_s,
+            )
+            return self._reset_to_idle(now_s)
+
+        if self._runtime.plan_cube_xy is not None:
+            cube_shift_m = math.hypot(
+                cube.x_m - self._runtime.plan_cube_xy[0],
+                cube.y_m - self._runtime.plan_cube_xy[1],
+            )
+            if cube_shift_m > self._config.cube_drift_replan_m:
+                self._push_plan = None
+                self._stage_idx = 0
+                self._approach_stall_since_s = None
+                self._controller.reset()
+                self._runtime.plan_cube_xy = (
+                    cube.x_m,
+                    cube.y_m,
+                )
+                self._record_event(
+                    PlannerLogEventKind.PLAN,
+                    f"replan_moved cube={cube.cube_id} shift={cube_shift_m:.3f}m",
+                    now_s=now_s,
+                )
+
+        return None
+
     def _step_go_to_approach(
         self,
         own_pose: Pose2D,
@@ -1255,36 +1319,12 @@ class CollectorStateMachine:
         if cube is None or is_cube_in_delivery_zone(cube):
             return self._reset_to_idle(inputs.now_s)
 
-        if self._runtime.approach_entered_s is None:
-            self._runtime.approach_entered_s = inputs.now_s
-
-        if (inputs.now_s - self._runtime.approach_entered_s) >= self._config.approach_max_s:
-            self._exclude_cube(
-                cube.cube_id,
-                ExclusionReason.APPROACH_STALL,
-                now_s=inputs.now_s,
-            )
-            return self._reset_to_idle(inputs.now_s)
-
-        if self._last_cube_xy is not None:
-            cube_shift_m = math.hypot(
-                cube.x_m - self._last_cube_xy[0],
-                cube.y_m - self._last_cube_xy[1],
-            )
-            if cube_shift_m > self._config.cube_drift_replan_m:
-                self._push_plan = None
-                self._stage_idx = 0
-                self._approach_stall_since_s = None
-                self._controller.reset()
-                self._last_cube_xy = (
-                    cube.x_m,
-                    cube.y_m,
-                )
-                self._record_event(
-                    PlannerLogEventKind.PLAN,
-                    f"replan_moved cube={cube.cube_id} shift={cube_shift_m:.3f}m",
-                    now_s=inputs.now_s,
-                )
+        refresh_out = self._refresh_approach_progress(
+            cube,
+            now_s=inputs.now_s,
+        )
+        if refresh_out is not None:
+            return refresh_out
 
         approach_pose = self._resolve_approach_pose(
             cube,
@@ -1311,7 +1351,8 @@ class CollectorStateMachine:
         if is_aligned_with_cube:
             self._scoop_lost_since_s = None
             self._approach_stall_since_s = None
-            self._runtime.approach_entered_s = None
+            self._runtime.approach_elapsed_s = 0.0
+            self._runtime.approach_last_tick_s = None
             self._approach_stall_count = 0
             self._push_stage_start_xy = (
                 cube.x_m,
@@ -2205,7 +2246,8 @@ class CollectorStateMachine:
         self._deliver_occlusion_since_s = None
         self._scoop_lost_since_s = None
         self._runtime.extract_started_s = None
-        self._runtime.approach_entered_s = None
+        self._runtime.approach_elapsed_s = 0.0
+        self._runtime.approach_last_tick_s = None
         self._recover_start_pose = own_pose
         self._recover_retries += 1
         self._state = PlannerState.RECOVER
@@ -2227,8 +2269,11 @@ class CollectorStateMachine:
         self._deliver_occlusion_since_s = None
         self._scoop_lost_since_s = None
         self._runtime.extract_started_s = None
-        self._runtime.approach_entered_s = None
+        self._runtime.approach_elapsed_s = 0.0
+        self._runtime.approach_last_tick_s = None
         self._runtime.wait_started_s = None
+        self._runtime.wait_cooldown_until_s = None
+        self._runtime.plan_cube_xy = None
         self._approach_stall_since_s = None
         self._approach_stall_count = 0
         self._recover_start_pose = None
@@ -2324,6 +2369,10 @@ class CollectorStateMachine:
                 goal_xy,
                 red_positions,
                 config=self._config.navigation,
+            )
+            self._runtime.plan_cube_xy = (
+                cube.x_m,
+                cube.y_m,
             )
             self._stage_idx = 0
 

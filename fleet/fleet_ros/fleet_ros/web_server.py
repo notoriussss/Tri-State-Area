@@ -14,10 +14,12 @@ from urllib.parse import (
     urlsplit,
 )
 
+from fleet_core.constants import CubeReachabilityReason
+
 DEFAULT_WEB_HOST: str = "0.0.0.0"
 DEFAULT_WEB_PORT: int = 8081
 
-INDEX_HTML: str = """<!DOCTYPE html>
+_RAW_INDEX_HTML: str = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -269,8 +271,8 @@ function drawArena(s) {
   (s.cubes || []).forEach(c => {
     const cx = toX(c.x), cy = toY(c.y);
     const isBlocked = c.reachable === false
-      && c.unreachable_reason !== 'wrong_color'
-      && c.unreachable_reason !== 'red_obstacle';
+      && c.unreachable_reason !== '__WRONG_COLOR__'
+      && c.unreachable_reason !== '__RED_OBSTACLE__';
     ctx.save();
     if (isBlocked) ctx.globalAlpha = 0.45;
     ctx.fillStyle = cubeColors[c.color] || '#cbd5e1';
@@ -333,14 +335,14 @@ function renderCubesList(cubes, targetId) {
     const col = cubeColors[c.color] || '#cbd5e1';
     const star = c.id === targetId ? ' *' : '';
     let tag = '';
-    if (c.unreachable_reason === 'wrong_color') {
+    if (c.unreachable_reason === '__WRONG_COLOR__') {
       tag = '<span style="color:#64748b;margin-left:6px">other robot</span>';
-    } else if (c.unreachable_reason === 'red_obstacle') {
+    } else if (c.unreachable_reason === '__RED_OBSTACLE__') {
       tag = '<span style="color:#94a3b8;margin-left:6px">obstacle</span>';
-    } else if (c.unreachable_reason === 'in_zone') {
+    } else if (c.unreachable_reason === '__IN_ZONE__') {
       tag = '<span style="color:#4ade80;margin-left:6px">delivered</span>';
     } else if (c.reachable === false) {
-      const rsn = c.unreachable_reason && c.unreachable_reason !== 'unreachable'
+      const rsn = c.unreachable_reason && c.unreachable_reason !== '__UNREACHABLE__'
         ? ' (' + c.unreachable_reason + ')' : '';
       tag = '<span class="cube-unreachable">UNREACHABLE' + rsn + '</span>';
     }
@@ -393,6 +395,25 @@ setInterval(async () => {
 </body>
 </html>
 """
+
+INDEX_HTML: str = (
+    _RAW_INDEX_HTML.replace(
+        "__WRONG_COLOR__",
+        CubeReachabilityReason.WRONG_COLOR.value,
+    )
+    .replace(
+        "__RED_OBSTACLE__",
+        CubeReachabilityReason.RED_OBSTACLE.value,
+    )
+    .replace(
+        "__IN_ZONE__",
+        CubeReachabilityReason.IN_ZONE.value,
+    )
+    .replace(
+        "__UNREACHABLE__",
+        CubeReachabilityReason.UNREACHABLE.value,
+    )
+)
 
 
 class CollectorWebServer:

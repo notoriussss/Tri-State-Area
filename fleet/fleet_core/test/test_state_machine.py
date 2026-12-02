@@ -1753,6 +1753,8 @@ def test_should_replan_go_to_approach_when_target_cube_moves() -> None:
     assert out_initial.plan.target_pose is not None
     assert out_moved.plan.target_pose is not None
     assert out_moved.plan.target_pose != out_initial.plan.target_pose
+    events = [ev.detail for ev in fsm.drain_events()]
+    assert any(detail.startswith("replan_moved cube=70") for detail in events)
 
 
 def test_should_exclude_cube_after_go_to_approach_max_timeout() -> None:
@@ -1794,29 +1796,57 @@ def test_should_break_traffic_wait_and_replan_after_timeout() -> None:
     )
     cfg = default_state_machine_config(RobotName.FERB.value)
     fsm = CollectorStateMachine(cfg)
-    _update_scene(
-        model,
-        now_s=1.0,
-        robot_pose=Pose2D(0.20, 0.35, 0.0),
-        cubes=(CubeObservation(72, CubeColor.YELLOW, 0.60, 0.35, 0.95),),
-        robot_name=RobotName.FERB.value,
+    cube = CubeObservation(72, CubeColor.YELLOW, 0.65, 0.35, 0.95)
+    model.update_world(
+        WorldSnapshot(
+            received_at_s=1.0,
+            cubes=(cube,),
+            robots=(
+                RobotObservation(RobotName.FERB.value, 0.15, 0.35, 0.0, 0.95),
+                RobotObservation(RobotName.PHINEAS.value, 0.32, 0.35, math.pi, 0.95),
+            ),
+        )
     )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
     out_wait = fsm.step(
         model,
-        CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False, traffic_must_wait=True),
+        CycleInputs(now_s=1.1, dt_s=0.05, line_detected=False, traffic_must_wait=True),
     )
 
-    _update_scene(
-        model,
-        now_s=1.0 + cfg.traffic_wait_max_s + 0.1,
-        robot_pose=Pose2D(0.20, 0.35, 0.0),
-        cubes=(CubeObservation(72, CubeColor.YELLOW, 0.60, 0.35, 0.95),),
-        robot_name=RobotName.FERB.value,
+    t_cap = 1.1 + cfg.traffic_wait_max_s + 0.1
+    model.update_world(
+        WorldSnapshot(
+            received_at_s=t_cap,
+            cubes=(cube,),
+            robots=(
+                RobotObservation(RobotName.FERB.value, 0.15, 0.35, 0.0, 0.95),
+                RobotObservation(RobotName.PHINEAS.value, 0.32, 0.33, math.pi, 0.95),
+            ),
+        )
     )
     out_break = fsm.step(
         model,
         CycleInputs(
-            now_s=1.0 + cfg.traffic_wait_max_s + 0.1,
+            now_s=t_cap,
+            dt_s=0.05,
+            line_detected=False,
+            traffic_must_wait=True,
+        ),
+    )
+    model.update_world(
+        WorldSnapshot(
+            received_at_s=t_cap + 0.5,
+            cubes=(cube,),
+            robots=(
+                RobotObservation(RobotName.FERB.value, 0.17, 0.36, 0.0, 0.95),
+                RobotObservation(RobotName.PHINEAS.value, 0.32, 0.31, math.pi, 0.95),
+            ),
+        )
+    )
+    out_cooldown = fsm.step(
+        model,
+        CycleInputs(
+            now_s=t_cap + 0.5,
             dt_s=0.05,
             line_detected=False,
             traffic_must_wait=True,
@@ -1824,7 +1854,66 @@ def test_should_break_traffic_wait_and_replan_after_timeout() -> None:
     )
 
     assert out_wait.state == PlannerState.WAIT
-    assert out_break.state != PlannerState.WAIT
+    assert out_break.state == PlannerState.GO_TO_APPROACH
+    assert out_cooldown.state == PlannerState.GO_TO_APPROACH
+    assert out_cooldown.cmd != ZERO_VELOCITY_CMD
+
+
+def test_should_pause_approach_timeout_timer_while_in_traffic_wait() -> None:
+    model = _make_world_model(
+        robot_name=RobotName.FERB.value,
+        peer_name=RobotName.PHINEAS.value,
+    )
+    cfg = default_state_machine_config(RobotName.FERB.value)
+    fsm = CollectorStateMachine(cfg)
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=Pose2D(0.20, 0.45, 0.0),
+        cubes=(CubeObservation(76, CubeColor.YELLOW, 0.60, 0.45, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+
+    # Spend 3.0 s paused in WAIT; active approach clock must remain near 0 s.
+    for step_idx in range(1, 31):
+        t_s = 1.0 + step_idx * 0.1
+        _update_scene(
+            model,
+            now_s=t_s,
+            robot_pose=Pose2D(0.20, 0.45, 0.0),
+            cubes=(CubeObservation(76, CubeColor.YELLOW, 0.60, 0.45, 0.95),),
+            robot_name=RobotName.FERB.value,
+        )
+        fsm.step(
+            model,
+            CycleInputs(now_s=t_s, dt_s=0.1, line_detected=False, traffic_must_wait=True),
+        )
+
+    # Resume moving; at wall t = 14.0 s (> 12 s total, ~10 s active) cube is still active.
+    _update_scene(
+        model,
+        now_s=14.0,
+        robot_pose=Pose2D(0.25, 0.45, 0.0),
+        cubes=(CubeObservation(76, CubeColor.YELLOW, 0.60, 0.45, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    out_still_active = fsm.step(model, CycleInputs(now_s=14.0, dt_s=0.05, line_detected=False))
+    excluded_at_14 = dict(fsm.excluded_reasons)
+
+    _update_scene(
+        model,
+        now_s=16.5,
+        robot_pose=Pose2D(0.26, 0.45, 0.0),
+        cubes=(CubeObservation(76, CubeColor.YELLOW, 0.60, 0.45, 0.95),),
+        robot_name=RobotName.FERB.value,
+    )
+    out_expired = fsm.step(model, CycleInputs(now_s=16.5, dt_s=0.05, line_detected=False))
+
+    assert out_still_active.state == PlannerState.GO_TO_APPROACH
+    assert 76 not in excluded_at_14
+    assert out_expired.state == PlannerState.IDLE
+    assert fsm.excluded_reasons[76] == ExclusionReason.APPROACH_STALL.value
 
 
 def test_should_stop_recover_reverse_before_rear_exits_camera_fov() -> None:

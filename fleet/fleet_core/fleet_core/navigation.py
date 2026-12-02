@@ -10,7 +10,6 @@ from fleet_core.constants import (
     BORDER_SWEEP_ANGLE_STEPS,
     CAMERA_EDGE_MARGIN_M,
     CAMERA_RIGHT_EDGE_X_M,
-    CUBE_SIZE_M,
     DEFAULT_APPROACH_OFFSET_M,
     DEFAULT_BORDER_APPROACH_OFFSET_M,
     DEFAULT_BORDER_SCOOP_LATERAL_M,
@@ -34,6 +33,7 @@ from fleet_core.constants import (
     SCOOP_PIVOT_ANGLES_RAD,
     SCOOP_PIVOT_ARC_SAMPLES,
     VIRTUAL_BORDER_MARGIN_M,
+    WALL_PUSH_GUARD_MARGIN_M,
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
@@ -203,10 +203,14 @@ def _does_push_enter_wall(
     cx, cy = cube_xy
     gx, gy = stage_goal_xy
     is_outside_notch_y = not (ZONE_MIN_Y_M <= cy <= ZONE_MAX_Y_M)
-    is_push_left = cx <= CUBE_SIZE_M and gx < cx
-    is_push_bottom = cy <= CUBE_SIZE_M and gy < cy
-    is_push_top = cy >= ARENA_HEIGHT_M - CUBE_SIZE_M and gy > cy
-    is_push_right = is_outside_notch_y and cx >= ARENA_WIDTH_M - CUBE_SIZE_M and gx > cx
+    is_push_left = cx <= WALL_PUSH_GUARD_MARGIN_M and gx < cx
+    is_push_bottom = cy <= WALL_PUSH_GUARD_MARGIN_M and gy < cy
+    is_push_top = cy >= ARENA_HEIGHT_M - WALL_PUSH_GUARD_MARGIN_M and gy > cy
+    is_push_right = (
+        is_outside_notch_y
+        and cx >= ARENA_WIDTH_M - WALL_PUSH_GUARD_MARGIN_M
+        and gx > cx
+    )
     return is_push_left or is_push_bottom or is_push_top or is_push_right
 
 

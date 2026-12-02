@@ -245,6 +245,16 @@ def test_should_never_push_wall_adjacent_cube_further_into_wall() -> None:
         assert plan.waypoints[0][0] >= 0.015
 
 
+def test_should_not_push_cube_118_at_7cm_into_left_wall() -> None:
+    plan = plan_push((0.07, 0.35), (0.85, 0.31), ())
+
+    if plan.mode != PushMode.UNREACHABLE:
+        assert plan.waypoints
+        assert plan.waypoints[0][0] >= 0.07
+        assert plan.approach_pose is not None
+        assert is_rear_clear_for_camera(plan.approach_pose) is True
+
+
 def test_should_allow_outer_excursion_on_left_bottom_top_and_block_right_border() -> None:
     bounds = build_asymmetric_bounds(outer_excursion_m=DEFAULT_ENABLED_OUTER_EXCURSION_M)
     cfg = NavigationConfig(outer_excursion_m=DEFAULT_ENABLED_OUTER_EXCURSION_M)
