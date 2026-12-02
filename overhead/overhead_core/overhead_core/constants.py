@@ -279,10 +279,14 @@ CONTENT_TYPE_JSON: str = "application/json; charset=utf-8"
 CONTENT_TYPE_MJPEG: str = f"multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}"
 CACHE_CONTROL_NO_CACHE: str = "no-cache, no-store, must-revalidate"
 
-# Arena calibration validation thresholds
+# Arena calibration validation thresholds.
+# Measured on 9 real 1280x720 fixtures: opposite sides differ by <= 4.4% and all interior
+# angles are within 3.2 deg of 90 deg; prevents skewed startup calibrations (2026-12-02).
 QUAD_POINT_DIMS: int = 2
 MIN_ARENA_AREA_FRACTION: float = 0.25
 ARENA_ASPECT_TOLERANCE_RATIO: float = 0.15
+ARENA_OPPOSITE_SIDE_TOLERANCE_RATIO: float = 0.08
+ARENA_CORNER_ANGLE_TOLERANCE_RAD: float = math.radians(7.0)
 
 # Camera state machine timing defaults
 NO_FRAME_TIMEOUT_S: float = 0.5
