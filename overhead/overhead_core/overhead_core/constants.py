@@ -106,6 +106,13 @@ ROBOT_MARKER_MIN_VALUE: int = 10
 # Rejected marker-colored blobs at least this big also hide cubes; a pile of five touching red
 # cubes is about 2250 px and must stay visible.
 ROBOT_MARKER_REJECT_EXCLUDE_MIN_AREA_PX: int = 3000
+# Live 2026-12-02 (Phineas run, 2978 frames): a purple arrow cut by the bottom edge flipped heading
+# by 200 deg once its hull fell to 9861 px (still correct at 12753 px). Parked at the left border
+# the arrow touches the edge but stays intact (14134-18723 px, correct heading); markers fully
+# inside the image never drop below 14949 px. Only a marker touching the edge AND smaller than
+# ROBOT_MARKER_MIN_EDGE_AREA_PX is treated as cut off and gives no pose.
+ROBOT_MARKER_EDGE_MARGIN_PX: int = 1
+ROBOT_MARKER_MIN_EDGE_AREA_PX: int = 12000
 ROBOT_HULL_DILATION_PX: int = 25
 DEFAULT_RECTIFY_PX_PER_M: float = 500.0
 HEADING_STEP_PX: float = 20.0
@@ -300,10 +307,14 @@ ROBOT_HOLD_MIN_CONFIDENCE: float = 0.55
 
 # Temporal pose gate defaults (2026-12-01 clip: hand caused 20-55 cm, 130-180 deg jumps).
 # Rejects isolated jumps; accepts a relocated robot after 4 frames (~0.2 s at 20 Hz).
+# Robots turn at most ~0.9 rad/s, so 0.5 + 3.0 * dt rad rejects 180-200 deg heading flips.
 ROBOT_GATE_MAX_JUMP_M: float = 0.20
 ROBOT_GATE_MAX_SPEED_MPS: float = 0.40
+ROBOT_GATE_MAX_TURN_RAD: float = 0.5
+ROBOT_GATE_MAX_TURN_RATE_RADPS: float = 3.0
 ROBOT_GATE_CONFIRM_FRAMES: int = 4
 ROBOT_GATE_CONFIRM_TOLERANCE_M: float = 0.05
+ROBOT_GATE_CONFIRM_TOLERANCE_RAD: float = 0.35
 
 # Velocity estimation defaults
 VELOCITY_SMOOTHING_ALPHA: float = 0.5

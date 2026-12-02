@@ -31,8 +31,10 @@ from overhead_core.constants import (
     HEADING_STEP_PX,
     MAX_CUBE_AREA_PX,
     ROBOT_HULL_DILATION_PX,
+    ROBOT_MARKER_EDGE_MARGIN_PX,
     ROBOT_MARKER_HEIGHT_M,
     ROBOT_MARKER_MAX_AREA_PX,
+    ROBOT_MARKER_MIN_EDGE_AREA_PX,
     ROBOT_MARKER_MIN_SATURATION,
     ROBOT_MARKER_MIN_TRIANGLE_FILL,
     ROBOT_MARKER_MIN_VALUE,
@@ -389,6 +391,33 @@ def _apply_robot_pose_offset(
     return world_x, world_y, final_theta
 
 
+def _is_marker_cut_by_image_edge(
+    contour: np.ndarray,
+    *,
+    image_width_px: int,
+    image_height_px: int,
+) -> bool:
+    """Returns whether a marker touches the image edge and has lost part of its area.
+
+    A marker that only grazes the edge (a robot parked at the border) keeps its full area and its
+    heading stays correct, so it still gives a pose.
+    """
+    x_px, y_px, width_px, height_px = cv2.boundingRect(contour)
+    x_end_px = x_px + width_px
+    y_end_px = y_px + height_px
+    is_touching_edge = (
+        x_px <= ROBOT_MARKER_EDGE_MARGIN_PX
+        or y_px <= ROBOT_MARKER_EDGE_MARGIN_PX
+        or x_end_px >= image_width_px - ROBOT_MARKER_EDGE_MARGIN_PX
+        or y_end_px >= image_height_px - ROBOT_MARKER_EDGE_MARGIN_PX
+    )
+    if not is_touching_edge:
+        return False
+
+    hull_area_px = float(cv2.contourArea(cv2.convexHull(contour)))
+    return hull_area_px < ROBOT_MARKER_MIN_EDGE_AREA_PX
+
+
 def _detect_triangle_robot_poses(
     frame: np.ndarray,
     *,
@@ -421,6 +450,12 @@ def _detect_triangle_robot_poses(
             min_area_px=config.robot_min_area_px,
         )
         if best_contour is None:
+            continue
+        if _is_marker_cut_by_image_edge(
+            best_contour,
+            image_width_px=frame.shape[1],
+            image_height_px=frame.shape[0],
+        ):
             continue
 
         filtered_mask = np.zeros_like(robot_mask)

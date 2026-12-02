@@ -3,6 +3,7 @@
 import math
 
 from overhead_core.constants import (
+    ROBOT_GATE_CONFIRM_FRAMES,
     ROBOT_HOLD_S,
     RobotName,
 )
@@ -15,12 +16,14 @@ def _make_pose(
     name: str,
     x_m: float,
     y_m: float,
+    *,
+    theta_rad: float = 0.0,
 ) -> RobotPose:
     return RobotPose(
         name=name,
         x=x_m,
         y=y_m,
-        theta=0.0,
+        theta=theta_rad,
         confidence=1.0,
     )
 
@@ -117,3 +120,47 @@ def test_should_hold_last_good_pose_while_jump_candidate_is_pending() -> None:
         held_t1.poses[0].y,
         good_pose.y,
     )
+
+
+def test_should_reject_heading_flip_for_three_frames_then_accept_at_fourth() -> None:
+    gate = RobotGate()
+    initial_pose = _make_pose(RobotName.PHINEAS.value, 0.30, 0.30, theta_rad=0.0)
+    flipped_pose = _make_pose(RobotName.PHINEAS.value, 0.30, 0.30, theta_rad=math.pi)
+    dt_s = 0.05
+
+    gate.update({RobotName.PHINEAS.value: initial_pose}, now_s=0.0)
+    rejected = [
+        gate.update({RobotName.PHINEAS.value: flipped_pose}, now_s=(idx + 1) * dt_s)
+        for idx in range(ROBOT_GATE_CONFIRM_FRAMES - 1)
+    ]
+    accepted = gate.update(
+        {RobotName.PHINEAS.value: flipped_pose},
+        now_s=ROBOT_GATE_CONFIRM_FRAMES * dt_s,
+    )
+
+    assert rejected == [{} for _ in range(ROBOT_GATE_CONFIRM_FRAMES - 1)]
+    assert accepted == {RobotName.PHINEAS.value: flipped_pose}
+
+
+def test_should_accept_slow_turn_when_within_turn_rate_envelope() -> None:
+    gate = RobotGate()
+    turn_step_rad = 0.04
+    dt_s = 0.05
+    step_count = 10
+
+    results = [
+        gate.update(
+            {
+                RobotName.PHINEAS.value: _make_pose(
+                    RobotName.PHINEAS.value,
+                    0.30,
+                    0.30,
+                    theta_rad=idx * turn_step_rad,
+                ),
+            },
+            now_s=idx * dt_s,
+        )
+        for idx in range(step_count)
+    ]
+
+    assert all(RobotName.PHINEAS.value in result for result in results)
