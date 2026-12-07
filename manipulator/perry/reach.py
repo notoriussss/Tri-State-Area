@@ -15,6 +15,7 @@ from math import atan2, degrees, hypot
 import time
 
 from kinematics import angle_to_us
+from motion import JointLimits, plan_move
 
 ARM = ["hombro", "codo", "muneca"]
 
@@ -68,21 +69,90 @@ def move_via_top(m, cfg, target, precise_base=True):
     precise_base=False gira la base directo (sin compensar el juego): sirve para contenedores
     y poses fijas, donde un ida y vuelta solo sacude el cubo.
     """
-    ch = {j: cfg["joints"][j]["channel"] for j in cfg["joints"]}
     if at_rest(m, cfg):
         unfold_rest(m, cfg)
-    for j in ARM:
-        m.set_us(ch[j], cfg["travel"][j]); m.wait()
-    if "base" in target:
-        if precise_base:
-            set_base(m, cfg, target["base"])
-        else:
-            m.set_us(ch["base"], target["base"]); m.wait()
-    for j in ("giro", "codo", "muneca"):
-        if j in target:
-            m.set_us(ch[j], target[j]); m.wait()
+    move_joints(m, cfg, {j: cfg["travel"][j] for j in ARM})
+    if "base" in target and precise_base:
+        set_base(m, cfg, target["base"])
+    # With the flag on, everything that is not the precise (ordered) base approach moves together:
+    # base turning at travel height, giro and the wrist/elbow opening. hombro stays last and slow.
+    turn = {"base": target["base"]} if "base" in target and not precise_base else {}
+    turn.update({j: target[j] for j in ("giro", "codo", "muneca") if j in target})
+    move_joints(m, cfg, turn)
     if "hombro" in target:
         lower_shoulder(m, cfg, target["hombro"])
+
+
+def move_joints(m, cfg, goal):
+    """Moves independent joints to `goal` ({joint: pulse}), together when the flag is on.
+
+    With cfg["motion"]["simultaneous"] false (default) it does exactly the legacy thing: one
+    set_us + wait per joint, in the order of `goal`. With it true, one synchronized trajectory
+    from motion.plan_move is streamed so every joint arrives at the same time. Callers must
+    only pass joints whose order does not matter (never the rest unfolding, the base backlash
+    approach, the slow shoulder descent or the push).
+
+    Falls back to the sequential path if any joint reads de-energized (<= 0 us) or has no
+    limits in cfg["motion"]["joints"]: a jump from 0 us is what the legacy path avoids too.
+    """
+    ch = {j: cfg["joints"][j]["channel"] for j in goal}
+    motion = cfg.get("motion", {})
+    if goal and motion.get("simultaneous", False):
+        samples = _plan_synchronized(m, cfg, goal, ch)
+        if samples is not None:
+            _run_synchronized(m, cfg, ch, samples)
+            return
+    for j, us in goal.items():
+        m.set_us(ch[j], us); m.wait()
+
+
+def _read_start(m, ch):
+    """Current pulse per channel, or None if any reading fails or is not energized."""
+    try:
+        start = {ch[j]: m.get_us(ch[j]) for j in ch}
+    except Exception:
+        return None
+    return start if all(us is not None and us > 0 for us in start.values()) else None
+
+
+def _plan_synchronized(m, cfg, goal, ch):
+    """Plans the trajectory BEFORE any servo moves; None (with a log line) means go sequential.
+
+    Planning first means a bad config or a de-energized servo is caught while the arm is still,
+    never half way through a move.
+    """
+    motion = cfg["motion"]
+    start = _read_start(m, ch)
+    if start is None:
+        print("  [aviso] motion.simultaneous: un servo sin energia o sin lectura, voy secuencial")
+        return None
+    try:
+        limits = {ch[j]: JointLimits(**motion["joints"][j]) for j in goal}
+        return plan_move(
+            start,
+            {ch[j]: us for j, us in goal.items()},
+            limits,
+            profile=motion.get("profile", "trapezoid"),
+            servo_period_s=motion["servo_period_s"],
+        )
+    except (KeyError, TypeError, ValueError) as e:
+        print(f"  [aviso] motion.simultaneous: config invalida ({e!r}), voy secuencial")
+        return None
+
+
+def _run_synchronized(m, cfg, ch, samples):
+    # The Maestro's own speed/acceleration caps (cfg speed/acceleration) would lag behind the
+    # streamed targets and distort the profile, so they are lifted while it plays.
+    for c in ch.values():
+        m.set_speed(c, 0)
+        m.set_acceleration(c, 0)
+    try:
+        m.run_trajectory(samples)
+        m.wait()
+    finally:
+        for c in ch.values():
+            m.set_speed(c, cfg["speed"])
+            m.set_acceleration(c, cfg["acceleration"])
 
 
 def rest_pose(cfg):

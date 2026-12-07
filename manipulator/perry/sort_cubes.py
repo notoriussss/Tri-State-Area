@@ -31,7 +31,7 @@ from grasp import GraspCfg, grab_succeeded
 from maestro import Maestro
 from planner import decide, reachable, sortable
 from replay import cube_dict
-from reach import interp_reach, pulses_at, move_via_top, lower_shoulder, push, OutOfTable, ensure_parked, go_rest
+from reach import interp_reach, pulses_at, move_via_top, lower_shoulder, push, OutOfTable, ensure_parked, go_rest, move_joints
 from vision import TopCamera, save_image
 from zone_arbiter import PerryState, ZoneArbiter
 
@@ -93,8 +93,7 @@ def open_arm(cfg):
 
 
 def go_up(cfg, m):
-    for j, us in cfg["travel"].items():
-        m.set_us(cfg["joints"][j]["channel"], us); m.wait()
+    move_joints(m, cfg, cfg["travel"])
 
 
 def look(cfg, m, cam, log, tag):

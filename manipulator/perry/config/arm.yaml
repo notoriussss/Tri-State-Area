@@ -58,7 +58,7 @@ camera:
   # la cámara: solo cambian corners_px (las esquinas del azul en la imagen nueva).
   # 05-11: la base se corrió 1,8 cm hacia la zona (los cubos que dejan los carros en el borde lejano
   # quedaban fuera de alcance): a cada X se le restó 1,8. Antes: [[21.47, 7.90], [21.19, -8.40], ...].
-  corners_px: [[247.6, 126.7], [411.6, 119.4], [413.4, 220.0], [252.8, 226.9]]
+  corners_px: [[255.3, 120.9], [420.2, 116.1], [421.1, 215.9], [257.5, 219.4]]
   corners_cm: [[19.67, 7.90], [19.39, -8.40], [9.68, -8.02], [9.97, 8.13]]
   zone: {x_min: 8.2, x_max: 20.5, y_abs: 9.5}    # solo se buscan cubos aquí (el azul más un margen)
   height_cm: 70.0          # altura del lente sobre la mesa: corrige la paralaje (la cámara ve la cara
@@ -159,6 +159,25 @@ reach:
 # Pose de traslado: brazo alto (punta a ~12 cm) para girar la base sin barrer contenedores ni cubos.
 # Todo movimiento sube aquí primero, gira arriba y baja al final. Sin base ni giro: no los toca.
 travel: {hombro: 1450, codo: 1300, muneca: 2000}
+
+# Movimiento sincronizado (motion.py): las articulaciones salen y llegan juntas, con perfil de aceleración.
+# simultaneous: false = comportamiento de siempre (una articulación a la vez). Activar solo tras probar
+# en el brazo real, despacio y con la mano en el interruptor de la fuente.
+# profile: trapezoid | scurve (aceleración continua, menos sacudida)
+# TODOS los límites de abajo son PLACEHOLDERS CONSERVADORES, NO MEDIDOS: la velocidad real del S06NF
+# es desconocida (hay que medirla en el brazo, con el voltaje de la fuente ya medido). Subirlos de a poco.
+# Los 500 us/s y 1500 us/s^2 igualan el movimiento actual (speed 20 = ~500 us/s, acceleration 5 = ~1560 us/s^2
+# de la Maestro): con menos, encender simultaneous haria el brazo MAS lento que hoy.
+motion:
+  simultaneous: false
+  profile: trapezoid
+  servo_period_s: 0.02       # periodo de muestreo de la trayectoria (50 Hz)
+  joints:                    # max_us_per_s: pulso/s; max_accel_us_per_s2: pulso/s^2
+    base:   {max_us_per_s: 500, max_accel_us_per_s2: 1500}
+    hombro: {max_us_per_s: 500, max_accel_us_per_s2: 1500}
+    codo:   {max_us_per_s: 500, max_accel_us_per_s2: 1500}
+    muneca: {max_us_per_s: 500, max_accel_us_per_s2: 1500}
+    giro:   {max_us_per_s: 500, max_accel_us_per_s2: 1500}
 
 # Posiciones fijas: pulso por canal (base, hombro, codo, muneca, giro). Cajas del Control Center.
 poses:
