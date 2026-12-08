@@ -169,15 +169,15 @@ travel: {hombro: 1450, codo: 1300, muneca: 2000}
 # Los 500 us/s y 1500 us/s^2 igualan el movimiento actual (speed 20 = ~500 us/s, acceleration 5 = ~1560 us/s^2
 # de la Maestro): con menos, encender simultaneous haria el brazo MAS lento que hoy.
 motion:
-  simultaneous: false
+  simultaneous: true
   profile: trapezoid
   servo_period_s: 0.02       # periodo de muestreo de la trayectoria (50 Hz)
   joints:                    # max_us_per_s: pulso/s; max_accel_us_per_s2: pulso/s^2
-    base:   {max_us_per_s: 500, max_accel_us_per_s2: 1500}
-    hombro: {max_us_per_s: 500, max_accel_us_per_s2: 1500}
-    codo:   {max_us_per_s: 500, max_accel_us_per_s2: 1500}
-    muneca: {max_us_per_s: 500, max_accel_us_per_s2: 1500}
-    giro:   {max_us_per_s: 500, max_accel_us_per_s2: 1500}
+    base:   {max_us_per_s: 1000, max_accel_us_per_s2: 3000}
+    hombro: {max_us_per_s: 800, max_accel_us_per_s2: 2400}
+    codo:   {max_us_per_s: 800, max_accel_us_per_s2: 2400}
+    muneca: {max_us_per_s: 800, max_accel_us_per_s2: 2400}
+    giro:   {max_us_per_s: 1000, max_accel_us_per_s2: 3000}
 
 # Posiciones fijas: pulso por canal (base, hombro, codo, muneca, giro). Cajas del Control Center.
 poses:
