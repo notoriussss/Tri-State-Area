@@ -60,7 +60,15 @@ def _scurve_fraction(t_s, duration_s):
     return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
 
 
-def plan_move(start, goal, limits, *, profile=PROFILE_TRAPEZOID, servo_period_s=0.02):
+def plan_move(
+    start,
+    goal,
+    limits,
+    *,
+    profile=PROFILE_TRAPEZOID,
+    servo_period_s=0.02,
+    delays=None,
+):
     """Plans a synchronized move of several joints.
 
     Args:
@@ -69,6 +77,10 @@ def plan_move(start, goal, limits, *, profile=PROFILE_TRAPEZOID, servo_period_s=
         limits: {channel: JointLimits} speed (us/s) and acceleration (us/s^2) per channel.
         profile: "trapezoid" (default) or "scurve" (continuous acceleration).
         servo_period_s: Sampling period; the duration is rounded up to a multiple of it.
+        delays: Optional {channel: seconds} start delay (cascade). A delayed joint holds its
+            start pulse, then runs the same profile it would run without delay (shared duration
+            T), then holds its goal; the total is T + max delay, rounded up to whole periods.
+            Channels missing from the dict start at 0. None keeps the all-together behavior.
 
     Returns:
         List of (t_s, {channel: us}) samples every `servo_period_s`, starting at t = 0 with
@@ -79,26 +91,35 @@ def plan_move(start, goal, limits, *, profile=PROFILE_TRAPEZOID, servo_period_s=
         raise ValueError(f"unknown profile: {profile!r}")
     if set(start) != set(goal):
         raise ValueError("start and goal must name the same channels")
+    delays = delays or {}
+    if not set(delays) <= set(start) or any(d < 0.0 for d in delays.values()):
+        raise ValueError("delays must be >= 0 and name channels that take part")
     distance = {ch: abs(goal[ch] - start[ch]) for ch in start}
     duration_s = max(_min_time_s(distance[ch], limits[ch], profile) for ch in start)
     if duration_s <= 0.0:
         return [(0.0, dict(start))]
-    steps = ceil(duration_s / servo_period_s - PERIOD_ROUNDING_TOLERANCE)
-    duration_s = steps * servo_period_s
+    move_steps = ceil(duration_s / servo_period_s - PERIOD_ROUNDING_TOLERANCE)
+    duration_s = move_steps * servo_period_s
+    max_delay_s = max(delays.values(), default=0.0)
+    steps = ceil((duration_s + max_delay_s) / servo_period_s - PERIOD_ROUNDING_TOLERANCE)
 
     samples = []
     for k in range(steps + 1):
         t_s = k * servo_period_s
         point = {}
         for ch in start:
-            if k == steps or distance[ch] == 0.0:
+            local_s = t_s - delays.get(ch, 0.0)
+            if k == steps or distance[ch] == 0.0 or local_s >= duration_s:
                 point[ch] = goal[ch]
                 continue
+            if local_s <= 0.0 and ch in delays:
+                point[ch] = start[ch]
+                continue
             if profile == PROFILE_SCURVE:
-                fraction = _scurve_fraction(t_s, duration_s)
+                fraction = _scurve_fraction(local_s, duration_s)
             else:
                 fraction = _trapezoid_fraction(
-                    t_s, distance[ch], duration_s, limits[ch].max_accel_us_per_s2
+                    local_s, distance[ch], duration_s, limits[ch].max_accel_us_per_s2
                 )
             point[ch] = start[ch] + (goal[ch] - start[ch]) * fraction
         samples.append((t_s, point))

@@ -176,6 +176,7 @@ motion:
   simultaneous: true
   profile: trapezoid
   servo_period_s: 0.02       # periodo de muestreo de la trayectoria (50 Hz)
+  stagger_s: 0.3             # cascada: cada articulacion arranca stagger_s despues de la anterior. PLACEHOLDER, afinar en el brazo real
   joints:                    # max_us_per_s: pulso/s; max_accel_us_per_s2: pulso/s^2
     base:   {max_us_per_s: 1000, max_accel_us_per_s2: 3000}
     hombro: {max_us_per_s: 800, max_accel_us_per_s2: 2400}

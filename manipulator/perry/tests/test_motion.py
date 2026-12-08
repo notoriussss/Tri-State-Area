@@ -137,3 +137,58 @@ def test_mismatched_channels_and_unknown_profile_are_rejected():
         plan_move({0: 1000.0}, {2: 1100.0}, LIMITS)
     with pytest.raises(ValueError):
         plan_move({0: 1000.0}, {0: 1100.0}, LIMITS, profile="bogus")
+
+
+DELAYS = {0: 0.0, 2: 0.2, 4: 0.4}
+
+
+def _plan_delayed(profile, delays=DELAYS):
+    return plan_move(
+        START, GOAL, LIMITS, profile=profile, servo_period_s=PERIOD_S, delays=delays
+    )
+
+
+@pytest.mark.parametrize("profile", ["trapezoid", "scurve"])
+def test_zero_delays_equal_the_plain_plan(profile):
+    zero = {ch: 0.0 for ch in START}
+    assert _plan_delayed(profile, zero) == _plan(profile)
+    assert _plan_delayed(profile, None) == _plan(profile)
+
+
+@pytest.mark.parametrize("profile", ["trapezoid", "scurve"])
+def test_delayed_plan_adds_the_largest_delay_and_ends_on_goal(profile):
+    plain, delayed = _plan(profile), _plan_delayed(profile)
+    assert isclose(delayed[-1][0], plain[-1][0] + max(DELAYS.values()), abs_tol=PERIOD_S)
+    assert delayed[-1][1] == GOAL
+    assert delayed[0][1] == START
+    # A delayed joint holds its start until its delay has elapsed.
+    for t_s, point in delayed:
+        for ch, delay_s in DELAYS.items():
+            if t_s <= delay_s:
+                assert point[ch] == START[ch]
+
+
+def test_cascade_keeps_the_priority_order_of_progress():
+    start = {ch: 1000.0 for ch in START}
+    goal = {ch: 1600.0 for ch in START}
+    limits = {ch: JointLimits(400.0, 2000.0) for ch in START}
+    samples = plan_move(start, goal, limits, servo_period_s=PERIOD_S, delays=DELAYS)
+    for _, point in samples:
+        progress = [(point[ch] - start[ch]) / 600.0 for ch in (0, 2, 4)]
+        assert progress[0] >= progress[1] >= progress[2]
+
+
+@pytest.mark.parametrize("profile", ["trapezoid", "scurve"])
+def test_delayed_joints_still_respect_their_limits(profile):
+    samples = _plan_delayed(profile)
+    for ch, lim in LIMITS.items():
+        assert max(abs(v) for v in _velocities(samples, ch)) <= lim.max_us_per_s + EPS
+        slack = 1.05 if profile == "scurve" else 1.0
+        assert max(abs(a) for a in _accels(samples, ch)) <= lim.max_accel_us_per_s2 * 2 * slack
+
+
+def test_negative_or_unknown_delays_are_rejected():
+    with pytest.raises(ValueError):
+        _plan_delayed("trapezoid", {0: -0.1})
+    with pytest.raises(ValueError):
+        _plan_delayed("trapezoid", {9: 0.1})

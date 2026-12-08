@@ -7,7 +7,7 @@ import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from reach import move_joints, move_via_top, rest_pose  # noqa: E402
+from reach import go_rest, move_joints, move_via_top, rest_pose, unfold_rest  # noqa: E402
 from sort_cubes import go_up  # noqa: E402
 
 
@@ -158,31 +158,85 @@ def test_flag_on_non_precise_via_top_turns_everything_in_one_trajectory(cfg_sync
     )
 
 
-def test_flag_on_precise_base_approach_stays_ordered(cfg_sync):
+def test_flag_on_precise_base_approach_merges_undershoot_with_the_turn(cfg_sync):
     cfg = cfg_sync
     m = _elsewhere(cfg)
     base_ch = _ch(cfg, "base")
     backlash = cfg["joints"]["base"]["backlash_us"]
     move_via_top(m, cfg, {"base": 1700, "giro": 1300, "codo": 1500}, precise_base=True)
-    # The base is NOT part of any trajectory: it arrives from below with plain ordered set_us.
-    assert all(base_ch not in samples[-1][1] for samples in m.trajectories())
-    assert m.set_us_calls() == [(base_ch, 1700 - backlash), (base_ch, 1700)]
-    kinds = m.kinds()
-    first_set, last_set = kinds.index("set_us"), len(kinds) - 1 - kinds[::-1].index("set_us")
-    travel_leg, turn_leg = m.trajectories()
-    assert set(turn_leg[-1][1]) == {_ch(cfg, "giro"), _ch(cfg, "codo")}
-    # order: travel trajectory -> base from below -> base -> giro/codo trajectory
-    traj_idx = [i for i, k in enumerate(kinds) if k == "trajectory"]
-    assert traj_idx[0] < first_set < last_set < traj_idx[1]
+    travel_leg, merged_leg, final_leg = m.trajectories()
+    # The undershoot shares one trajectory with giro and codo...
+    assert merged_leg[-1][1] == {base_ch: 1700 - backlash, _ch(cfg, "giro"): 1300,
+                                 _ch(cfg, "codo"): 1500}
+    # ...and the base still arrives from below: its own last move goes forward to the target.
+    assert final_leg[-1][1] == {base_ch: 1700}
+    assert 1700 - backlash < 1700
+    assert m.set_us_calls() == []
 
 
-def test_flag_on_rest_unfolding_order_is_kept(cfg_sync):
+def test_flag_off_precise_base_approach_is_the_legacy_sequence(cfg):
+    m = _elsewhere(cfg)
+    base_ch = _ch(cfg, "base")
+    backlash = cfg["joints"]["base"]["backlash_us"]
+    move_via_top(m, cfg, {"base": 1700, "giro": 1300}, precise_base=True)
+    assert m.set_us_calls()[3:] == [
+        (base_ch, 1700 - backlash),
+        (base_ch, 1700),
+        (_ch(cfg, "giro"), 1300),
+    ]
+
+
+def test_flag_on_rest_unfolding_is_a_cascade_in_the_same_order(cfg_sync):
     cfg = cfg_sync
     m = _arm_at(cfg, rest_pose(cfg))
-    move_via_top(m, cfg, {"base": 1800}, precise_base=False)
-    unfold = [(_ch(cfg, j), cfg["travel"][j]) for j in ("muneca", "codo", "hombro")]
-    assert m.set_us_calls()[:3] == unfold
-    assert m.kinds().index("set_us") < m.kinds().index("trajectory")
+    unfold_rest(m, cfg)
+    assert m.set_us_calls() == []
+    (samples,) = m.trajectories()
+    assert samples[-1][1] == {_ch(cfg, j): cfg["travel"][j] for j in ("muneca", "codo", "hombro")}
+    first_move = {}
+    for t_s, point in samples:
+        for ch, us in point.items():
+            if ch not in first_move and us != samples[0][1][ch]:
+                first_move[ch] = t_s
+    order = [_ch(cfg, j) for j in ("muneca", "codo", "hombro")]
+    assert [first_move[ch] for ch in order] == sorted(first_move[ch] for ch in order)
+    assert first_move[order[0]] < first_move[order[2]]
+
+
+def test_flag_on_go_rest_folds_in_one_cascade_ending_at_rest(cfg_sync):
+    cfg = cfg_sync
+    positions = {_ch(cfg, j): us for j, us in cfg["travel"].items()}
+    positions[_ch(cfg, "base")] = cfg["poses"]["vista"]["base"]
+    positions[_ch(cfg, "giro")] = 1300
+    m = EventMaestro(positions)
+    go_rest(m, cfg)
+    rest = rest_pose(cfg)
+    fold = m.trajectories()[-1]
+    assert fold[-1][1] == {_ch(cfg, j): rest[j] for j in ("hombro", "codo", "muneca", "giro")}
+    assert m.set_us_calls() == []
+
+
+def test_cascade_falls_back_to_the_legacy_order_when_not_energized(cfg_sync):
+    cfg = cfg_sync
+    m = _arm_at(cfg, {"hombro": 0, "codo": 1100, "muneca": 2200})
+    unfold_rest(m, cfg)
+    assert "trajectory" not in m.kinds()
+    assert m.set_us_calls() == [(_ch(cfg, j), cfg["travel"][j]) for j in ("muneca", "codo", "hombro")]
+
+
+def test_cascade_falls_back_when_limits_are_missing(cfg_sync):
+    cfg = cfg_sync
+    del cfg["motion"]["joints"]["hombro"]
+    m = _arm_at(cfg, rest_pose(cfg))
+    unfold_rest(m, cfg)
+    assert "trajectory" not in m.kinds()
+    assert len(m.set_us_calls()) == 3
+
+
+def test_flag_off_cascade_is_ignored(cfg):
+    m = _arm_at(cfg, rest_pose(cfg))
+    move_joints(m, cfg, {"muneca": 2000, "codo": 1300}, cascade_s=0.5)
+    assert m.set_us_calls() == [(_ch(cfg, "muneca"), 2000), (_ch(cfg, "codo"), 1300)]
 
 
 def test_flag_on_falls_back_to_sequential_when_a_joint_is_not_energized(cfg_sync):
