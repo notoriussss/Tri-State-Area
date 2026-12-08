@@ -40,8 +40,9 @@ joints:
 # se cierra (1700 = cierre firme). Con 750 abría 2,4 cm: sobre un cubo de 1,9 quedaban 2,5 mm por lado
 # y un dedo caía sobre la cara de arriba. closed: 2000 (Cristian, 05-11); si zumba al llevar el cubo, 1700.
 # push_closed: para EMPUJAR, puntas juntas (~2 mm entre ellas, medido 28-10 sin zumbido)
-gripper: {channel: 10, open: 1300, closed: 2450, push_closed: 2350, min: 500, max: 2500}   # open 1000 = 3,2 cm (05-11)
+gripper: {channel: 10, open: 1400, closed: 2450, push_closed: 2350, min: 500, max: 2500}   # open 1000 = 3,2 cm (05-11)
 # 24-11: open 1000 midió 2,5 cm y 1100-1350 ~3-3,5 cm: se subió a 1300.
+# 08-12: 1300 no abría del todo (a 1350 y 1400 abre más, medido a mano): open 1400.
 # 24-11: closed 2000 dejaba 2,7 cm entre las puntas (cubo de 1,9 cm: no lo apretaba); 2200 = 2,1 cm; 2350 = 1,6 cm.
 # Con closed 2450 el amarillo se agarra (más fuerza de agarre); el tiempo de espera al cerrar no era la causa.
 
@@ -143,6 +144,8 @@ sort:
 reach:
   max_r: 19.5     # LÍMITE DURO (cm): más lejos el hombro no aguanta el brazo estirado y se desploma
                   # (27-10, con el resorte). Coincide con la franja de entrega 12–19,5 cm.
+  # 08-12: medido con la camara lateral (DroidCam), la pinza cae corta a partir de ~14 cm: [r pedido, cm extra]
+  r_correction_cm: [[12.0, 0.0], [14.44, 0.5], [18.0, 0.75]]
   approach_shoulder_us: 100   # para acercarse: el hombro va hacia atrás esto (la punta sube unos cm)
   grip_shoulder_offset_us: -30  # 27-10: con el resorte nuevo el brazo queda más alto; se baja el hombro esto al agarrar
   rows:
@@ -176,6 +179,8 @@ motion:
   simultaneous: true
   profile: trapezoid
   servo_period_s: 0.02       # periodo de muestreo de la trayectoria (50 Hz)
+  min_step_us: 4.0           # zona muerta del servo: no se emite un objetivo nuevo hasta que cambie esto. PLACEHOLDER, medir
+  settle_s: 0.3              # pausa tras cada trayectoria: la Maestro (velocidad 0) dice 'llego' antes que el servo. PLACEHOLDER
   stagger_s: 0.3             # cascada: cada articulacion arranca stagger_s despues de la anterior. PLACEHOLDER, afinar en el brazo real
   joints:                    # max_us_per_s: pulso/s; max_accel_us_per_s2: pulso/s^2
     base:   {max_us_per_s: 1000, max_accel_us_per_s2: 3000}

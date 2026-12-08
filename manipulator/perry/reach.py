@@ -15,7 +15,7 @@ from math import atan2, degrees, hypot
 import time
 
 from kinematics import angle_to_us
-from motion import JointLimits, plan_move
+from motion import JointLimits, drop_subresolution_steps, plan_move
 
 ARM = ["hombro", "codo", "muneca"]
 
@@ -24,12 +24,31 @@ class OutOfTable(ValueError):
     pass
 
 
+def reach_correction_cm(cfg, r):
+    """Extra distance (cm) to ask the taught table for at `r`, from reach.r_correction_cm.
+
+    why: measured with a side camera (08-12), the gripper lands short of the requested r after the
+    support spring change. The list is [[r_cm, correction_cm], ...] sorted by r; it is linearly
+    interpolated and constant beyond its ends. Empty or missing means no correction.
+    """
+    points = sorted(cfg["reach"].get("r_correction_cm", []))
+    if not points:
+        return 0.0
+    if r <= points[0][0]:
+        return points[0][1]
+    for (r0, c0), (r1, c1) in zip(points, points[1:]):
+        if r <= r1:
+            return c0 + (c1 - c0) * (r - r0) / (r1 - r0)
+    return points[-1][1]
+
+
 def interp_reach(cfg, r, level="grip"):
     """Pulsos de hombro, codo y muñeca para la distancia r (cm), interpolando la tabla."""
     rows = sorted(cfg["reach"]["rows"], key=lambda row: row["r"])
     r_max = min(rows[-1]["r"], cfg["reach"].get("max_r", rows[-1]["r"]))
     if not rows[0]["r"] <= r <= r_max:
         raise OutOfTable(f"r = {r:.1f} cm fuera de alcance [{rows[0]['r']}, {r_max}]")
+    r = min(max(r + reach_correction_cm(cfg, r), rows[0]["r"]), rows[-1]["r"])
     for lo, hi in zip(rows, rows[1:]):
         if lo["r"] <= r <= hi["r"]:
             t = (r - lo["r"]) / (hi["r"] - lo["r"]) if hi["r"] > lo["r"] else 0.0
@@ -140,7 +159,7 @@ def _plan_synchronized(m, cfg, goal, ch, cascade_s=0.0):
         return None
     try:
         limits = {ch[j]: JointLimits(**motion["joints"][j]) for j in goal}
-        return plan_move(
+        samples = plan_move(
             start,
             {ch[j]: us for j, us in goal.items()},
             limits,
@@ -148,6 +167,7 @@ def _plan_synchronized(m, cfg, goal, ch, cascade_s=0.0):
             servo_period_s=motion["servo_period_s"],
             delays={ch[j]: i * cascade_s for i, j in enumerate(goal)} if cascade_s > 0 else None,
         )
+        return drop_subresolution_steps(samples, motion.get("min_step_us", 0.0))
     except (KeyError, TypeError, ValueError) as e:
         print(f"  [aviso] motion.simultaneous: config invalida ({e!r}), voy secuencial")
         return None
@@ -162,6 +182,10 @@ def _run_synchronized(m, cfg, ch, samples):
     try:
         m.run_trajectory(samples)
         m.wait()
+        # why: with speed 0 the Maestro reports "arrived" as soon as the last target is sent, but the
+        # real servos still need a moment; the next step (lowering, closing the gripper) must not
+        # start while the arm is still settling.
+        time.sleep(cfg["motion"].get("settle_s", 0.0))
     finally:
         for c in ch.values():
             m.set_speed(c, cfg["speed"])

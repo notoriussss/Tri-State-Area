@@ -192,3 +192,17 @@ def test_negative_or_unknown_delays_are_rejected():
         _plan_delayed("trapezoid", {0: -0.1})
     with pytest.raises(ValueError):
         _plan_delayed("trapezoid", {9: 0.1})
+
+
+def test_drop_subresolution_steps_holds_small_changes_and_ends_exact():
+    from motion import drop_subresolution_steps
+
+    samples = [(k * 0.02, {2: 1500.0 + 0.9 * k, 4: 1700.0}) for k in range(21)]
+    samples[-1] = (0.4, {2: 1518.9, 4: 1700.0})
+    out = drop_subresolution_steps(samples, min_step_us=4.0)
+    assert [t for t, _ in out] == [t for t, _ in samples]
+    channel_2 = [p[2] for _, p in out]
+    jumps = [round(b - a, 6) for a, b in zip(channel_2, channel_2[1:]) if b != a]
+    assert all(j >= 4.0 for j in jumps[:-1])  # every step is at least the dead band
+    assert out[-1][1] == {2: 1518.9, 4: 1700.0}  # the goal stays exact
+    assert drop_subresolution_steps(samples, 0.0) is samples  # disabled = untouched

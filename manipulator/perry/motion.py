@@ -124,3 +124,35 @@ def plan_move(
             point[ch] = start[ch] + (goal[ch] - start[ch]) * fraction
         samples.append((t_s, point))
     return samples
+
+
+def drop_subresolution_steps(samples, min_step_us):
+    """Keeps a channel's target unchanged until it has moved at least `min_step_us`.
+
+    why: a servo ignores a pulse change smaller than its dead band and then jumps when the next
+    steps add up. Holding the target until the change is worth `min_step_us` makes every step the
+    same size instead. The last sample is always the exact goal.
+
+    Args:
+        samples: Output of plan_move, a list of (t_s, {channel: us}).
+        min_step_us: Smallest change worth sending; 0 or less returns `samples` unchanged.
+
+    Returns:
+        New list of samples with the same times.
+    """
+    if min_step_us <= 0 or len(samples) < 2:
+        return samples
+    sent = dict(samples[0][1])
+    out = [samples[0]]
+    last_index = len(samples) - 1
+    for index, (t_s, point) in enumerate(samples[1:], start=1):
+        if index == last_index:
+            out.append((t_s, dict(point)))
+            continue
+        row = {}
+        for channel, us in point.items():
+            if abs(us - sent[channel]) >= min_step_us:
+                sent[channel] = us
+            row[channel] = sent[channel]
+        out.append((t_s, row))
+    return out

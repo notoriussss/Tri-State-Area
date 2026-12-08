@@ -117,7 +117,7 @@ def pick(cfg, m, cube, grasp_dir, check):
     m.set_us(g["channel"], g["open"]); m.wait(); check()
     move_via_top(m, cfg, high); check()            # por arriba, base precisa, pinza girada
     lower_shoulder(m, cfg, low["hombro"])           # baja lento
-    m.set_us(g["channel"], g["closed"]); m.wait(); time.sleep(0.3)
+    m.set_us(g["channel"], g["closed"]); m.wait(); time.sleep(g.get("close_settle_s", 0.3))
     go_up(cfg, m)                                   # sube en vertical primero con el hombro
 
 
