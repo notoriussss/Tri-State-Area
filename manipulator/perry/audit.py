@@ -19,6 +19,8 @@ import unicodedata
 from math import hypot, cos, sin, radians, degrees, atan2
 from pathlib import Path
 
+from dataclasses import replace
+
 import cv2
 import numpy as np
 import yaml
@@ -71,6 +73,9 @@ def draw_plan(img, cam, cfg, cubes, decision=None):
     clean = getattr(cam, "last_frame", None)
     out = cv2.resize(clean if clean is not None else img, None, fx=d.s, fy=d.s)
     decision = decision or decide(cfg, cubes)
+    if decision.kind == "grab_pair":
+        # why: the drawing only knows grab/push/none; a pair is drawn as a grab centered on the pair
+        decision = replace(decision, kind="grab")
 
     # zona, alcance y punto bajo la cámara
     d.poly(out, cfg["camera"]["corners_cm"], WHITE, 1)

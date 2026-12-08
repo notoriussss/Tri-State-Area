@@ -27,7 +27,9 @@ from pathlib import Path
 import yaml
 
 from audit import draw_plan
-from grasp import GraspCfg, grab_succeeded
+from dataclasses import replace
+
+from grasp import GraspCfg, grab_succeeded, pair_members_gone
 from maestro import Maestro
 from planner import decide, reachable, sortable
 from replay import cube_dict
@@ -201,6 +203,7 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
             raise Cancelled()
 
     ignored, tries, done, pushes, fails_in_a_row = [], {}, 0, 0, 0
+    skip_pairs = []       # centers of pairs whose joint grasp failed too often
     was_cancelled = False
     yielded = False       # Perry soltó la zona antes de terminar para que entre un carro
     last_cubes = []
@@ -230,12 +233,17 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
             if others and not warned_others:
                 warned_others = True
                 log(f"[AVISO] Hay cubos sin caja en la zona ({', '.join(others)}): los saca al descarte (primero los que tapan un objetivo).")
-            dec = decide(cfg, cubes, ignored, to, colors)
-            log.image(f"plan{cycle}", draw_plan(img, cam, cfg, cubes, dec))   # para auditar
+            dec = decide(cfg, cubes, ignored, to, colors, skip_pairs)
+            # why: draw_plan only knows grab/push/none; a pair is drawn as a grab centered on the pair
+            log.image(f"plan{cycle}", draw_plan(img, cam, cfg, cubes,
+                                                replace(dec, kind="grab") if dec.kind == "grab_pair" else dec))
             rec = {"cycle": cycle, "event": "decision", "kind": dec.kind, "to": to, "message": dec.message,
                    "cubes": [cube_dict(c) for c in cubes]}
             if dec.kind == "grab":
                 rec.update(target=cube_dict(dec.cube), grasp_dir=round(dec.grasp_dir, 1))
+            elif dec.kind == "grab_pair":
+                rec.update(target=cube_dict(dec.cube), grasp_dir=round(dec.grasp_dir, 1),
+                           members=[cube_dict(k) for k in dec.cube.members])
             elif dec.kind == "push":
                 rec.update(target=cube_dict(dec.cube), push_start=[round(v, 2) for v in dec.plan.start],
                            push_end=[round(v, 2) for v in dec.plan.end])
@@ -268,13 +276,20 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
                 continue
             c, grasp_dir = dec.cube, dec.grasp_dir
             container = dec.box or to or cfg["containers"][c.color]
-            log(f"Ciclo {cycle}: cubo {c.color} en ({c.x:.1f}, {c.y:.1f}) girado {c.angle:+.0f}°, "
-                f"cierro a {grasp_dir % 180:.0f}° -> {container}")
+            is_pair = dec.kind == "grab_pair"
+            what = f"par de cubos {c.color}" if is_pair else f"cubo {c.color}"
+            if is_pair:
+                plural = c.color + ("es" if c.color[-1] not in "aeiou" else "s")
+                log(f"Ciclo {cycle}: PAR de cubos {plural} en ({c.x:.1f}, {c.y:.1f}), "
+                    f"cierro a {grasp_dir % 180:.0f}° -> {container}")
+            else:
+                log(f"Ciclo {cycle}: cubo {c.color} en ({c.x:.1f}, {c.y:.1f}) girado {c.angle:+.0f}°, "
+                    f"cierro a {grasp_dir % 180:.0f}° -> {container}")
             if not run:
                 log("Modo prueba: no se mueve nada."); break
             if approve and not approved_same(cubes):
                 continue
-            say(f"Ciclo {cycle}: agarrando cubo {c.color} en ({c.x:.1f}, {c.y:.1f})")
+            say(f"Ciclo {cycle}: agarrando {what} en ({c.x:.1f}, {c.y:.1f})")
             if arbiter:
                 arbiter.set_state(PerryState.PICKING, carrying=False)
             try:
@@ -283,7 +298,7 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
                 log(f"No se puede llegar: {e}. Lo ignoro."); ignored.append((c.x, c.y)); continue
             # directo a la caja (antes se estacionaba para verificar: viaje de más sobre la caja verde)
             check()
-            say(f"Ciclo {cycle}: llevando el cubo {c.color} a {container}")
+            say(f"Ciclo {cycle}: llevando el {what} a {container}")
             if arbiter:
                 arbiter.set_state(PerryState.DROPPING, carrying=True)
             drop(cfg, m, container)
@@ -292,9 +307,16 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
             # verificar CONTANDO con la cámara: el agarre salió si hay un cubo menos de ese color
             say(f"Ciclo {cycle}: verificando el agarre")
             after, _ = look(cfg, m, cam, log, f"verificacion{cycle}")
-            ok = grab_succeeded(cubes, after, c)
+            if is_pair:
+                delivered = pair_members_gone(cubes, after, c, s["same_cube_cm"])
+            else:
+                delivered = 1 if grab_succeeded(cubes, after, c) else 0
+            ok = delivered > 0
             last_cubes = after  # los cubos que quedan en la mesa
-            log.record({"cycle": cycle, "event": "result", "ok": ok, "after": [cube_dict(d) for d in after]})
+            log.record({"cycle": cycle, "event": "result", "ok": ok, "after": [cube_dict(d) for d in after],
+                        **({"delivered": delivered} if is_pair else {})})
+            if is_pair and delivered == 1:
+                log("Del par solo salió 1 cubo: cuento 1 y vuelvo a planificar con lo que quedó.")
             if not ok:
                 # el mismo cubo = el intento anterior más cercano (un agarre fallido lo corre unos mm)
                 key = next((k for k in tries if hypot(k[0] - c.x, k[1] - c.y) < 2 * s["same_cube_cm"]), (c.x, c.y))
@@ -304,7 +326,11 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
                 log(f"El agarre falló (intento {tries[key]}): sigue habiendo "
                     f"{sum(d.color == c.color for d in after)} cubo(s) {c.color}{where}.")
                 if tries[key] > s["retries"]:
-                    log("Lo doy por perdido."); ignored.append((c.x, c.y))
+                    if is_pair:
+                        # why: the cubes stay candidates one by one; only the pair grasp is given up
+                        log("Doy el agarre en par por perdido: sigo cubo por cubo."); skip_pairs.append((c.x, c.y))
+                    else:
+                        log("Lo doy por perdido."); ignored.append((c.x, c.y))
                 fails_in_a_row += 1
                 if fails_in_a_row >= s["max_fails_in_a_row"]:
                     log(f"{fails_in_a_row} agarres fallados SEGUIDOS: POSIBLE DESAJUSTE (un golpe puede correr un "
@@ -316,10 +342,10 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
             if container == "descarte":
                 log(f"Cubo {c.color} descartado (fuera de la zona). Clasificados: {done}.")
             else:
-                done += 1
+                done += delivered
                 if arbiter:
-                    arbiter.increment_sorted()
-                log(f"Cubo {c.color} soltado en {container}. Llevo {done}.")
+                    arbiter.increment_sorted(delivered)
+                log(f"{'Par de cubos' if is_pair else 'Cubo'} {c.color} soltado en {container}. Llevo {done}.")
             if arbiter:
                 left = count_waiting(cfg, after, to, colors)
                 arbiter.set_zone_cubes(left)

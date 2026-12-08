@@ -6,7 +6,8 @@ muestra exactamente la misma decisión que tomaría el brazo.
 from dataclasses import dataclass, field, replace
 from math import hypot
 
-from grasp import GraspCfg, axis_clearance, blocked_behind, choose_grasp, closing_dirs, plan_push
+from grasp import (GraspCfg, axis_clearance, blocked_behind, choose_grasp, closing_dirs, find_pairs,
+                   pair_axis_is_free, plan_push)
 
 
 def reachable(cfg, c):
@@ -37,8 +38,8 @@ def direction_words(dx, dy):
 
 @dataclass
 class Decision:
-    kind: str                       # "grab", "push" o "none"
-    cube: object = None             # cubo a agarrar (grab) o a empujar (push)
+    kind: str                       # "grab", "grab_pair", "push" o "none"
+    cube: object = None             # cubo a agarrar (grab), grasp.Pair (grab_pair) o cubo a empujar (push)
     grasp_dir: float = None         # dirección de cierre de los dedos (grab)
     plan: object = None             # PushPlan (push)
     unreachable: list = field(default_factory=list)   # cubos fuera de alcance vistos ahora
@@ -46,8 +47,10 @@ class Decision:
     box: str = None                 # adónde va el cubo agarrado: una caja o "descarte"
 
 
-def decide(cfg, cubes, ignored=(), to=None, colors=None):
+def decide(cfg, cubes, ignored=(), to=None, colors=None, skip_pairs=()):
     """Decide la próxima acción. ignored: posiciones (x, y) que ya no se intentan.
+    skip_pairs: centros (x, y) de pares que fallaron: no se reintentan de a dos, pero cada cubo sigue
+    disponible como cubo suelto.
     colors: si se da, solo se agarran (o empujan) cubos de esos colores; los demás quedan como obstáculos."""
     s, g = cfg["sort"], GraspCfg(**cfg["grasp"])
 
@@ -97,6 +100,17 @@ def decide(cfg, cubes, ignored=(), to=None, colors=None):
                 return pushed
         which = f" de color {' o '.join(colors)}" if colors else ""
         return Decision("none", unreachable=unreachable, message=f"No quedan cubos{which} alcanzables.")
+    if g.pair_enabled:
+        for pair in find_pairs(cubes, g):
+            members = pair.members
+            if any(hypot(pair.x - x, pair.y - y) <= s["same_cube_cm"] for x, y in skip_pairs):
+                continue
+            rest = [k for k in cubes if not any(k is m for m in members)]
+            if pair_axis_is_free(pair, rest, g, can_try):
+                box = to or cfg["containers"][pair.color]
+                return Decision("grab_pair", pair, pair.direction, unreachable=unreachable, box=box,
+                                message=f"AGARRAR el PAR de cubos {pair.color} en ({pair.x:.1f}, {pair.y:.1f})"
+                                        f" y llevarlos a la caja {box}")
     choice = choose_grasp(cubes, g, can_try)
     if choice:
         c, d = choice

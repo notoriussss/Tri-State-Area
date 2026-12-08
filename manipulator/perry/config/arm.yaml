@@ -111,6 +111,10 @@ grasp:
                        # de costado, ninguno. A 12,6 cm en línea sí agarró (05-11)
   push_far_tol: 0.3    # 06-11: un cubo ya fuera de alcance puede quedar hasta 3 mm más lejos al empujar (siempre en
                        # la zona). Con 0, 2 mm de diferencia (ruido de cámara) hacían decir «nada que hacer»
+  pair_enabled: true     # 08-12: two touching same-color cubes are picked in ONE grasp (see grasp.find_pairs)
+  pair_dist_max_cm: 2.05 # max center distance of a pair: cube side 1.9 + camera noise
+  pair_radial_min_deg: 25.0  # 08-12: minimo angulo con la linea del brazo para cerrar sobre un par (un cubo suelto sigue en 30); a mano funciono con 29,3
+  pair_angle_tol_deg: 8.0  # max disagreement of the face angles and of the line of centers (flush, not staggered)
   push_dir_step: 30   # empujar también en cualquier dirección (cada 30°), no solo perpendicular a las caras
 push_lift_us: 20       # al empujar, la pinza va este tanto (hombro) más alta que al agarrar
 push_step_cm: 0.5      # el empuje avanza de a estos cm
