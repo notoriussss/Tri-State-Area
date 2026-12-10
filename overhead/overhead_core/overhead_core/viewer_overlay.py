@@ -9,12 +9,14 @@ import numpy as np
 
 from overhead_core.constants import (
     ARENA_HEIGHT_M,
+    CAM_HEIGHT_M,
     COLLISION_LEVEL_COLOR_BGR,
     COLLISION_SLOW_DIST_M,
     COLLISION_STOP_DIST_M,
     COLOR_BGR_GRAY,
     COLOR_BGR_RED,
     COLOR_BGR_ZONE_OUTLINE,
+    DEFAULT_CAMERA_CENTER_WORLD,
     DEFAULT_RECTIFY_PX_PER_M,
     DEFAULT_ZONE_RECT,
     FONT_SCALE_LABEL,
@@ -26,6 +28,7 @@ from overhead_core.constants import (
     RADAR_SPOKE_MAX_LEN_PX,
     RADAR_SPOKE_THICKNESS_PX,
     RECTIFY_MARGIN_M,
+    ROBOT_MARKER_HEIGHT_M,
     ROBOT_SAFETY_RING_THICKNESS_PX,
     SAFETY_CIRCLE_ALPHA,
     SAFETY_CIRCLE_GRAY_THICKNESS_PX,
@@ -37,6 +40,7 @@ from overhead_core.constants import (
     ObstacleKind,
 )
 from overhead_core.obstacles import robot_footprint_circles
+from overhead_core.parallax import project_to_height
 from overhead_core.types import (
     CollisionAssessment,
     Obstacle,
@@ -54,6 +58,9 @@ class SafetyOverlayConfig:
     margin_m: float = RECTIFY_MARGIN_M
     zone_rect: tuple[float, float, float, float] = DEFAULT_ZONE_RECT
     max_range_m: float = RADAR_MAX_RANGE_M
+    cam_height_m: float = CAM_HEIGHT_M
+    camera_center_world: tuple[float, float] = DEFAULT_CAMERA_CENTER_WORLD
+    footprint_height_m: float = ROBOT_MARKER_HEIGHT_M
 
 
 def world_to_rectified_px(
@@ -243,17 +250,33 @@ def _draw_robot_ring_and_label(
         margin_m=config.margin_m,
     )
     ring_color = COLLISION_LEVEL_COLOR_BGR[assessment.level]
-    for x_m, y_m, radius_m in robot_footprint_circles(pose):
+    # Display only: the camera sees the tail at roof height but the scoop near the floor, so each
+    # ring is drawn where the camera sees its part of the body, from roof (rear) to floor (front).
+    # Safety logic keeps the floor footprint.
+    footprint = robot_footprint_circles(pose)
+    last_idx = max(
+        len(footprint) - 1,
+        1,
+    )
+    for circle_idx, (x_m, y_m, radius_m) in enumerate(footprint):
+        seen_height_m = config.footprint_height_m * (1.0 - circle_idx / last_idx)
+        seen_x_m, seen_y_m = project_to_height(
+            [(x_m, y_m)],
+            config.camera_center_world,
+            object_height_m=seen_height_m,
+            cam_height_m=config.cam_height_m,
+        )[0]
+        seen_scale = config.cam_height_m / (config.cam_height_m - seen_height_m)
         circle_px = world_to_rectified_px(
-            x_m,
-            y_m,
+            float(seen_x_m),
+            float(seen_y_m),
             arena_height_m=config.arena_height_m,
             px_per_m=config.px_per_m,
             margin_m=config.margin_m,
         )
         ring_radius_px = max(
             1,
-            int(round(radius_m * config.px_per_m)),
+            int(round(radius_m * seen_scale * config.px_per_m)),
         )
         cv2.circle(
             image_bgr,

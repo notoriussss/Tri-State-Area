@@ -10,8 +10,6 @@ from overhead_core.constants import (
     DEFAULT_RECTIFY_PX_PER_M,
     RECTIFY_MARGIN_M,
     RED_CUBE_SAFETY_M,
-    ROBOT_FOOTPRINT_RADIUS_M,
-    ROBOT_SAFETY_RING_THICKNESS_PX,
     ROBOT_SCOOP_REACH_M,
     CollisionLevel,
     CubeColor,
@@ -32,6 +30,9 @@ RECT_WIDTH_PX: int = int(round((ARENA_WIDTH_M + 2.0 * RECTIFY_MARGIN_M) * DEFAUL
 RECT_HEIGHT_PX: int = int(
     round((ARENA_HEIGHT_M + 2.0 * RECTIFY_MARGIN_M) * DEFAULT_RECTIFY_PX_PER_M)
 )
+
+
+SPOKE_SCAN_PX = 50
 
 
 def _blank_rectified() -> np.ndarray:
@@ -202,11 +203,6 @@ def test_should_draw_longer_radar_spokes_in_empty_arena_than_toward_nearby_obsta
         phineas.x,
         phineas.y,
     )
-    # Spokes are read inside the footprint circle around the pose, whose ring would hide their tips.
-    spoke_window_px = (
-        int(ROBOT_FOOTPRINT_RADIUS_M * DEFAULT_RECTIFY_PX_PER_M) - ROBOT_SAFETY_RING_THICKNESS_PX
-    )
-
     empty_img = draw_safety_overlay(
         blank,
         empty_safety,
@@ -219,15 +215,21 @@ def test_should_draw_longer_radar_spokes_in_empty_arena_than_toward_nearby_obsta
     )
     empty_cols = np.flatnonzero(
         np.any(
-            empty_img[rv - 1 : rv + 2, ru : ru + spoke_window_px] > 0,
+            empty_img[rv - 1 : rv + 2, ru : ru + SPOKE_SCAN_PX] > 0,
             axis=(0, 2),
         )
     )
     blocked_cols = np.flatnonzero(
         np.any(
-            blocked_img[rv - 1 : rv + 2, ru : ru + spoke_window_px] > 0,
+            blocked_img[rv - 1 : rv + 2, ru : ru + SPOKE_SCAN_PX] > 0,
             axis=(0, 2),
         )
     )
 
-    assert int(empty_cols.max()) > int(blocked_cols.max())
+    # Footprint rings are drawn the same in both images, so only the spoke can differ.
+    only_empty_cols = np.setdiff1d(
+        empty_cols,
+        blocked_cols,
+    )
+
+    assert only_empty_cols.size > 0

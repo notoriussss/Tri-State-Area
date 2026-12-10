@@ -342,9 +342,17 @@ RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M - RED_CUBE_SAFETY_TRIM_M
 # Robot keep-out radius against other robots: the scoop reaches 0.145 m ahead of the centre
 # (measured from the photos) plus half of the pose error margin, since both robots carry it.
 ROBOT_SCOOP_REACH_M: float = 0.145
-# Measured on the live rectified view (2026-12-10, both robots, roof parallax removed): the body
-# ends 0.14-0.15 m behind the pose centre, about as far as the scoop reaches ahead.
-ROBOT_REAR_REACH_M: float = ROBOT_SCOOP_REACH_M
+# Roof arrows are 0.185 m from base to tip (measured by the team, 2026-12-10); the arrow base sits
+# flush with the rear of the body. The pose is the arrow centroid, a third of the length from the
+# base, moved forward by the position offset, so the tail is measured from the robot itself and
+# does not depend on the estimated camera and roof heights.
+ROBOT_ARROW_LENGTH_M: float = 0.185
+TRIANGLE_CENTROID_FROM_BASE_RATIO: float = 1.0 / 3.0
+ROBOT_REAR_REACH_M: float = (
+    ROBOT_ARROW_LENGTH_M * TRIANGLE_CENTROID_FROM_BASE_RATIO
+    + DEFAULT_ROBOT_POSITION_OFFSETS_M[RobotName.PHINEAS.value][0]
+    + POSE_ERROR_MARGIN_M / 2
+)
 # Half width plus half the pose error margin (shared by both robots) fits the body width tightly.
 ROBOT_FOOTPRINT_RADIUS_M: float = ROBOT_HALF_WIDTH_M + POSE_ERROR_MARGIN_M / 2
 # Three overlapping circles span from rear overhang to scoop tip without leaving side gaps.
