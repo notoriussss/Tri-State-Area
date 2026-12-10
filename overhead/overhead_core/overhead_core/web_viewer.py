@@ -3,6 +3,7 @@
 import json
 import logging
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -19,10 +20,12 @@ from overhead_core.constants import (
     CONTENT_TYPE_JPEG,
     CONTENT_TYPE_JSON,
     CONTENT_TYPE_MJPEG,
+    CONTENT_TYPE_TEXT,
     DEFAULT_WEB_HOST,
     DEFAULT_WEB_PORT,
     HTTP_PATH_FRAME,
     HTTP_PATH_INDEX,
+    HTTP_PATH_LOGS,
     HTTP_PATH_RECALIBRATE,
     HTTP_PATH_SNAPSHOT,
     HTTP_PATH_STATUS,
@@ -30,6 +33,7 @@ from overhead_core.constants import (
     HTTP_PATH_STREAM_SUFFIX,
     HTTP_QUERY_VIEW_KEY,
     JPEG_EXTENSION,
+    LOG_BUFFER_MAX_LINES,
     MJPEG_BOUNDARY,
     MSG_NO_FRAME_AVAILABLE,
     NO_OBSTACLE_KIND,
@@ -64,7 +68,29 @@ class ViewerSnapshot:
     robots: tuple[RobotSafetyStatus, ...] = ()
 
 
+class RingBufferLogHandler(logging.Handler):
+    """Thread-safe in-memory log handler retaining the most recent formatted lines."""
+
+    def __init__(self, max_lines: int = LOG_BUFFER_MAX_LINES) -> None:
+        """Initializes the ring buffer with a fixed maximum line capacity."""
+        super().__init__()
+        self._lock = threading.Lock()
+        self._lines: deque[str] = deque(maxlen=max_lines)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Formats and appends a log record to the ring buffer."""
+        line = self.format(record)
+        with self._lock:
+            self._lines.append(line)
+
+    def get_lines(self) -> list[str]:
+        """Returns a snapshot copy of the buffered log lines."""
+        with self._lock:
+            return list(self._lines)
+
+
 FrameProvider = Callable[[], ViewerSnapshot | dict[str, np.ndarray] | None]
+LogProvider = Callable[[], list[str]]
 
 
 def _normalize_snapshot(
@@ -144,6 +170,9 @@ class OverheadRequestHandler(BaseHTTPRequestHandler):
             return
         if path == HTTP_PATH_STATUS:
             self._handle_status()
+            return
+        if path == HTTP_PATH_LOGS:
+            self._handle_logs()
             return
         if path == HTTP_PATH_SNAPSHOT:
             self._handle_snapshot(parsed.query)
@@ -242,6 +271,16 @@ class OverheadRequestHandler(BaseHTTPRequestHandler):
             HTTPStatus.OK,
             CONTENT_TYPE_JSON,
             json.dumps(payload).encode("utf-8"),
+        )
+
+    def _handle_logs(self) -> None:
+        """Serves recent buffered application logs as plain text."""
+        lines = self.server.log_provider() if self.server.log_provider is not None else []
+        body = ("\n".join(lines) + "\n") if lines else ""
+        self._send_bytes(
+            HTTPStatus.OK,
+            CONTENT_TYPE_TEXT,
+            body.encode("utf-8"),
         )
 
     def _send_jpeg_frame(
@@ -389,6 +428,7 @@ class OverheadWebServer(ThreadingHTTPServer):
         frame_provider: FrameProvider,
         on_recalibrate: Callable[[], bool] | None = None,
         on_snapshot: Callable[[ViewerSnapshot], Path | None] | None = None,
+        log_provider: LogProvider | None = None,
         jpeg_quality: int = VIEWER_JPEG_QUALITY,
         stream_fps_hz: float = VIEWER_STREAM_FPS_HZ,
     ) -> None:
@@ -400,12 +440,14 @@ class OverheadWebServer(ThreadingHTTPServer):
             frame_provider: Callable returning the latest ViewerSnapshot or view dict.
             on_recalibrate: Optional callback invoked on POST /recalibrate.
             on_snapshot: Optional callback invoked when GET /snapshot.jpg is requested.
+            log_provider: Optional callback returning recent log lines for GET /logs.
             jpeg_quality: JPEG encoding quality (0-100).
             stream_fps_hz: Maximum MJPEG stream rate in frames per second.
         """
         self.frame_provider = frame_provider
         self.on_recalibrate = on_recalibrate
         self.on_snapshot = on_snapshot
+        self.log_provider = log_provider
         self.jpeg_quality = jpeg_quality
         self.stream_fps_hz = stream_fps_hz
         self.index_html_bytes = _load_viewer_html()
@@ -429,6 +471,7 @@ def create_web_server(
     frame_provider: FrameProvider,
     on_recalibrate: Callable[[], bool] | None = None,
     on_snapshot: Callable[[ViewerSnapshot], Path | None] | None = None,
+    log_provider: LogProvider | None = None,
     jpeg_quality: int = VIEWER_JPEG_QUALITY,
     stream_fps_hz: float = VIEWER_STREAM_FPS_HZ,
 ) -> OverheadWebServer:
@@ -440,6 +483,7 @@ def create_web_server(
         frame_provider: Callable returning the latest ViewerSnapshot or view dict.
         on_recalibrate: Optional callback invoked on POST /recalibrate.
         on_snapshot: Optional callback invoked when GET /snapshot.jpg is requested.
+        log_provider: Optional callback returning recent log lines for GET /logs.
         jpeg_quality: JPEG encoding quality (0-100).
         stream_fps_hz: Maximum MJPEG stream rate in frames per second.
 
@@ -452,6 +496,7 @@ def create_web_server(
         frame_provider=frame_provider,
         on_recalibrate=on_recalibrate,
         on_snapshot=on_snapshot,
+        log_provider=log_provider,
         jpeg_quality=jpeg_quality,
         stream_fps_hz=stream_fps_hz,
     )

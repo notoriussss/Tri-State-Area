@@ -86,7 +86,7 @@ One-shot diagnostic CLI (`robot_link_check_node`) that checks end-to-end communi
 | Parameter | Type | Default (`config/robots.yaml`) | Description |
 |---|---|---|---|
 | `robot_names` | `string[]` | `["phineas", "ferb"]` | Configured robot names to verify. |
-| `robot_hosts` | `string[]` | `["192.168.1.105", "192.168.1.106"]` | Site Wi-Fi IP/host addresses aligned positionally with `robot_names`. |
+| `robot_hosts` | `string[]` | `["192.168.1.104", "192.168.1.103"]` | Site Wi-Fi IP/host addresses aligned positionally with `robot_names`. |
 | `robot_web_port` | `int` | `8081` | HTTP port of each robot controller's `/api/status` endpoint. |
 | `listen_s` | `double` | `15.0` | Duration in seconds to listen for ROS topics before evaluating link health. |
 
