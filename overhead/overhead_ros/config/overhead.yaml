@@ -41,7 +41,9 @@ overhead_node:
     # Per-robot triangle calibration offsets (0.0 until measured on physical robots)
     # Heading offset (rad) is added to triangle theta and wrapped to (-pi, pi]
     # Position offset [forward_m, left_m] in robot frame is rotated by final heading and added
-    robot_heading_offset_rad_phineas: 0.0
+    # Measured 2026-12-10 flush with the top tape: camera read +4.18 deg (arrow glued rotated)
+    robot_heading_offset_rad_phineas: -0.073
+    # Measured 2026-12-10 flush with the top tape: arrow square to the body (-0.06 deg)
     robot_heading_offset_rad_ferb: 0.0
     # Estimated from photos 2026-11-24, verify with a robot at a known position
     robot_position_offset_m_phineas: [0.08, 0.0]

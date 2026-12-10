@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+import pytest
 from overhead_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
@@ -10,6 +11,7 @@ from overhead_core.constants import (
     DEFAULT_RECTIFY_PX_PER_M,
     RECTIFY_MARGIN_M,
     RED_CUBE_SAFETY_M,
+    ROBOT_SCOOP_POCKETS_M,
     ROBOT_SCOOP_REACH_M,
     CollisionLevel,
     CubeColor,
@@ -19,6 +21,7 @@ from overhead_core.obstacles import robot_footprint_circles
 from overhead_core.types import RobotPose
 from overhead_core.viewer_overlay import (
     draw_safety_overlay,
+    scoop_pocket_outline,
     world_to_rectified_px,
 )
 from overhead_core.world_safety import (
@@ -233,3 +236,51 @@ def test_should_draw_longer_radar_spokes_in_empty_arena_than_toward_nearby_obsta
     )
 
     assert only_empty_cols.size > 0
+
+
+def test_should_outline_scoop_pocket_ahead_of_robot_when_facing_plus_x() -> None:
+    phineas = _pose(
+        RobotName.PHINEAS.value,
+        0.40,
+        0.35,
+        theta_rad=0.0,
+    )
+    blade_ahead_m, tip_ahead_m, half_width_m = ROBOT_SCOOP_POCKETS_M[RobotName.PHINEAS.value]
+
+    outline = scoop_pocket_outline(phineas)
+
+    assert outline == pytest.approx(
+        [
+            (phineas.x + tip_ahead_m, phineas.y + half_width_m),
+            (phineas.x + blade_ahead_m, phineas.y + half_width_m),
+            (phineas.x + blade_ahead_m, phineas.y - half_width_m),
+            (phineas.x + tip_ahead_m, phineas.y - half_width_m),
+        ]
+    )
+
+
+def test_should_rotate_scoop_pocket_with_heading_when_facing_plus_y() -> None:
+    ferb = _pose(
+        RobotName.FERB.value,
+        0.40,
+        0.35,
+        theta_rad=math.pi / 2.0,
+    )
+    blade_ahead_m, _tip_ahead_m, half_width_m = ROBOT_SCOOP_POCKETS_M[RobotName.FERB.value]
+
+    outline = scoop_pocket_outline(ferb)
+
+    assert outline[1] == pytest.approx((ferb.x - half_width_m, ferb.y + blade_ahead_m))
+
+
+def test_should_skip_scoop_pocket_when_robot_name_is_unknown() -> None:
+    stranger = _pose(
+        "stranger",
+        0.40,
+        0.35,
+        theta_rad=0.0,
+    )
+
+    outline = scoop_pocket_outline(stranger)
+
+    assert outline == []
