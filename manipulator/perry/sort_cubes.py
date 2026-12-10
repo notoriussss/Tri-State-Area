@@ -150,7 +150,9 @@ def drop(cfg, m, container):
         _discard_next += 1
     else:
         target = cfg["poses"][container]
-    move_via_top(m, cfg, target, precise_base=False)
+    # why: the discard spot sits on the bare table, where ~7 deg of base backlash is a few cm (it landed
+    # closer to the zone tape); the boxes are wide, so there a direct turn is fine.
+    move_via_top(m, cfg, target, precise_base=container == "descarte")
     m.set_us(g["channel"], g["open"]); m.wait(); time.sleep(0.3)
     go_up(cfg, m)
 

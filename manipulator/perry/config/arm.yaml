@@ -59,7 +59,7 @@ camera:
   # la cámara: solo cambian corners_px (las esquinas del azul en la imagen nueva).
   # 05-11: la base se corrió 1,8 cm hacia la zona (los cubos que dejan los carros en el borde lejano
   # quedaban fuera de alcance): a cada X se le restó 1,8. Antes: [[21.47, 7.90], [21.19, -8.40], ...].
-  corners_px: [[255.3, 120.9], [420.2, 116.1], [421.1, 215.9], [257.5, 219.4]]
+  corners_px: [[268.6, 117.4], [433.5, 116.6], [432.2, 216.4], [269.9, 215.9]]
   corners_cm: [[19.67, 7.90], [19.39, -8.40], [9.68, -8.02], [9.97, 8.13]]
   zone: {x_min: 8.2, x_max: 20.5, y_abs: 9.5}    # solo se buscan cubos aquí (el azul más un margen)
   height_cm: 70.0          # altura del lente sobre la mesa: corrige la paralaje (la cámara ve la cara
@@ -135,8 +135,8 @@ sort:
   # objetivo y, al terminar, los que queden; los apoya en la mesa en poses.descarte (base), en la postura de
   # agarre a cada una de estas distancias (cm, filas enseñadas), con el hombro discard_lift_us más alto.
   discard_colors: [rojo]
-  discard_rs: [16.0, 13.83, 18.06]   # ~2 cm entre lugares: el siguiente rojo no cae encima del anterior
-  discard_lift_us: 90      # 1330 a 16 cm, verificado a mano: apoya sin que el cubo rebote
+  discard_rs: [19.0, 17.0, 15.0]   # 10-12: far first, away from the zone wall (max_r is 19.5); ~2 cm between spots
+  discard_lift_us: 20      # 10-12: 90 left the tip in the air; 20 grazes the table (checked by hand at r=19, hombro 1200)
 
 # Posturas enseñadas: la punta toca el papel. r = distancia al eje de la base (cm).
 # Origen: poses del Maestro Control Center (20-10) sobre el rectángulo de 16,5 × 8,5 cm
@@ -214,7 +214,9 @@ poses:
   # izquierdo. Las posturas salen de sort.discard_rs (05-11: a 16 cm, hombro 1330, verificado a mano).
   # 06-11: giro 2247 (~80°): los dedos abren a lo largo del brazo y no hacia la caja verde. Con 1447 el dedo
   # de ese lado chocaba con la caja al bajar y al abrir; probado a 16 cm, cerrar y abrir sin tocarla (~3 mm de luz).
-  descarte: {base: 520, giro: 2247}
+  # 10-12: the boxes moved back and the old spot (base 520, ~85 deg) ended up inside the green box. The new
+  # spot is on the free table between the blue zone and the green box (~58 deg left), base 900 (~54 deg), taught by hand at r=19 on 10-12.
+  descarte: {base: 900, giro: 2247}
 
 # Tolerancia y estabilización para verificar posición de reposo (Fase 1: reach.py)
 park_tolerance_us: 30     # margen aceptable (±us) en travel y base para declarar reposo
