@@ -1,5 +1,6 @@
 """Obstacle and safety circle construction for collision and radar queries."""
 
+import math
 from dataclasses import dataclass, field
 
 from overhead_core.constants import (
@@ -9,7 +10,10 @@ from overhead_core.constants import (
     CUBE_SAFETY_M,
     DEFAULT_ZONE_RECT,
     RED_CUBE_SAFETY_M,
-    ROBOT_SAFETY_M,
+    ROBOT_FOOTPRINT_CIRCLE_COUNT,
+    ROBOT_FOOTPRINT_RADIUS_M,
+    ROBOT_REAR_REACH_M,
+    ROBOT_SCOOP_REACH_M,
     CubeColor,
     ObstacleKind,
 )
@@ -56,6 +60,45 @@ def _build_cube_circles(
     return circles
 
 
+def robot_footprint_circles(
+    pose: RobotPose,
+    *,
+    is_carrying: bool = False,
+) -> list[tuple[float, float, float]]:
+    """Computes multi-circle footprint approximations along a robot's heading.
+
+    Args:
+        pose: Robot pose (x, y in meters; theta in radians) in the arena frame.
+        is_carrying: Whether the robot is carrying a cube ahead of its scoop.
+
+    Returns:
+        List of (x_m, y_m, radius_m) circles in the arena frame, meters.
+    """
+    rear_offset_m = -ROBOT_REAR_REACH_M + ROBOT_FOOTPRINT_RADIUS_M
+    front_offset_m = ROBOT_SCOOP_REACH_M - ROBOT_FOOTPRINT_RADIUS_M
+    if is_carrying:
+        front_offset_m += CARRY_EXTENSION_M
+
+    cos_theta = math.cos(pose.theta)
+    sin_theta = math.sin(pose.theta)
+    if ROBOT_FOOTPRINT_CIRCLE_COUNT <= 1:
+        offsets_m = [(rear_offset_m + front_offset_m) / 2.0]
+    else:
+        step_m = (front_offset_m - rear_offset_m) / (ROBOT_FOOTPRINT_CIRCLE_COUNT - 1)
+        offsets_m = [rear_offset_m + idx * step_m for idx in range(ROBOT_FOOTPRINT_CIRCLE_COUNT)]
+
+    circles: list[tuple[float, float, float]] = []
+    for offset_m in offsets_m:
+        circles.append(
+            (
+                pose.x + offset_m * cos_theta,
+                pose.y + offset_m * sin_theta,
+                ROBOT_FOOTPRINT_RADIUS_M,
+            )
+        )
+    return circles
+
+
 def _build_robot_circles(
     robot_name: str,
     *,
@@ -63,7 +106,7 @@ def _build_robot_circles(
     velocities: dict[str, tuple[float, float]],
     carrying_robots: frozenset[str],
 ) -> list[Obstacle]:
-    """Converts other robots into circular obstacles with alphabetical stable IDs."""
+    """Converts other robots into multi-circle footprint obstacles with stable IDs."""
     sorted_robots = sorted(
         robots,
         key=lambda robot: robot.name,
@@ -72,24 +115,27 @@ def _build_robot_circles(
     for robot_idx, robot in enumerate(sorted_robots):
         if robot.name == robot_name:
             continue
-        radius_m = ROBOT_SAFETY_M
-        if robot.name in carrying_robots:
-            radius_m += CARRY_EXTENSION_M
+        is_carrying = robot.name in carrying_robots
         vx_mps, vy_mps = velocities.get(
             robot.name,
             (0.0, 0.0),
         )
-        circles.append(
-            Obstacle(
-                kind=ObstacleKind.ROBOT,
-                obstacle_id=robot_idx,
-                x_m=robot.x,
-                y_m=robot.y,
-                radius_m=radius_m,
-                vx_mps=vx_mps,
-                vy_mps=vy_mps,
-            )
+        footprint = robot_footprint_circles(
+            robot,
+            is_carrying=is_carrying,
         )
+        for x_m, y_m, radius_m in footprint:
+            circles.append(
+                Obstacle(
+                    kind=ObstacleKind.ROBOT,
+                    obstacle_id=robot_idx,
+                    x_m=x_m,
+                    y_m=y_m,
+                    radius_m=radius_m,
+                    vx_mps=vx_mps,
+                    vy_mps=vy_mps,
+                )
+            )
     return circles
 
 
@@ -167,9 +213,9 @@ def build_obstacles_for(
 ) -> ObstacleSet:
     """Builds circular and segment obstacles in the arena frame for one robot.
 
-    Excludes the queried robot from circular obstacles. Other robots receive stable
-    ``obstacle_id`` values equal to their 0-based index in the alphabetically sorted
-    list of all robot names in ``robots``.
+    Excludes the queried robot from circular obstacles. Other robots are represented by
+    multi-circle footprints with stable ``obstacle_id`` values equal to their 0-based index in
+    the alphabetically sorted list of all robot names in ``robots``.
 
     Args:
         robot_name: Name of the ego robot for which obstacles are constructed.

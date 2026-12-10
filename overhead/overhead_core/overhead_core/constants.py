@@ -342,9 +342,13 @@ RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M - RED_CUBE_SAFETY_TRIM_M
 # Robot keep-out radius against other robots: the scoop reaches 0.145 m ahead of the centre
 # (measured from the photos) plus half of the pose error margin, since both robots carry it.
 ROBOT_SCOOP_REACH_M: float = 0.145
-# Trimmed by 3 cm on 2026-12-02, like the red circle: the team found the robot ring too wide.
-ROBOT_SAFETY_TRIM_M: float = 0.03
-ROBOT_SAFETY_M: float = ROBOT_SCOOP_REACH_M + POSE_ERROR_MARGIN_M / 2 - ROBOT_SAFETY_TRIM_M
+# Measured on the live rectified view (2026-12-10, both robots, roof parallax removed): the body
+# ends 0.14-0.15 m behind the pose centre, about as far as the scoop reaches ahead.
+ROBOT_REAR_REACH_M: float = ROBOT_SCOOP_REACH_M
+# Half width plus half the pose error margin (shared by both robots) fits the body width tightly.
+ROBOT_FOOTPRINT_RADIUS_M: float = ROBOT_HALF_WIDTH_M + POSE_ERROR_MARGIN_M / 2
+# Three overlapping circles span from rear overhang to scoop tip without leaving side gaps.
+ROBOT_FOOTPRINT_CIRCLE_COUNT: int = 3
 CUBE_SAFETY_M: float = CUBE_HALF_DIAGONAL_M + POSE_ERROR_MARGIN_M
 CARRY_EXTENSION_M: float = 0.025
 
