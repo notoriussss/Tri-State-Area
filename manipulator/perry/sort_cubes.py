@@ -373,13 +373,9 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
             arbiter.set_carrying(False)
             if was_cancelled or not parked:
                 arbiter.set_state(PerryState.STOP, carrying=False, parked_ok=parked)
-            elif yielded:
-                arbiter.set_state(PerryState.FREE, carrying=False, parked_ok=parked)
-            elif any(sortable(cfg, k, to, colors) for k in last_cubes):
-                # quedan cubos que había que clasificar (fuera de alcance o sin agarre): zona trabada.
-                # Los de otros colores, si el operador eligió uno, quedan por elección: no la traban.
-                arbiter.set_state(PerryState.BLOCKED, carrying=False, parked_ok=parked)
             else:
+                # Cubos pendientes (fuera de alcance o sin agarre) no cierran la zona: cada corrida
+                # nueva los vuelve a evaluar. Si no, una corrida vacía dejaría a los carros esperando.
                 arbiter.set_state(PerryState.FREE, carrying=False, parked_ok=parked)
 
     say("Detenido")
