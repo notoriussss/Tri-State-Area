@@ -378,6 +378,8 @@ COLLISION_STOP_DIST_M: float = 0.15
 COLLISION_SLOW_TTC_S: float = 1.2
 COLLISION_STOP_TTC_S: float = 0.6
 VELOCITY_ZERO_EPSILON: float = 1e-12
+# Fleet reverses at 0.10-0.12 m/s (zone leave, deadlock); half the slowest stays above pose jitter.
+COLLISION_REVERSE_MIN_SPEED_MPS: float = 0.05
 
 
 class CollisionLevel(StrEnum):

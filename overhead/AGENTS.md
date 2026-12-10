@@ -213,7 +213,10 @@ the cone of ±60° around the scoop:
 All thresholds are constants. Arena walls (`ObstacleKind.WALL`) are excluded from the collision
 level because each robot's line sensor owns the black border (the radar still reports wall
 distances). Tests: head-on robots → STOP, diverging robots → CLEAR, obstacle behind the robot
-does not raise the level.
+does not raise the level. As of 2026-12-10, while the robot reverses faster than
+`COLLISION_REVERSE_MIN_SPEED_MPS` (0.05 m/s; fleet backs out at 0.10-0.12 m/s) the cone is centred
+on its tail instead (the rear reaches as far as the scoop), and `nearest_bearing` stays in the robot
+frame (about pi for a hit behind).
 **Status:** Done — implemented and tested in `overhead_core/collision.py`.
 
 **O12. Corridor query (core + ros).** `overhead_core/corridor.py`: is the segment A → G at
