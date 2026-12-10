@@ -145,5 +145,32 @@ def test_trial_2_pair_at_29_degrees_is_accepted_with_the_pair_limit(cfg, g):
     # Worked by hand on the real arm (08-12): closing 29.3 deg off the arm line. A single cube still
     # needs 30 (radial_min_deg), a pair uses pair_radial_min_deg.
     (pair,) = find_pairs(list(TRIAL_2), g)
-    assert g.pair_radial_min_deg == 25.0 and g.radial_min_deg == 30.0
+    assert g.pair_radial_min_deg == 15.0 and g.radial_min_deg == 30.0
     assert free(cfg, g, pair, [])
+
+
+def test_decide_red_pair_goes_to_the_discard_spot(cfg):
+    dec = decide(cfg, [Cube("rojo", c.x, c.y, c.angle) for c in TRIAL_1])
+    assert dec.kind == "grab_pair"
+    assert dec.box == "descarte"
+
+
+def test_decide_red_pair_waits_for_the_sortable_cubes(cfg):
+    cubes = [Cube("rojo", c.x, c.y, c.angle) for c in TRIAL_1] + [Cube("azul", 14.0, -5.0, 0.0)]
+    dec = decide(cfg, cubes)
+    assert dec.kind == "grab"
+    assert dec.cube.color == "azul"
+
+
+def test_red_pair_closing_23_degrees_off_the_arm_is_grabbed(cfg):
+    # 10-12 scene: the planner pushed this pair apart when the pair limit was 25 deg.
+    cubes = [Cube("rojo", 14.843, -4.528, -38.51), Cube("rojo", 15.981, -2.994, -35.46)]
+    dec = decide(cfg, cubes)
+    assert dec.kind == "grab_pair"
+    assert dec.box == "descarte"
+
+
+def test_red_pair_closing_20_degrees_off_the_arm_is_grabbed(cfg):
+    # 10-12, second scene: 19.9 deg off the arm line, rejected by the 20 deg limit.
+    cubes = [Cube("rojo", 15.566, -3.684, -35.52), Cube("rojo", 14.429, -5.225, -35.41)]
+    assert decide(cfg, cubes).kind == "grab_pair"

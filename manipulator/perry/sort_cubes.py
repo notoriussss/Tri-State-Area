@@ -342,7 +342,8 @@ def sort_loop(cfg, m, cam, log, run=True, to=None, stop=None, status=None, appro
             fails_in_a_row = 0
             pushes = 0   # el límite de empujes es por atasco: si se agarró algo, la situación cambió
             if container == "descarte":
-                log(f"Cubo {c.color} descartado (fuera de la zona). Clasificados: {done}.")
+                log(f"{'Par de cubos' if is_pair else 'Cubo'} {c.color} descartado (fuera de la zona). "
+                    f"Clasificados: {done}.")
             else:
                 done += delivered
                 if arbiter:
