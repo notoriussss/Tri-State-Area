@@ -53,8 +53,7 @@ from overhead_ros.ros_names import (
     PARAM_HSV_RED_1,
     PARAM_HSV_RED_2,
     PARAM_HSV_ROBOT_FERB,
-    PARAM_HSV_ROBOT_PHINEAS_1,
-    PARAM_HSV_ROBOT_PHINEAS_2,
+    PARAM_HSV_ROBOT_PHINEAS,
     PARAM_HSV_YELLOW,
     PARAM_IMAGE_RATE_HZ,
     PARAM_MAX_AREA_PX,
@@ -189,10 +188,7 @@ def _build_world_config(
         ],
     }
     robot_hsv_ranges: dict[str, list[tuple[Any, Any]]] = {
-        RobotName.PHINEAS.value: [
-            _read_hsv_pair(node, PARAM_HSV_ROBOT_PHINEAS_1),
-            _read_hsv_pair(node, PARAM_HSV_ROBOT_PHINEAS_2),
-        ],
+        RobotName.PHINEAS.value: [_read_hsv_pair(node, PARAM_HSV_ROBOT_PHINEAS)],
         RobotName.FERB.value: [_read_hsv_pair(node, PARAM_HSV_ROBOT_FERB)],
     }
     robot_heading_offsets_rad: dict[str, float] = {
@@ -277,12 +273,8 @@ def declare_overhead_parameters(node: Node) -> None:
             _hsv_param_default(DEFAULT_CUBE_HSV_RANGES[CubeColor.RED.value][1]),
         ),
         (
-            PARAM_HSV_ROBOT_PHINEAS_1,
+            PARAM_HSV_ROBOT_PHINEAS,
             _hsv_param_default(DEFAULT_ROBOT_HSV_RANGES[RobotName.PHINEAS.value][0]),
-        ),
-        (
-            PARAM_HSV_ROBOT_PHINEAS_2,
-            _hsv_param_default(DEFAULT_ROBOT_HSV_RANGES[RobotName.PHINEAS.value][1]),
         ),
         (
             PARAM_HSV_ROBOT_FERB,

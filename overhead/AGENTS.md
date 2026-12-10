@@ -44,13 +44,13 @@ command a robot, decide who yields or grant the zone, it is out of scope.
 |---|---|---|
 | Arena corner detection, homography, rectified view, world ↔ robot frame | `overhead_core/geometry.py` | Done, tested |
 | Honest calibration quad validation & session lifecycle | `overhead_core/calibration.py`, `overhead_core/arena_calibration.py` | Done, tested |
-| Frame sources (camera & still image) and camera session | `overhead_core/frame_source.py`, `overhead_core/camera_session.py` | Done, tested |
+| Frame sources (camera, async keep-alive HTTP, still image) and camera session | `overhead_core/frame_source.py`, `overhead_core/camera_session.py` | Done, tested |
 | Camera state machine (`STARTING`, `CALIBRATING`, `RUNNING`, `DEGRADED`, `NO_IMAGE`) | `overhead_core/state_machine.py` | Done, tested |
 | Parallax correction | `overhead_core/parallax.py` | Done, tested |
-| Cube detection by HSV | `overhead_core/cubes.py` | Done, tested on synthetic images and real arena photo |
-| Triangle pose (centroid + tip heading) | `overhead_core/triangle.py` | Done, tested on synthetic images and two-robot photo (heading and centre offsets pending calibration) |
+| Cube detection by HSV and touching-cube clump splitting | `overhead_core/cubes.py`, `overhead_core/cube_clumps.py` | Done, tested on synthetic images and real arena photos |
+| Triangle pose (centroid + tip heading), marker shape/HSV filter, and temporal pose gate | `overhead_core/triangle.py`, `overhead_core/world_frame.py`, `overhead_core/robot_gate.py` | Done, tested on synthetic images and two-robot photo (heading and centre offsets pending calibration) |
 | ArUco robot marker detector | `overhead_core/aruco_robots.py` | Done, tested on synthetic images (not yet glued on a robot) |
-| Cube tracker with stable ids and occlusion grace | `overhead_core/tracker.py` | Done, tested |
+| Cube tracker with stable ids, occlusion grace, and carried-cube dead reckoning | `overhead_core/tracker.py`, `overhead_core/cube_carry.py` | Done, tested |
 | Lost robot hold filter with confidence decay | `overhead_core/robot_hold.py` | Done, tested |
 | Robot velocity estimation (exponential smoothing) | `overhead_core/velocity.py` | Done, tested |
 | Virtual sensors: robot distance, zone enter/leave, nearest red | `overhead_core/virtual_sensors.py` | Done, tested |
@@ -92,8 +92,9 @@ real robot, real Perry, or the Raspberry Pi.
 
 ### Open defects
 
-1. **Provisional triangle markers pending calibration:** both robots now detected by red and
-   orange provisional triangles; heading and centre offsets pending calibration.
+1. **Triangle markers pending fine calibration:** robots now wear purple (Phineas) and green
+   (Ferb) elongated isosceles roof arrows (measured 2026-12-02, `opposite_shortest_side` rule);
+   per-robot heading and centre offsets pending calibration.
 2. **ArUco marker not yet mounted:** the ArUco marker has not yet been glued onto a physical robot.
 3. **Raspberry Pi performance unmeasured:** tracker stability and publish rates have not yet been
    measured on the Raspberry Pi.
@@ -188,7 +189,7 @@ consecutive poses, smoothed (exponential, factor as a constant), robust to a ski
 
 **O9. Obstacles with safety circles (core).** `overhead_core/obstacles.py`: build the list from
 tracked cubes, robots and the arena. Safety radii as constants: `RED_CUBE_SAFETY_M = 0.113` (robot half width + cube half diagonal + pose error margin),
-`ROBOT_SAFETY_M = 0.152` (scoop reach + half the pose error margin), `CUBE_SAFETY_M = 0.033`, `CARRY_EXTENSION_M = 0.025` (added in front
+`ROBOT_SAFETY_M = 0.1225` (scoop reach + half the pose error margin - 0.03 m trim, 2026-12-02), `CUBE_SAFETY_M = 0.033`, `CARRY_EXTENSION_M = 0.025` (added in front
 of a robot carrying a cube). Arena walls from the arena size. The zone becomes an obstacle for
 every robot except the one named in `/zone/occupant`.
 **Status:** Done — implemented and tested in `overhead_core/obstacles.py` and `overhead_core/world_safety.py`.
@@ -209,8 +210,10 @@ the cone of ±60° around the scoop:
 | SLOW | 0.15 to 0.30 m | 0.6 to 1.2 s |
 | STOP | less than 0.15 m | less than 0.6 s |
 
-All thresholds are constants. Tests: head-on robots → STOP, diverging robots → CLEAR,
-obstacle behind the robot does not raise the level.
+All thresholds are constants. Arena walls (`ObstacleKind.WALL`) are excluded from the collision
+level because each robot's line sensor owns the black border (the radar still reports wall
+distances). Tests: head-on robots → STOP, diverging robots → CLEAR, obstacle behind the robot
+does not raise the level.
 **Status:** Done — implemented and tested in `overhead_core/collision.py`.
 
 **O12. Corridor query (core + ros).** `overhead_core/corridor.py`: is the segment A → G at
@@ -299,9 +302,9 @@ Messages are shared by three groups. To add or change anything in `interfaces/ts
 
 ## 7. Open questions (do not decide them alone)
 
-- Red safety radius: overhead now uses 0.113 m, derived from measured geometry (decision D7 asked 0.17 m, or 0.12 m plus a free corridor, to be tested in `sim/`; fleet has not confirmed).
+- Red safety radius: overhead now uses 0.0505 m (robot half width 0.0805 m minus a 0.03 m trim
+  asked by the team on 2026-12-02) (decision D7 asked 0.17 m, or 0.12 m plus a free corridor, to be tested in `sim/`; fleet has not confirmed).
 - Do the robots read their own `RobotObstacles` for a braking reflex, or only the fleet?
-- Triangle colors for Phineas and Ferb (not blue, yellow, red or green).
 - Is the camera exactly above the red dot?
 - Should `WorldState` carry a capture-to-publish latency field?
 - Relay: who calls `/<robot>/zone/request`, the robot's own Pi or the fleet brain on its behalf?
@@ -329,10 +332,15 @@ note the question in the PR.
   `networkingMode=mirrored`, `ROS_STATIC_PEERS` (`overhead/wsl/robots.env`), and the
   Windows/Hyper-V firewall rules (`overhead/wsl/setup-wsl.ps1`).
 - **Triangle heading rules (`TriangleHeadingRule` / `triangle_heading_rule`):**
-  - `longest_side_normal` (default): finds the longest edge of the detected triangle (which lies
-    along the robot rear edge on the provisional right-ish markers) and takes its unit normal
-    pointing toward the third (opposite) vertex. The marker position remains the triangle
-    centroid before per-robot calibration offsets.
-  - `opposite_shortest_side`: points from the triangle centroid to the vertex opposite the
-    shortest edge (for elongated isosceles markers as originally assumed in `docs/arena.md`).
+  - `opposite_shortest_side` (default, measured 2026-12-02): points from the triangle centroid to
+    the vertex opposite the shortest edge, matching the purple (Phineas) and green (Ferb)
+    elongated isosceles roof arrows (`docs/arena.md`).
+  - `longest_side_normal`: finds the longest edge of the detected triangle and takes its unit
+    normal pointing toward the opposite vertex (for the retired provisional right-ish triangles).
 - `perry_sim_node` (`perry_sim`) probes `/zone/request` for `2.0 s` at startup and exits with an error if a real Perry (or `FakePerry`) is already on the ROS graph; never run it alongside the real arm.
+- **Carried-cube dead reckoning (`CubeTracker`, `cube_carry.py`):** on the real arena the zone side of the camera view ends at `x = 1.265 m` while the delivery zone rectangle extends to `1.30 m`, and a pushed cube is often hidden under or right in front of the robot body. When a cube last seen inside the scoop envelope (`CUBE_CARRY_*`) disappears, `CubeTracker` dead-reckons it in the remembered robot's frame until that robot reverses (`CUBE_CARRY_MAX_BACKWARD_STEP_M`), then freezes it in place with `CUBE_CARRIED_GRACE_S` (`30.0 s`) once `x >= CUBE_CARRIED_ZONE_X_M` (`1.165 m`).
+- **Asynchronous HTTP frame source (`HttpFrameSource`):** `read()` never blocks on network I/O because a background thread polls a persistent `http.client.HTTPConnection` (keep-alive), preventing slow WSL2 mirrored-network TCP setups or isolated timeouts from stalling the 20 Hz node loop past `NO_FRAME_TIMEOUT_S = 0.5`.
+- **Hand/skin marker rejection & temporal pose gate (`world_frame.py`, `robot_gate.py`):** `_select_robot_marker` rejects non-triangular, oversized (`> ROBOT_MARKER_MAX_AREA_PX = 22000`, accommodating ~14300-15000 px purple/green arrows measured 2026-12-02), or low-saturation/value blobs while still excluding cubes inside large rejected blobs' dilated hulls; as of 2026-12-02, Phineas's purple lower hue is `118` (covering auto-exposure drift H 124-134), both robot HSV value floors and `ROBOT_MARKER_MIN_VALUE` are `10` (auto-exposure drops the green arrow to V 17-26), and `DEFAULT_ROBOT_MIN_AREA_PX = 5000` (so five-cube blue piles ~2250 px never become a robot). `RobotGate` sits in front of `RobotHoldFilter` and requires `ROBOT_GATE_CONFIRM_FRAMES = 4` consecutive frames within `0.05 m` to accept jumps beyond `0.20 + 0.40 * dt` m.
+- **Arena walls excluded from collision level (`collision.py`):** as of 2026-12-02, `assess_collision` filters out `ObstacleKind.WALL` segments because each robot's line sensor owns the black arena border, while keeping `ObstacleKind.ZONE` segments and leaving `radar.py` wall distances untouched.
+- **Arena calibration quad validation (`calibration.py`):** as of 2026-12-02, `validate_arena_quad` also rejects quads whose opposite sides differ by more than 8 % or whose corners are more than 7 deg from square, after a skewed startup calibration put the bottom-left corner marker 0.21 m off. As of 2026-12-08, the quad is also rejected when any corner lies within `MIN_CORNER_BOUND_MARGIN_PX` of the image border, because a robot on the tape let the floor region leak to the image edge.
+- **Edge-cut markers & heading gate (`world_frame.py`, `robot_gate.py`):** as of 2026-12-02, markers whose bounding box touches the image edge (`ROBOT_MARKER_EDGE_MARGIN_PX = 1`) and whose hull fell below `ROBOT_MARKER_MIN_EDGE_AREA_PX = 12000` (cut off) give no pose; an intact arrow grazing the edge (Phineas parked at the left border, 14134-18723 px) keeps its pose (their hull still hides cubes), and `RobotGate` also confirms heading jumps (`ROBOT_GATE_MAX_TURN_RAD`, `ROBOT_GATE_MAX_TURN_RATE_RADPS`), after a cut arrow flipped Phineas's heading by 200 deg and drove it onto the line.

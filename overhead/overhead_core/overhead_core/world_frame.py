@@ -31,7 +31,14 @@ from overhead_core.constants import (
     HEADING_STEP_PX,
     MAX_CUBE_AREA_PX,
     ROBOT_HULL_DILATION_PX,
+    ROBOT_MARKER_EDGE_MARGIN_PX,
     ROBOT_MARKER_HEIGHT_M,
+    ROBOT_MARKER_MAX_AREA_PX,
+    ROBOT_MARKER_MIN_EDGE_AREA_PX,
+    ROBOT_MARKER_MIN_SATURATION,
+    ROBOT_MARKER_MIN_TRIANGLE_FILL,
+    ROBOT_MARKER_MIN_VALUE,
+    ROBOT_MARKER_REJECT_EXCLUDE_MIN_AREA_PX,
     RobotDetector,
     TriangleHeadingRule,
 )
@@ -106,11 +113,116 @@ def _build_hsv_mask(
     return mask
 
 
+def _contour_median_sv(
+    hsv_frame: np.ndarray,
+    contour: np.ndarray,
+) -> tuple[float, float] | None:
+    """Computes median (saturation, value) inside a contour using its bounding box."""
+    x_px, y_px, width_px, height_px = cv2.boundingRect(contour)
+    if width_px <= 0 or height_px <= 0:
+        return None
+
+    local_mask = np.zeros(
+        (height_px, width_px),
+        dtype=np.uint8,
+    )
+    cv2.drawContours(
+        local_mask,
+        [contour],
+        -1,
+        255,
+        thickness=-1,
+        offset=(-x_px, -y_px),
+    )
+    roi_hsv = hsv_frame[y_px : y_px + height_px, x_px : x_px + width_px]
+    pixels_hsv = roi_hsv[local_mask > 0]
+    if pixels_hsv.size == 0:
+        return None
+
+    return (
+        float(np.median(pixels_hsv[:, 1])),
+        float(np.median(pixels_hsv[:, 2])),
+    )
+
+
+def _is_valid_marker(
+    hsv_frame: np.ndarray,
+    contour: np.ndarray,
+    *,
+    hull: np.ndarray,
+    hull_area: float,
+) -> bool:
+    """Returns True when a color blob looks like a robot roof triangle, not a hand."""
+    if hull_area > ROBOT_MARKER_MAX_AREA_PX:
+        return False
+
+    triangle_area, _ = cv2.minEnclosingTriangle(hull)
+    if triangle_area <= 0.0:
+        return False
+
+    if (hull_area / float(triangle_area)) < ROBOT_MARKER_MIN_TRIANGLE_FILL:
+        return False
+
+    median_sv = _contour_median_sv(
+        hsv_frame,
+        contour,
+    )
+    if median_sv is None:
+        return False
+
+    median_s, median_v = median_sv
+    return median_s >= ROBOT_MARKER_MIN_SATURATION and median_v >= ROBOT_MARKER_MIN_VALUE
+
+
+def _select_robot_marker(
+    hsv_frame: np.ndarray,
+    robot_mask: np.ndarray,
+    *,
+    min_area_px: int,
+) -> tuple[np.ndarray | None, np.ndarray | None, list[np.ndarray]]:
+    """Selects the largest valid triangle contour/hull and returns rejected large hulls."""
+    contours, _ = cv2.findContours(
+        robot_mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    best_contour: np.ndarray | None = None
+    best_hull: np.ndarray | None = None
+    best_hull_area = 0.0
+    rejected_large_hulls: list[np.ndarray] = []
+
+    for contour in contours:
+        hull = cv2.convexHull(contour)
+        hull_area = float(cv2.contourArea(hull))
+        if hull_area < min_area_px:
+            continue
+
+        is_valid_marker = _is_valid_marker(
+            hsv_frame,
+            contour,
+            hull=hull,
+            hull_area=hull_area,
+        )
+        if not is_valid_marker:
+            # Only big rejected blobs (a hand, an arm) hide cubes; a pile of touching red
+            # cubes is smaller than this and must stay visible.
+            if hull_area >= ROBOT_MARKER_REJECT_EXCLUDE_MIN_AREA_PX:
+                rejected_large_hulls.append(hull)
+            continue
+
+        if hull_area > best_hull_area:
+            best_contour = contour
+            best_hull = hull
+            best_hull_area = hull_area
+
+    return best_contour, best_hull, rejected_large_hulls
+
+
 def _detect_robot_triangle_hulls(
     frame: np.ndarray,
     config: WorldFrameConfig,
 ) -> list[np.ndarray]:
-    """Returns convex hulls of detected robot triangles meeting robot_min_area_px."""
+    """Returns convex hulls of valid robot triangles and rejected large marker blobs."""
     if frame is None or frame.size == 0:
         return []
 
@@ -128,23 +240,14 @@ def _detect_robot_triangle_hulls(
             hsv_frame,
             ranges,
         )
-        contours, _ = cv2.findContours(
+        _best_contour, best_hull, rejected_large_hulls = _select_robot_marker(
+            hsv_frame,
             robot_mask,
-            cv2.RETR_EXTERNAL,
-            cv2.CHAIN_APPROX_SIMPLE,
+            min_area_px=config.robot_min_area_px,
         )
-        if not contours:
-            continue
-
-        largest = max(
-            contours,
-            key=cv2.contourArea,
-        )
-        hull = cv2.convexHull(largest)
-        if cv2.contourArea(hull) < config.robot_min_area_px:
-            continue
-
-        hulls.append(hull)
+        if best_hull is not None:
+            hulls.append(best_hull)
+        hulls.extend(rejected_large_hulls)
 
     return hulls
 
@@ -213,6 +316,7 @@ def process_cubes(
     now_s: float,
     config: WorldFrameConfig | None = None,
     occluders: Sequence[tuple[float, float]] = (),
+    robots: Sequence[RobotPose] = (),
 ) -> list[tuple[int, str, float, float, float]]:
     """Detects cubes, projects them to parallax-corrected world meters, and updates tracks.
 
@@ -224,6 +328,8 @@ def process_cubes(
         config: Optional vision and geometry configuration.
         occluders: Optional sequence of (x_m, y_m) robot positions in world meters
             that may occlude nearby cube tracks.
+        robots: Optional sequence of RobotPose objects used to dead-reckon
+            carried cubes hidden inside a robot's scoop.
 
     Returns:
         List of active tracked cubes as (track_id, color, x_m, y_m, confidence).
@@ -263,6 +369,7 @@ def process_cubes(
         floor_dets,
         now_s,
         occluders=occluders,
+        robots=robots,
     )
 
 
@@ -282,6 +389,33 @@ def _apply_robot_pose_offset(
     world_x = x_m + (forward_m * cos_theta - left_m * sin_theta)
     world_y = y_m + (forward_m * sin_theta + left_m * cos_theta)
     return world_x, world_y, final_theta
+
+
+def _is_marker_cut_by_image_edge(
+    contour: np.ndarray,
+    *,
+    image_width_px: int,
+    image_height_px: int,
+) -> bool:
+    """Returns whether a marker touches the image edge and has lost part of its area.
+
+    A marker that only grazes the edge (a robot parked at the border) keeps its full area and its
+    heading stays correct, so it still gives a pose.
+    """
+    x_px, y_px, width_px, height_px = cv2.boundingRect(contour)
+    x_end_px = x_px + width_px
+    y_end_px = y_px + height_px
+    is_touching_edge = (
+        x_px <= ROBOT_MARKER_EDGE_MARGIN_PX
+        or y_px <= ROBOT_MARKER_EDGE_MARGIN_PX
+        or x_end_px >= image_width_px - ROBOT_MARKER_EDGE_MARGIN_PX
+        or y_end_px >= image_height_px - ROBOT_MARKER_EDGE_MARGIN_PX
+    )
+    if not is_touching_edge:
+        return False
+
+    hull_area_px = float(cv2.contourArea(cv2.convexHull(contour)))
+    return hull_area_px < ROBOT_MARKER_MIN_EDGE_AREA_PX
 
 
 def _detect_triangle_robot_poses(
@@ -310,8 +444,30 @@ def _detect_triangle_robot_poses(
             hsv_frame,
             ranges,
         )
-        pose = triangle_pose(
+        best_contour, _best_hull, _rejected = _select_robot_marker(
+            hsv_frame,
             robot_mask,
+            min_area_px=config.robot_min_area_px,
+        )
+        if best_contour is None:
+            continue
+        if _is_marker_cut_by_image_edge(
+            best_contour,
+            image_width_px=frame.shape[1],
+            image_height_px=frame.shape[0],
+        ):
+            continue
+
+        filtered_mask = np.zeros_like(robot_mask)
+        cv2.drawContours(
+            filtered_mask,
+            [best_contour],
+            -1,
+            255,
+            thickness=-1,
+        )
+        pose = triangle_pose(
+            filtered_mask,
             min_area_px=config.robot_min_area_px,
             heading_rule=config.triangle_heading_rule,
         )

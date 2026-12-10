@@ -1,12 +1,17 @@
 """Unit tests for the pure stateful WorldPipeline."""
 
+import math
+
 import cv2
 import numpy as np
 from overhead_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
+    CUBE_CARRIED_MIN_CONFIDENCE,
+    CUBE_CARRIED_ZONE_X_M,
     CUBE_OCCLUDED_MIN_CONFIDENCE,
     DEFAULT_DETECTION_CONFIDENCE,
+    CubeColor,
     ObstacleKind,
     RobotName,
     VirtualSensorEvent,
@@ -41,30 +46,30 @@ def _make_arena_scene(
     if include_phineas:
         phineas_pts = np.array(
             [
-                [315, 300],
-                [255, 235],
-                [255, 365],
+                [335, 300],
+                [175, 255],
+                [175, 345],
             ],
             dtype=np.int32,
         )
         cv2.fillPoly(
             frame,
             [phineas_pts],
-            (0, 0, 255),
+            (200, 0, 133),
         )
     if include_ferb:
         ferb_pts = np.array(
             [
-                [615, 300],
-                [555, 235],
-                [555, 365],
+                [695, 300],
+                [535, 255],
+                [535, 345],
             ],
             dtype=np.int32,
         )
         cv2.fillPoly(
             frame,
             [ferb_pts],
-            (0, 75, 255),
+            (0, 255, 0),
         )
     if include_red_cube:
         cv2.rectangle(
@@ -193,3 +198,105 @@ def test_should_preserve_cube_id_when_cube_is_occluded_by_detected_robot() -> No
     assert len(reappeared.tracked_cubes) == 1
     assert reappeared.tracked_cubes[0][0] == initial_cube_id
     assert reappeared.tracked_cubes[0][4] == DEFAULT_DETECTION_CONFIDENCE
+
+
+def _make_ferb_push_scene(
+    *,
+    ferb_centroid_u: int,
+    include_yellow_cube: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    frame = np.full(
+        (600, 900, 3),
+        230,
+        dtype=np.uint8,
+    )
+    cv2.rectangle(
+        frame,
+        (40, 30),
+        (860, 570),
+        (0, 0, 0),
+        20,
+    )
+    ferb_pts = np.array(
+        [
+            [ferb_centroid_u + 106, 300],
+            [ferb_centroid_u - 53, 255],
+            [ferb_centroid_u - 53, 345],
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(
+        frame,
+        [ferb_pts],
+        (0, 255, 0),
+    )
+    if include_yellow_cube:
+        cube_u = ferb_centroid_u + 146
+        cv2.rectangle(
+            frame,
+            (cube_u - 10, 290),
+            (cube_u + 10, 310),
+            (0, 230, 230),
+            -1,
+        )
+
+    corners = detect_arena_corners(frame)
+    homography = compute_homography(
+        corners,
+        ARENA_WIDTH_M,
+        ARENA_HEIGHT_M,
+    )
+    return frame, homography
+
+
+def test_should_dead_reckon_carried_cube_into_zone_then_leave_it_when_robot_reverses() -> None:
+    config = WorldFrameConfig(
+        robot_names=(RobotName.FERB.value,),
+        robot_position_offsets_m={
+            RobotName.FERB.value: (0.0, 0.0),
+        },
+    )
+    pipeline = WorldPipeline(config)
+    start_frame, homography = _make_ferb_push_scene(
+        ferb_centroid_u=600,
+        include_yellow_cube=True,
+    )
+    zone_frame, _ = _make_ferb_push_scene(
+        ferb_centroid_u=735,
+        include_yellow_cube=False,
+    )
+    reverse_frame, _ = _make_ferb_push_scene(
+        ferb_centroid_u=600,
+        include_yellow_cube=False,
+    )
+
+    initial = pipeline.detect_and_track(
+        start_frame,
+        homography=homography,
+        now_s=0.0,
+    )
+    pushed = pipeline.detect_and_track(
+        zone_frame,
+        homography=homography,
+        now_s=0.5,
+    )
+    reversed_step = pipeline.detect_and_track(
+        reverse_frame,
+        homography=homography,
+        now_s=1.0,
+    )
+
+    assert len(initial.tracked_cubes) == 1
+    cube_id = initial.tracked_cubes[0][0]
+    assert initial.tracked_cubes[0][1] == CubeColor.YELLOW.value
+    assert len(pushed.tracked_cubes) == 1
+    assert pushed.tracked_cubes[0][0] == cube_id
+    assert pushed.tracked_cubes[0][2] >= CUBE_CARRIED_ZONE_X_M
+    assert pushed.tracked_cubes[0][4] >= CUBE_CARRIED_MIN_CONFIDENCE
+    assert len(reversed_step.tracked_cubes) == 1
+    assert reversed_step.tracked_cubes[0][0] == cube_id
+    assert math.isclose(
+        reversed_step.tracked_cubes[0][2],
+        pushed.tracked_cubes[0][2],
+        abs_tol=1e-6,
+    )

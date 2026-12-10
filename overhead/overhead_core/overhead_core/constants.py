@@ -32,6 +32,17 @@ CUBE_OCCLUSION_RADIUS_M: float = 0.25
 CUBE_OCCLUDED_GRACE_S: float = 10.0
 # Fleet requires >= 0.5 confidence, so occluded cubes keep their target id while pushed or carried.
 CUBE_OCCLUDED_MIN_CONFIDENCE: float = 0.7
+# Carried-cube dead reckoning (live Ferb AUTO measurement 2026-12-01, fleet commit ea65352):
+# camera zone edge ends at x=1.265 m (zone rect to 1.30 m), hiding pushed cubes before delivery.
+# Fleet is_cube_in_scoop accepts ahead in [0.02, 0.22] m and |lateral| <= 0.11 m;
+# is_cube_in_delivery_zone requires x >= 1.165 m and confidence >= 0.5.
+CUBE_CARRY_MIN_AHEAD_M: float = 0.04
+CUBE_CARRY_MAX_AHEAD_M: float = 0.28
+CUBE_CARRY_MAX_LATERAL_M: float = 0.12
+CUBE_CARRY_MAX_BACKWARD_STEP_M: float = 0.003
+CUBE_CARRIED_MIN_CONFIDENCE: float = 0.8
+CUBE_CARRIED_GRACE_S: float = 30.0
+CUBE_CARRIED_ZONE_X_M: float = 1.165
 
 # Detection parameters
 DEFAULT_MIN_AREA_PX: int = 150
@@ -80,12 +91,34 @@ class ViewerView(StrEnum):
 
 # Viewer pipeline geometry and detection defaults
 DEFAULT_DARK_THRESH: int = 70
-DEFAULT_ROBOT_MIN_AREA_PX: int = 1200
+# Phineas's purple range (H >= 118) overlaps blue cubes (H 118-125); five touching cubes are
+# ~2250 px whereas roof arrows are 14300-15000 px, so 5000 px keeps cube piles from becoming robots.
+DEFAULT_ROBOT_MIN_AREA_PX: int = 5000
+# Measured 2026-12-02 on the live 1280x720 frame: green and purple roof arrows have hull areas
+# 14300-15000 px and hull / minimum enclosing triangle 0.98-0.99 (a hand is 0.63). Median
+# saturation: green 193, purple 183. Median value: green 44, purple 71 (dark cardstock), so the
+# value floor only drops near-black pixels; skin does not fall in the green or purple hue bands.
+ROBOT_MARKER_MAX_AREA_PX: int = 22000
+ROBOT_MARKER_MIN_TRIANGLE_FILL: float = 0.75
+ROBOT_MARKER_MIN_SATURATION: int = 110
+# Green arrow drops to V 17-26 (median 17-22) under dark auto-exposure; 10 keeps the full arrow.
+ROBOT_MARKER_MIN_VALUE: int = 10
+# Rejected marker-colored blobs at least this big also hide cubes; a pile of five touching red
+# cubes is about 2250 px and must stay visible.
+ROBOT_MARKER_REJECT_EXCLUDE_MIN_AREA_PX: int = 3000
+# Live 2026-12-02 (Phineas run, 2978 frames): a purple arrow cut by the bottom edge flipped heading
+# by 200 deg once its hull fell to 9861 px (still correct at 12753 px). Parked at the left border
+# the arrow touches the edge but stays intact (14134-18723 px, correct heading); markers fully
+# inside the image never drop below 14949 px. Only a marker touching the edge AND smaller than
+# ROBOT_MARKER_MIN_EDGE_AREA_PX is treated as cut off and gives no pose.
+ROBOT_MARKER_EDGE_MARGIN_PX: int = 1
+ROBOT_MARKER_MIN_EDGE_AREA_PX: int = 12000
 ROBOT_HULL_DILATION_PX: int = 25
 DEFAULT_RECTIFY_PX_PER_M: float = 500.0
 HEADING_STEP_PX: float = 20.0
 METERS_TO_CM: float = 100.0
 EMPTY_DARK_PIXEL_MIN_COUNT: int = 1
+# A real tape corner never sits on the image border; a leaked floor region does.
 MIN_CORNER_BOUND_MARGIN_PX: float = 1.0
 
 # Default HSV ranges [H, S, V] matching overhead.yaml
@@ -93,9 +126,10 @@ DEFAULT_CUBE_HSV_RANGES: dict[
     str,
     list[tuple[tuple[int, int, int], tuple[int, int, int]]],
 ] = {
-    # Lower hue 110 excludes the blue delivery-zone background (~101); cubes are 118-125
+    # Lower hue 110 excludes the blue delivery-zone background (~101); cubes are 118-125.
+    # Upper hue 126 leaves 127+ to Phineas's purple arrow (128-134).
     CubeColor.BLUE.value: [
-        ((110, 45, 25), (135, 255, 255)),
+        ((110, 45, 25), (126, 255, 255)),
     ],
     CubeColor.YELLOW.value: [
         ((20, 100, 55), (35, 255, 255)),
@@ -106,17 +140,19 @@ DEFAULT_CUBE_HSV_RANGES: dict[
     ],
 }
 
-# Provisional name-to-color mapping until the team confirms which robot wears which triangle.
+# Roof arrows measured 2026-12-02: Phineas purple spans H 124-134 across auto-exposure drift
+# (dim frames H 124-129, median 126, S ~203, V ~53; normal frames H 128-134); Ferb green H 59-69
+# (V 17-26 under dark auto-exposure, so value floor 10 keeps the 14984 px arrow intact).
+# Green hue floor 50 stays above the yellow-green zone strip (36-52 and below 5000 px area).
 DEFAULT_ROBOT_HSV_RANGES: dict[
     str,
     list[tuple[tuple[int, int, int], tuple[int, int, int]]],
 ] = {
     RobotName.PHINEAS.value: [
-        ((0, 100, 100), (4, 255, 255)),
-        ((170, 100, 100), (180, 255, 255)),
+        ((118, 100, 10), (155, 255, 255)),
     ],
     RobotName.FERB.value: [
-        ((6, 150, 60), (20, 255, 255)),
+        ((50, 100, 10), (85, 255, 255)),
     ],
 }
 
@@ -152,8 +188,8 @@ CUBE_COLOR_BGR: dict[str, tuple[int, int, int]] = {
 }
 
 ROBOT_COLOR_BGR: dict[str, tuple[int, int, int]] = {
-    RobotName.PHINEAS.value: COLOR_BGR_GREEN,
-    RobotName.FERB.value: COLOR_BGR_MAGENTA,
+    RobotName.PHINEAS.value: COLOR_BGR_MAGENTA,
+    RobotName.FERB.value: COLOR_BGR_GREEN,
 }
 
 VIEWER_CORNER_LABELS: tuple[str, str, str, str] = (
@@ -214,17 +250,30 @@ HTTP_PATH_SNAPSHOT: str = "/snapshot.jpg"
 HTTP_PATH_FRAME: str = "/frame.jpg"
 HTTP_PATH_RECALIBRATE: str = "/recalibrate"
 HTTP_PATH_STATUS: str = "/status"
+HTTP_PATH_LOGS: str = "/logs"
 HTTP_QUERY_VIEW_KEY: str = "view"
 MSG_NO_FRAME_AVAILABLE: str = "No frame captured yet"
+CONTENT_TYPE_TEXT: str = "text/plain; charset=utf-8"
+LOG_BUFFER_MAX_LINES: int = 500
+LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
-# HTTP frame source defaults and logging
+# HTTP frame source defaults and logging.
+# Live 2026-12-01 (150 s Ferb AUTO clip): Windows viewer delivered 1197 frames at 8 fps with
+# no gap > 0.4 s, while blocking urlopen (1.0 s) on WSL2 caused 24 timeouts and 0.5-3 s stops.
 HTTP_URL_PREFIX: str = "http://"
 HTTPS_URL_PREFIX: str = "https://"
 HTTP_URL_PREFIXES: tuple[str, str] = (
     HTTP_URL_PREFIX,
     HTTPS_URL_PREFIX,
 )
-HTTP_FRAME_TIMEOUT_S: float = 1.0
+HTTP_FRAME_TIMEOUT_S: float = 0.5
+HTTP_POLL_PERIOD_S: float = 0.02
+HTTP_FRAME_MAX_AGE_S: float = 0.4
+HTTP_RECONNECT_S: float = 0.2
+HTTP_FIRST_FRAME_WAIT_S: float = 2.0
+HTTP_GET_METHOD: str = "GET"
+HTTP_HEADER_CONNECTION: str = "Connection"
+HTTP_CONNECTION_KEEP_ALIVE: str = "keep-alive"
 HTTP_ERROR_KEY_PREFIX: str = "http"
 URL_ERROR_KEY_PREFIX: str = "url"
 IO_ERROR_KEY_PREFIX: str = "io"
@@ -242,10 +291,14 @@ CONTENT_TYPE_JSON: str = "application/json; charset=utf-8"
 CONTENT_TYPE_MJPEG: str = f"multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}"
 CACHE_CONTROL_NO_CACHE: str = "no-cache, no-store, must-revalidate"
 
-# Arena calibration validation thresholds
+# Arena calibration validation thresholds.
+# Measured on 9 real 1280x720 fixtures: opposite sides differ by <= 4.4% and all interior
+# angles are within 3.2 deg of 90 deg; prevents skewed startup calibrations (2026-12-02).
 QUAD_POINT_DIMS: int = 2
 MIN_ARENA_AREA_FRACTION: float = 0.25
 ARENA_ASPECT_TOLERANCE_RATIO: float = 0.15
+ARENA_OPPOSITE_SIDE_TOLERANCE_RATIO: float = 0.08
+ARENA_CORNER_ANGLE_TOLERANCE_RAD: float = math.radians(7.0)
 
 # Camera state machine timing defaults
 NO_FRAME_TIMEOUT_S: float = 0.5
@@ -256,6 +309,17 @@ CAMERA_RETRY_S: float = 1.0
 # 0.55 over 0.8 s keeps the pose usable for the full hold window instead of dropping at 0.25 s.
 ROBOT_HOLD_S: float = 0.8
 ROBOT_HOLD_MIN_CONFIDENCE: float = 0.55
+
+# Temporal pose gate defaults (2026-12-01 clip: hand caused 20-55 cm, 130-180 deg jumps).
+# Rejects isolated jumps; accepts a relocated robot after 4 frames (~0.2 s at 20 Hz).
+# Robots turn at most ~0.9 rad/s, so 0.5 + 3.0 * dt rad rejects 180-200 deg heading flips.
+ROBOT_GATE_MAX_JUMP_M: float = 0.20
+ROBOT_GATE_MAX_SPEED_MPS: float = 0.40
+ROBOT_GATE_MAX_TURN_RAD: float = 0.5
+ROBOT_GATE_MAX_TURN_RATE_RADPS: float = 3.0
+ROBOT_GATE_CONFIRM_FRAMES: int = 4
+ROBOT_GATE_CONFIRM_TOLERANCE_M: float = 0.05
+ROBOT_GATE_CONFIRM_TOLERANCE_RAD: float = 0.35
 
 # Velocity estimation defaults
 VELOCITY_SMOOTHING_ALPHA: float = 0.5
@@ -271,11 +335,16 @@ VELOCITY_MAX_GAP_S: float = 0.5
 ROBOT_HALF_WIDTH_M: float = 0.0805
 CUBE_HALF_DIAGONAL_M: float = 0.0177
 POSE_ERROR_MARGIN_M: float = 0.015
-RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M
+# Trimmed by 3 cm after the 2026-12-02 runs: the half-width circle looked too wide in the viewer
+# and the team asked for a tighter red keep-out.
+RED_CUBE_SAFETY_TRIM_M: float = 0.03
+RED_CUBE_SAFETY_M: float = ROBOT_HALF_WIDTH_M - RED_CUBE_SAFETY_TRIM_M
 # Robot keep-out radius against other robots: the scoop reaches 0.145 m ahead of the centre
 # (measured from the photos) plus half of the pose error margin, since both robots carry it.
 ROBOT_SCOOP_REACH_M: float = 0.145
-ROBOT_SAFETY_M: float = ROBOT_SCOOP_REACH_M + POSE_ERROR_MARGIN_M / 2
+# Trimmed by 3 cm on 2026-12-02, like the red circle: the team found the robot ring too wide.
+ROBOT_SAFETY_TRIM_M: float = 0.03
+ROBOT_SAFETY_M: float = ROBOT_SCOOP_REACH_M + POSE_ERROR_MARGIN_M / 2 - ROBOT_SAFETY_TRIM_M
 CUBE_SAFETY_M: float = CUBE_HALF_DIAGONAL_M + POSE_ERROR_MARGIN_M
 CARRY_EXTENSION_M: float = 0.025
 
@@ -409,7 +478,7 @@ class TriangleHeadingRule(StrEnum):
 
 # ArUco and triangle robot marker detection defaults
 DEFAULT_ROBOT_DETECTOR: RobotDetector = RobotDetector.TRIANGLE
-DEFAULT_TRIANGLE_HEADING_RULE: TriangleHeadingRule = TriangleHeadingRule.LONGEST_SIDE_NORMAL
+DEFAULT_TRIANGLE_HEADING_RULE: TriangleHeadingRule = TriangleHeadingRule.OPPOSITE_SHORTEST_SIDE
 DEFAULT_ARUCO_DICTIONARY: str = "DICT_4X4_50"
 ARUCO_ID_PHINEAS: int = 0
 ARUCO_ID_FERB: int = 1
@@ -424,8 +493,30 @@ ERR_UNKNOWN_ARUCO_DICTIONARY_FMT: str = "Unknown ArUco dictionary: '{}'."
 ERR_UNKNOWN_ROBOT_DETECTOR_FMT: str = "Unknown robot detector: '{}'."
 ERR_UNKNOWN_TRIANGLE_HEADING_RULE_FMT: str = "Unknown triangle heading rule: '{}'."
 
-# Upper area bound rejecting large non-cube blobs such as robot markers
+# Upper area bound for a single cube blob and shape/clump splitting thresholds.
+# Real-camera measurements (1280x720 rectified):
+# - Single cubes: yellow 459-483 px, blue ~435 px, red 360-400 px; aspect <= 1.3, solidity >= 0.95
+# - Clump of 3 touching blue cubes: 1304 px, solidity 0.78
+# - Red plastic strips (non-cube): 3792 px, aspect 1.5, solidity 0.77
+# - Robot triangles: 1500-3900 px, solidity ~0.9-0.95
 MAX_CUBE_AREA_PX: int = 1000
+EXPECTED_CUBE_AREA_PX: float = 450.0
+MIN_CLUMP_CUBES: int = 2
+MAX_CUBE_CLUMP_CUBES: int = 5
+CUBE_SINGLE_MAX_ASPECT: float = 2.0
+CUBE_SINGLE_MIN_SOLIDITY: float = 0.85
+# A blob above this area is never one cube (yellow cube at the arena edge measured 638 px).
+CUBE_SINGLE_MAX_AREA_PX: float = 720.0
+# Two cubes partly hidden measured 657 px with solidity 0.79: treat as a pair, not as noise.
+CUBE_CLUMP_MIN_AREA_PX: float = 560.0
+CUBE_CLUMP_MIN_SOLIDITY: float = 0.60
+CUBE_CLUMP_MAX_SOLIDITY: float = 0.88
+CUBE_CLUMP_MAX_ASPECT: float = 3.0
+CUBE_CLUMP_KMEANS_SEED: int = 0
+CUBE_CLUMP_KMEANS_ATTEMPTS: int = 10
+CUBE_CLUMP_KMEANS_MAX_ITER: int = 20
+CUBE_CLUMP_KMEANS_EPSILON: float = 1.0
+CUBE_CLUMP_MASK_FOREGROUND: int = 255
 
 # Safety overlay colors, geometry, and blending constants
 COLOR_BGR_AMBER: tuple[int, int, int] = (0, 191, 255)
@@ -450,8 +541,8 @@ STATUS_FLOAT_PRECISION: int = 3
 
 # Robot link check defaults, web status schema keys, and diagnostic messages
 DEFAULT_ROBOT_HOSTS: tuple[str, ...] = (
-    "10.76.16.46",
-    "10.76.16.45",
+    "192.168.1.104",
+    "192.168.1.103",
 )
 DEFAULT_ROBOT_WEB_PORT: int = 8081
 DEFAULT_ROBOT_LINK_LISTEN_S: float = 15.0

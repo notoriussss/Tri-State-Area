@@ -1,11 +1,15 @@
 """Arena quadrilateral validation for honest camera calibration."""
 
+import math
+
 import cv2
 import numpy as np
 
 from overhead_core.constants import (
     ARENA_ASPECT_TOLERANCE_RATIO,
+    ARENA_CORNER_ANGLE_TOLERANCE_RAD,
     ARENA_HEIGHT_M,
+    ARENA_OPPOSITE_SIDE_TOLERANCE_RATIO,
     ARENA_WIDTH_M,
     MIN_ARENA_AREA_FRACTION,
     MIN_CORNER_BOUND_MARGIN_PX,
@@ -41,6 +45,55 @@ def _has_valid_quad_order(pts: np.ndarray) -> bool:
     return bool(is_ordered)
 
 
+def _has_matching_opposite_sides(pts: np.ndarray) -> bool:
+    """Checks that bottom/top and left/right edge lengths match within tolerance."""
+    bl, br, tr, tl = pts.astype(np.float64)
+    bottom_len_px = float(np.linalg.norm(br - bl))
+    top_len_px = float(np.linalg.norm(tr - tl))
+    left_len_px = float(np.linalg.norm(bl - tl))
+    right_len_px = float(np.linalg.norm(br - tr))
+
+    max_horiz_px = max(bottom_len_px, top_len_px)
+    max_vert_px = max(left_len_px, right_len_px)
+    if max_horiz_px <= 0.0 or max_vert_px <= 0.0:
+        return False
+
+    horiz_mismatch = abs(bottom_len_px - top_len_px) / max_horiz_px
+    vert_mismatch = abs(left_len_px - right_len_px) / max_vert_px
+    return (
+        horiz_mismatch <= ARENA_OPPOSITE_SIDE_TOLERANCE_RATIO
+        and vert_mismatch <= ARENA_OPPOSITE_SIDE_TOLERANCE_RATIO
+    )
+
+
+def _has_right_corner_angles(pts: np.ndarray) -> bool:
+    """Checks that every interior corner angle is within tolerance of pi/2."""
+    pts_f64 = pts.astype(np.float64)
+    right_angle_rad = math.pi / 2.0
+    for idx in range(QUAD_VERTEX_COUNT):
+        prev_pt = pts_f64[(idx - 1) % QUAD_VERTEX_COUNT]
+        curr_pt = pts_f64[idx]
+        next_pt = pts_f64[(idx + 1) % QUAD_VERTEX_COUNT]
+        vec_a = prev_pt - curr_pt
+        vec_b = next_pt - curr_pt
+        norm_product = float(np.linalg.norm(vec_a) * np.linalg.norm(vec_b))
+        if norm_product <= 0.0:
+            return False
+
+        cos_angle = float(
+            np.clip(
+                np.dot(vec_a, vec_b) / norm_product,
+                -1.0,
+                1.0,
+            )
+        )
+        angle_rad = float(np.arccos(cos_angle))
+        if abs(angle_rad - right_angle_rad) > ARENA_CORNER_ANGLE_TOLERANCE_RAD:
+            return False
+
+    return True
+
+
 def _has_valid_aspect_ratio(
     pts: np.ndarray,
     *,
@@ -65,24 +118,29 @@ def _has_valid_aspect_ratio(
     return relative_error <= ARENA_ASPECT_TOLERANCE_RATIO
 
 
-def _are_corners_on_image_bounds(
+def _has_corner_on_image_edge(
     pts: np.ndarray,
     *,
     image_width_px: int,
     image_height_px: int,
 ) -> bool:
-    """Checks whether all four corners sit on the image perimeter.
-
-    This is what the corner detector returns on a blank or black frame, so it is never a real
-    arena border.
-    """
+    """Checks whether any corner lies within MIN_CORNER_BOUND_MARGIN_PX of an image edge."""
     on_x_edge = (pts[:, 0] <= MIN_CORNER_BOUND_MARGIN_PX) | (
         pts[:, 0] >= image_width_px - 1 - MIN_CORNER_BOUND_MARGIN_PX
     )
     on_y_edge = (pts[:, 1] <= MIN_CORNER_BOUND_MARGIN_PX) | (
         pts[:, 1] >= image_height_px - 1 - MIN_CORNER_BOUND_MARGIN_PX
     )
-    return bool(np.all(on_x_edge & on_y_edge))
+    return bool(np.any(on_x_edge | on_y_edge))
+
+
+def _has_valid_quad_geometry(pts: np.ndarray) -> bool:
+    """Checks vertex order, opposite-side symmetry, and corner squareness."""
+    return (
+        _has_valid_quad_order(pts)
+        and _has_matching_opposite_sides(pts)
+        and _has_right_corner_angles(pts)
+    )
 
 
 def validate_arena_quad(
@@ -103,7 +161,9 @@ def validate_arena_quad(
         arena_height_m: Physical arena height along world +y in meters.
 
     Returns:
-        True if the quad is convex in [BL, BR, TR, TL] order, is not the image perimeter itself,
+        True if the quad is convex in [BL, BR, TR, TL] order, has opposite sides matching
+        within ARENA_OPPOSITE_SIDE_TOLERANCE_RATIO, has all four interior angles within
+        ARENA_CORNER_ANGLE_TOLERANCE_RAD of pi/2, has no corner on the image edge,
         covers at least MIN_ARENA_AREA_FRACTION of the image, and matches the physical aspect ratio
         within ARENA_ASPECT_TOLERANCE_RATIO.
     """
@@ -124,15 +184,14 @@ def validate_arena_quad(
     if pts.shape != expected_shape or not bool(np.all(np.isfinite(pts))):
         return False
 
-    if not _has_valid_quad_order(pts):
+    if not _has_valid_quad_geometry(pts):
         return False
 
-    is_image_bounds = _are_corners_on_image_bounds(
+    if _has_corner_on_image_edge(
         pts,
         image_width_px=image_width_px,
         image_height_px=image_height_px,
-    )
-    if is_image_bounds:
+    ):
         return False
 
     quad_area_px = float(cv2.contourArea(pts))

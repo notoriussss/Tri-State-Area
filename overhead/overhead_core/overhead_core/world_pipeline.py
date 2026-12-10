@@ -12,6 +12,7 @@ from overhead_core.constants import (
     ROBOT_HOLD_S,
     ObstacleKind,
 )
+from overhead_core.robot_gate import RobotGate
 from overhead_core.robot_hold import RobotHoldFilter
 from overhead_core.tracker import CubeTracker
 from overhead_core.types import (
@@ -73,6 +74,7 @@ class WorldPipeline:
         self._zone_rect = zone_rect
         self._near_red_m = near_red_m
         self._tracker = CubeTracker()
+        self._robot_gate = RobotGate()
         self._robot_hold = RobotHoldFilter(
             world_config.robot_names,
             hold_s=hold_s,
@@ -98,10 +100,14 @@ class WorldPipeline:
             DetectionStepResult with active tracked cubes, raw seen robots,
             held robot poses, and whether all configured robots are visible.
         """
-        seen_robots = detect_robot_poses(
+        raw_seen_robots = detect_robot_poses(
             frame,
             homography=homography,
             config=self._world_config,
+        )
+        seen_robots = self._robot_gate.update(
+            raw_seen_robots,
+            now_s,
         )
         hold_result = self._robot_hold.update(
             seen_robots,
@@ -115,6 +121,7 @@ class WorldPipeline:
             now_s=now_s,
             config=self._world_config,
             occluders=occluders,
+            robots=hold_result.poses,
         )
         return DetectionStepResult(
             tracked_cubes=tracked_cubes,

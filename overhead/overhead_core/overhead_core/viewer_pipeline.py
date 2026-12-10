@@ -48,7 +48,6 @@ from overhead_core.constants import (
     MASK_OVERLAY_ALPHA,
     MAX_CUBE_AREA_PX,
     METERS_TO_CM,
-    MIN_CORNER_BOUND_MARGIN_PX,
     PLACEHOLDER_HINT_Y_PX,
     PLACEHOLDER_TEXT_X_PX,
     PLACEHOLDER_TEXT_Y_PX,
@@ -167,21 +166,6 @@ def _normalize_hsv_config(
     return ViewerHsvConfig(cube_ranges=hsv_config)
 
 
-def _are_corners_image_bounds(
-    corners: np.ndarray,
-    width_px: int,
-    height_px: int,
-) -> bool:
-    """Checks whether all four detected corners lie directly on the image perimeter."""
-    on_x_edge = (corners[:, 0] <= MIN_CORNER_BOUND_MARGIN_PX) | (
-        corners[:, 0] >= width_px - 1 - MIN_CORNER_BOUND_MARGIN_PX
-    )
-    on_y_edge = (corners[:, 1] <= MIN_CORNER_BOUND_MARGIN_PX) | (
-        corners[:, 1] >= height_px - 1 - MIN_CORNER_BOUND_MARGIN_PX
-    )
-    return bool(np.all(on_x_edge & on_y_edge))
-
-
 def calibrate_frame(
     frame_bgr: np.ndarray,
     *,
@@ -228,12 +212,7 @@ def calibrate_frame(
         arena_width_m=arena_width_m,
         arena_height_m=arena_height_m,
     )
-    is_image_bounds = _are_corners_image_bounds(
-        corners,
-        width_px,
-        height_px,
-    )
-    if not is_valid_quad or is_image_bounds:
+    if not is_valid_quad:
         return None, None
 
     homography = compute_homography(

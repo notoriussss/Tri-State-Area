@@ -7,7 +7,7 @@ Docker Desktop on Windows 11 runs containers inside a separate NAT/bridge VM. Fa
 Using a dedicated WSL2 distro (`tsa-ros`, imported from `tri-state-area/overhead:lyrical`) avoids that gap:
 
 1. **WSL2 `networkingMode=mirrored`** mirrors the Windows host Wi-Fi interface directly into WSL2, so the distro uses the real Wi-Fi IP and DDS locators are reachable from the robots.
-2. **Fast DDS `ROS_STATIC_PEERS`** (`10.76.16.46;10.76.16.45`, set only on the PC in `overhead/wsl/robots.env`) performs unicast discovery directly to both robots even when the campus Wi-Fi blocks multicast.
+2. **Fast DDS `ROS_STATIC_PEERS`** (`192.168.1.104;192.168.1.103`, set only on the PC in `overhead/wsl/robots.env`) performs unicast discovery directly to both robots even when the campus Wi-Fi blocks multicast.
 
 ## Files
 
@@ -36,7 +36,7 @@ Using a dedicated WSL2 distro (`tsa-ros`, imported from `tri-state-area/overhead
    .\setup-wsl.ps1 -Apply
    ```
 
-   Pass `-InstallDir <path>` to override `%LOCALAPPDATA%\tsa-ros` or `-RobotSubnet <cidr>` to override `10.76.16.0/24`.
+   Pass `-InstallDir <path>` to override `%LOCALAPPDATA%\tsa-ros` or `-RobotSubnet <cidr>` to override `192.168.1.0/24`.
 
 4. **Restart WSL** so `networkingMode=mirrored` in `~/.wslconfig` takes effect (unless you passed `-Restart` in step 3):
 
@@ -98,17 +98,27 @@ relay) inside `tsa-ros`, waits until the Perry panel answers and prints the pose
 on its own web status:
 
 ```powershell
-.\start-live.ps1              # start everything (use -NoPerrySim when the real Perry is present)
+.\start-live.ps1              # start everything with the Perry simulator
 .\start-live.ps1 -Stop        # stop the WSL stack (and the viewer only if this script started it)
 ```
 
-`live.launch.py` starts the Perry simulator first and the overhead node four seconds later. Started
+### With the real Perry
+
+When the physical Perry host is running its web panel (for example `http://192.168.1.111:8000`), pass `-PerryUrl`:
+
+```powershell
+.\start-live.ps1 -PerryUrl http://192.168.1.111:8000
+```
+
+This disables the Perry simulator, launches `overhead/wsl/perry_bridge.py` inside `tsa-ros` with `PERRY_API` set to that URL (expiring cached `/status` snapshots older than `2.0 s` so a dropped HTTP link falls back to `STOP`), and prints Perry's current arbiter state. If it reports `STOP`, press `Habilitar zona (FREE)` on Perry's web panel before letting the robots enter.
+
+`live.launch.py` starts the Perry simulator (or bridge) first and the overhead node four seconds later. Started
 in the same instant, the two participants raced for the same DDS ports and the robots never
 matched the simulator.
 
 Robot addresses (site config, change them in `robots.env`, `robots.yaml` and the `-RobotHosts`
-default of `start-live.ps1` when the Wi-Fi changes): Phineas `10.76.16.46`, Ferb `10.76.16.45`
-on `AP-Prototipos` as of 2026-12-01 (they were `10.217.177.13` and `.198` on `paquidermos`).
+default of `start-live.ps1` when the Wi-Fi changes): Phineas `192.168.1.104`, Ferb `192.168.1.103`
+on `CevicheRed 2.0` as of 2026-12-02 (before: `10.76.16.46` / `.45` on `AP-Prototipos`, `10.217.177.13` / `.198` on `paquidermos`).
 
 ## Troubleshooting
 
@@ -135,7 +145,7 @@ message type gives up after about 1 s; pass the type, for example
 
 - **`ros2 node list` does not show `collector_node` for both robots:**
   - Verify inside WSL that `collector_node` appears for both robots (`.\setup-wsl.ps1 -Run "ros2 node list"`).
-  - Confirm both PC and robots are on the same Wi-Fi subnet (`10.76.16.0/24`) and ping `10.76.16.46` and `10.76.16.45`.
+  - Confirm both PC and robots are on the same Wi-Fi subnet (`192.168.1.0/24`) and ping `192.168.1.104` and `192.168.1.103`.
   - Check `overhead/overhead_ros/config/robots.yaml` and `overhead/wsl/robots.env` if robot IPs changed.
 - **Hyper-V firewall blocking inbound DDS packets:**
   - In Windows 11 mirrored mode, WSL2 inbound traffic is governed by the Hyper-V firewall even when a standard Windows Firewall rule exists. Verify in an elevated PowerShell:
@@ -146,7 +156,7 @@ message type gives up after about 1 s; pass the type, for example
 - **Windows network profile set to `Public` instead of `Private`:**
   - Windows often classifies campus Wi-Fi as `Public`, which drops unsolicited inbound traffic unless rules apply to `Any` profile. `setup-wsl.ps1` creates `'TSA ROS DDS'` on `Profile Any`, or you can inspect profiles with `Get-NetConnectionProfile`.
 - **Robot web endpoint unreachable (`WEB_UNREACHABLE`):**
-  - Test directly from Windows or WSL: `curl http://10.76.16.46:8081/api/status` and `curl http://10.76.16.45:8081/api/status`.
+  - Test directly from Windows or WSL: `curl http://192.168.1.104:8081/api/status` and `curl http://192.168.1.103:8081/api/status`.
 
 ## Rollback
 
