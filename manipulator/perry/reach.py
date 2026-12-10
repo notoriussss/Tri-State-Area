@@ -15,6 +15,7 @@ from math import atan2, degrees, hypot
 import time
 
 from kinematics import angle_to_us
+from motion import JointLimits, drop_subresolution_steps, plan_move
 
 ARM = ["hombro", "codo", "muneca"]
 
@@ -23,12 +24,31 @@ class OutOfTable(ValueError):
     pass
 
 
+def reach_correction_cm(cfg, r):
+    """Extra distance (cm) to ask the taught table for at `r`, from reach.r_correction_cm.
+
+    why: measured with a side camera (08-12), the gripper lands short of the requested r after the
+    support spring change. The list is [[r_cm, correction_cm], ...] sorted by r; it is linearly
+    interpolated and constant beyond its ends. Empty or missing means no correction.
+    """
+    points = sorted(cfg["reach"].get("r_correction_cm", []))
+    if not points:
+        return 0.0
+    if r <= points[0][0]:
+        return points[0][1]
+    for (r0, c0), (r1, c1) in zip(points, points[1:]):
+        if r <= r1:
+            return c0 + (c1 - c0) * (r - r0) / (r1 - r0)
+    return points[-1][1]
+
+
 def interp_reach(cfg, r, level="grip"):
     """Pulsos de hombro, codo y muñeca para la distancia r (cm), interpolando la tabla."""
     rows = sorted(cfg["reach"]["rows"], key=lambda row: row["r"])
     r_max = min(rows[-1]["r"], cfg["reach"].get("max_r", rows[-1]["r"]))
     if not rows[0]["r"] <= r <= r_max:
         raise OutOfTable(f"r = {r:.1f} cm fuera de alcance [{rows[0]['r']}, {r_max}]")
+    r = min(max(r + reach_correction_cm(cfg, r), rows[0]["r"]), rows[-1]["r"])
     for lo, hi in zip(rows, rows[1:]):
         if lo["r"] <= r <= hi["r"]:
             t = (r - lo["r"]) / (hi["r"] - lo["r"]) if hi["r"] > lo["r"] else 0.0
@@ -68,21 +88,113 @@ def move_via_top(m, cfg, target, precise_base=True):
     precise_base=False gira la base directo (sin compensar el juego): sirve para contenedores
     y poses fijas, donde un ida y vuelta solo sacude el cubo.
     """
-    ch = {j: cfg["joints"][j]["channel"] for j in cfg["joints"]}
     if at_rest(m, cfg):
         unfold_rest(m, cfg)
-    for j in ARM:
-        m.set_us(ch[j], cfg["travel"][j]); m.wait()
-    if "base" in target:
-        if precise_base:
-            set_base(m, cfg, target["base"])
+    move_joints(m, cfg, {j: cfg["travel"][j] for j in ARM})
+    turn = {"base": target["base"]} if "base" in target and not precise_base else {}
+    turn.update({j: target[j] for j in ("giro", "codo", "muneca") if j in target})
+    if "base" in target and precise_base:
+        if cfg.get("motion", {}).get("simultaneous", False):
+            # The undershoot only has to happen BEFORE the final base move, not before giro, codo
+            # and muneca (hombro is still at travel height), so they share its trajectory.
+            turn["base"] = target["base"] - cfg["joints"]["base"]["backlash_us"]
+            move_joints(m, cfg, turn)
+            move_joints(m, cfg, {"base": target["base"]})
+            turn = {}
         else:
-            m.set_us(ch["base"], target["base"]); m.wait()
-    for j in ("giro", "codo", "muneca"):
-        if j in target:
-            m.set_us(ch[j], target[j]); m.wait()
+            set_base(m, cfg, target["base"])
+    # With the flag on, everything that is not the precise (ordered) base approach moves together:
+    # base turning at travel height, giro and the wrist/elbow opening. hombro stays last and slow.
+    move_joints(m, cfg, turn)
     if "hombro" in target:
         lower_shoulder(m, cfg, target["hombro"])
+
+
+def move_joints(m, cfg, goal, cascade_s=0.0):
+    """Moves independent joints to `goal` ({joint: pulse}), together when the flag is on.
+
+    With cfg["motion"]["simultaneous"] false (default) it does exactly the legacy thing: one
+    set_us + wait per joint, in the order of `goal`. With it true, one synchronized trajectory
+    from motion.plan_move is streamed so every joint arrives at the same time. Callers must
+    only pass joints whose order does not matter, or use cascade_s for ordered ones (never the
+    base backlash final move, the slow shoulder descent or the push).
+
+    cascade_s > 0 (with the flag on) turns it into a CASCADE for ordered joints: the order of
+    `goal` is the priority order and each joint starts cascade_s after the previous one, so the
+    order is kept while the moves overlap in time. Flag off ignores it (legacy sequence).
+
+    Falls back to the sequential path if any joint reads de-energized (<= 0 us) or has no
+    limits in cfg["motion"]["joints"]: a jump from 0 us is what the legacy path avoids too.
+    """
+    ch = {j: cfg["joints"][j]["channel"] for j in goal}
+    motion = cfg.get("motion", {})
+    if goal and motion.get("simultaneous", False):
+        samples = _plan_synchronized(m, cfg, goal, ch, cascade_s)
+        if samples is not None:
+            _run_synchronized(m, cfg, ch, samples)
+            return
+    for j, us in goal.items():
+        m.set_us(ch[j], us); m.wait()
+
+
+def _read_start(m, ch):
+    """Current pulse per channel, or None if any reading fails or is not energized."""
+    try:
+        start = {ch[j]: m.get_us(ch[j]) for j in ch}
+    except Exception:
+        return None
+    return start if all(us is not None and us > 0 for us in start.values()) else None
+
+
+def _plan_synchronized(m, cfg, goal, ch, cascade_s=0.0):
+    """Plans the trajectory BEFORE any servo moves; None (with a log line) means go sequential.
+
+    Planning first means a bad config or a de-energized servo is caught while the arm is still,
+    never half way through a move.
+    """
+    motion = cfg["motion"]
+    start = _read_start(m, ch)
+    if start is None:
+        print("  [aviso] motion.simultaneous: un servo sin energia o sin lectura, voy secuencial")
+        return None
+    try:
+        limits = {ch[j]: JointLimits(**motion["joints"][j]) for j in goal}
+        samples = plan_move(
+            start,
+            {ch[j]: us for j, us in goal.items()},
+            limits,
+            profile=motion.get("profile", "trapezoid"),
+            servo_period_s=motion["servo_period_s"],
+            delays={ch[j]: i * cascade_s for i, j in enumerate(goal)} if cascade_s > 0 else None,
+        )
+        return drop_subresolution_steps(samples, motion.get("min_step_us", 0.0))
+    except (KeyError, TypeError, ValueError) as e:
+        print(f"  [aviso] motion.simultaneous: config invalida ({e!r}), voy secuencial")
+        return None
+
+
+def _run_synchronized(m, cfg, ch, samples):
+    # The Maestro's own speed/acceleration caps (cfg speed/acceleration) would lag behind the
+    # streamed targets and distort the profile, so they are lifted while it plays.
+    for c in ch.values():
+        m.set_speed(c, 0)
+        m.set_acceleration(c, 0)
+    try:
+        m.run_trajectory(samples)
+        m.wait()
+        # why: with speed 0 the Maestro reports "arrived" as soon as the last target is sent, but the
+        # real servos still need a moment; the next step (lowering, closing the gripper) must not
+        # start while the arm is still settling.
+        time.sleep(cfg["motion"].get("settle_s", 0.0))
+    finally:
+        for c in ch.values():
+            m.set_speed(c, cfg["speed"])
+            m.set_acceleration(c, cfg["acceleration"])
+
+
+def _stagger_s(cfg):
+    """Delay between consecutive joints of a cascade (0 disables the overlap)."""
+    return cfg.get("motion", {}).get("stagger_s", 0.0)
 
 
 def rest_pose(cfg):
@@ -123,9 +235,8 @@ def unfold_rest(m, cfg):
     With the shoulder forward and the elbow still folded the gripper would drop onto the
     cubes in the zone, so the wrist and elbow open first and the shoulder comes last.
     """
-    for j in ("muneca", "codo", "hombro"):
-        m.set_us(cfg["joints"][j]["channel"], cfg["travel"][j])
-        m.wait()
+    order = ("muneca", "codo", "hombro")
+    move_joints(m, cfg, {j: cfg["travel"][j] for j in order}, _stagger_s(cfg))
 
 
 def go_rest(m, cfg):
@@ -139,9 +250,8 @@ def go_rest(m, cfg):
         return
     rest = rest_pose(cfg)
     move_via_top(m, cfg, {"base": rest["base"]}, precise_base=False)
-    for j in (*ARM, "giro"):
-        m.set_us(cfg["joints"][j]["channel"], rest[j])
-        m.wait()
+    fold = {j: rest[j] for j in (*ARM, "giro")}
+    move_joints(m, cfg, fold, _stagger_s(cfg))
 
 
 def push(m, cfg, start, end, direction):

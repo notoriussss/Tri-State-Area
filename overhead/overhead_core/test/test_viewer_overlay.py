@@ -10,11 +10,14 @@ from overhead_core.constants import (
     DEFAULT_RECTIFY_PX_PER_M,
     RECTIFY_MARGIN_M,
     RED_CUBE_SAFETY_M,
-    ROBOT_SAFETY_M,
+    ROBOT_FOOTPRINT_RADIUS_M,
+    ROBOT_SAFETY_RING_THICKNESS_PX,
+    ROBOT_SCOOP_REACH_M,
     CollisionLevel,
     CubeColor,
     RobotName,
 )
+from overhead_core.obstacles import robot_footprint_circles
 from overhead_core.types import RobotPose
 from overhead_core.viewer_overlay import (
     draw_safety_overlay,
@@ -107,7 +110,7 @@ def test_should_draw_red_dominant_ring_when_robot_is_stop() -> None:
     free_gap_m = COLLISION_STOP_DIST_M / 2.0
     ferb = _pose(
         RobotName.FERB.value,
-        phineas.x + ROBOT_SAFETY_M + free_gap_m,
+        phineas.x + ROBOT_SCOOP_REACH_M + free_gap_m,
         0.35,
         theta_rad=math.pi,
     )
@@ -117,11 +120,12 @@ def test_should_draw_red_dominant_ring_when_robot_is_stop() -> None:
         velocities={},
         config=SafetyConfig(),
     )
-    pu, pv = world_to_rectified_px(
-        phineas.x,
-        phineas.y,
+    fx_m, fy_m, fr_m = robot_footprint_circles(phineas)[0]
+    fu, fv = world_to_rectified_px(
+        fx_m,
+        fy_m,
     )
-    ring_radius_px = int(round(ROBOT_SAFETY_M * DEFAULT_RECTIFY_PX_PER_M))
+    ring_radius_px = int(round(fr_m * DEFAULT_RECTIFY_PX_PER_M))
 
     annotated = draw_safety_overlay(
         blank,
@@ -129,8 +133,8 @@ def test_should_draw_red_dominant_ring_when_robot_is_stop() -> None:
         [phineas, ferb],
     )
     ring_patch = annotated[
-        pv - ring_radius_px - 1 : pv - ring_radius_px + 2,
-        pu - 1 : pu + 2,
+        fv - ring_radius_px - 1 : fv - ring_radius_px + 2,
+        fu - 1 : fu + 2,
     ]
 
     assert safety.per_robot[RobotName.PHINEAS.value].assessment.level == CollisionLevel.STOP
@@ -152,11 +156,12 @@ def test_should_draw_green_dominant_ring_when_robot_is_clear() -> None:
         velocities={},
         config=SafetyConfig(),
     )
-    pu, pv = world_to_rectified_px(
-        phineas.x,
-        phineas.y,
+    fx_m, fy_m, fr_m = robot_footprint_circles(phineas)[0]
+    fu, fv = world_to_rectified_px(
+        fx_m,
+        fy_m,
     )
-    ring_radius_px = int(round(ROBOT_SAFETY_M * DEFAULT_RECTIFY_PX_PER_M))
+    ring_radius_px = int(round(fr_m * DEFAULT_RECTIFY_PX_PER_M))
 
     annotated = draw_safety_overlay(
         blank,
@@ -164,8 +169,8 @@ def test_should_draw_green_dominant_ring_when_robot_is_clear() -> None:
         [phineas],
     )
     ring_patch = annotated[
-        pv - 1 : pv + 2,
-        pu - ring_radius_px - 1 : pu - ring_radius_px + 2,
+        fv - 1 : fv + 2,
+        fu - ring_radius_px - 1 : fu - ring_radius_px + 2,
     ]
 
     assert safety.per_robot[RobotName.PHINEAS.value].assessment.level == CollisionLevel.CLEAR
@@ -197,6 +202,10 @@ def test_should_draw_longer_radar_spokes_in_empty_arena_than_toward_nearby_obsta
         phineas.x,
         phineas.y,
     )
+    # Spokes are read inside the footprint circle around the pose, whose ring would hide their tips.
+    spoke_window_px = (
+        int(ROBOT_FOOTPRINT_RADIUS_M * DEFAULT_RECTIFY_PX_PER_M) - ROBOT_SAFETY_RING_THICKNESS_PX
+    )
 
     empty_img = draw_safety_overlay(
         blank,
@@ -210,13 +219,13 @@ def test_should_draw_longer_radar_spokes_in_empty_arena_than_toward_nearby_obsta
     )
     empty_cols = np.flatnonzero(
         np.any(
-            empty_img[rv - 1 : rv + 2, ru : ru + 50] > 0,
+            empty_img[rv - 1 : rv + 2, ru : ru + spoke_window_px] > 0,
             axis=(0, 2),
         )
     )
     blocked_cols = np.flatnonzero(
         np.any(
-            blocked_img[rv - 1 : rv + 2, ru : ru + 50] > 0,
+            blocked_img[rv - 1 : rv + 2, ru : ru + spoke_window_px] > 0,
             axis=(0, 2),
         )
     )

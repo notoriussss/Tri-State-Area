@@ -6,7 +6,8 @@ muestra exactamente la misma decisión que tomaría el brazo.
 from dataclasses import dataclass, field, replace
 from math import hypot
 
-from grasp import GraspCfg, axis_clearance, blocked_behind, choose_grasp, closing_dirs, plan_push
+from grasp import (GraspCfg, axis_clearance, blocked_behind, choose_grasp, closing_dirs, find_pairs,
+                   pair_axis_is_free, plan_push)
 
 
 def reachable(cfg, c):
@@ -37,8 +38,8 @@ def direction_words(dx, dy):
 
 @dataclass
 class Decision:
-    kind: str                       # "grab", "push" o "none"
-    cube: object = None             # cubo a agarrar (grab) o a empujar (push)
+    kind: str                       # "grab", "grab_pair", "push" o "none"
+    cube: object = None             # cubo a agarrar (grab), grasp.Pair (grab_pair) o cubo a empujar (push)
     grasp_dir: float = None         # dirección de cierre de los dedos (grab)
     plan: object = None             # PushPlan (push)
     unreachable: list = field(default_factory=list)   # cubos fuera de alcance vistos ahora
@@ -46,8 +47,10 @@ class Decision:
     box: str = None                 # adónde va el cubo agarrado: una caja o "descarte"
 
 
-def decide(cfg, cubes, ignored=(), to=None, colors=None):
+def decide(cfg, cubes, ignored=(), to=None, colors=None, skip_pairs=()):
     """Decide la próxima acción. ignored: posiciones (x, y) que ya no se intentan.
+    skip_pairs: centros (x, y) de pares que fallaron: no se reintentan de a dos, pero cada cubo sigue
+    disponible como cubo suelto.
     colors: si se da, solo se agarran (o empujan) cubos de esos colores; los demás quedan como obstáculos."""
     s, g = cfg["sort"], GraspCfg(**cfg["grasp"])
 
@@ -86,8 +89,32 @@ def decide(cfg, cubes, ignored=(), to=None, colors=None):
                                 f"{direction_words(*plan.direction)}, {plan.length:.1f} cm"
                                 + (f" (arrastra {moved} cubos)" if moved > 1 else ""))
 
+    def pair_decision(discard_ok=False):
+        """Two flush same-color cubes in one grasp: sortable ones go to their box, discard colors to the
+        discard spot (one spot for both)."""
+        if not g.pair_enabled:
+            return None
+        for pair in find_pairs(cubes, g):
+            members = pair.members
+            if any(hypot(pair.x - x, pair.y - y) <= s["same_cube_cm"] for x, y in skip_pairs):
+                continue
+            rest = [k for k in cubes if not any(k is m for m in members)]
+            discarding = discard_ok and not can_try(members[0]) and can_discard(members[0])
+            if not (can_try(members[0]) or discarding):
+                continue
+            if pair_axis_is_free(pair, rest, g, can_discard if discarding else can_try):
+                box = "descarte" if discarding else to or cfg["containers"][pair.color]
+                what = "descartar" if discarding else "llevarlos a la caja " + str(box)
+                return Decision("grab_pair", pair, pair.direction, unreachable=unreachable, box=box,
+                                message=f"AGARRAR el PAR de cubos {pair.color} en ({pair.x:.1f}, {pair.y:.1f})"
+                                        f" y {what}")
+        return None
+
     unreachable = [c for c in cubes if not is_ignored(c) and not reachable(cfg, c) and sortable(cfg, c, to, colors)]
     if not any(can_try(c) for c in cubes):
+        paired = pair_decision(discard_ok=True)
+        if paired:
+            return paired
         leftover = choose_grasp(cubes, g, can_discard)   # sin objetivos: limpiar la zona
         if leftover:
             return discard(*leftover, "limpiar la zona")
@@ -97,6 +124,9 @@ def decide(cfg, cubes, ignored=(), to=None, colors=None):
                 return pushed
         which = f" de color {' o '.join(colors)}" if colors else ""
         return Decision("none", unreachable=unreachable, message=f"No quedan cubos{which} alcanzables.")
+    paired = pair_decision()
+    if paired:
+        return paired
     choice = choose_grasp(cubes, g, can_try)
     if choice:
         c, d = choice

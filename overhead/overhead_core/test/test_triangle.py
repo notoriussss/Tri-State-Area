@@ -95,6 +95,7 @@ def test_should_detect_east_heading_when_rear_edge_triangle_uses_longest_side_no
     default_pose = triangle_pose(
         mask,
         min_area_px=50,
+        heading_rule=TriangleHeadingRule.LONGEST_SIDE_NORMAL,
     )
     old_rule_pose = triangle_pose(
         mask,
@@ -185,6 +186,7 @@ def test_should_use_convex_hull_area_when_wires_notch_triangle_mask():
     pose = triangle_pose(
         mask,
         min_area_px=2800,
+        heading_rule=TriangleHeadingRule.LONGEST_SIDE_NORMAL,
     )
 
     assert pose is not None

@@ -230,11 +230,16 @@ class CameraSession:
         return CameraStepResult(frame=frame)
 
     def release(self) -> None:
-        """Frees the camera when the frame source supports it."""
-        release_fn = getattr(
-            self._frame_source,
+        """Closes or releases the underlying frame source when supported."""
+        for method_name in (
+            "close",
             "release",
-            None,
-        )
-        if callable(release_fn):
-            release_fn()
+        ):
+            method = getattr(
+                self._frame_source,
+                method_name,
+                None,
+            )
+            if callable(method):
+                method()
+                return

@@ -1,18 +1,23 @@
-"""Unit tests for forward-cone collision level and time-to-collision logic."""
+"""Unit tests for motion-direction cone collision level and time-to-collision logic."""
 
 import math
 
+import pytest
 from overhead_core.collision import (
     assess_collision,
     closest_approach_time_s,
 )
 from overhead_core.constants import (
+    ARENA_HEIGHT_M,
+    ARENA_WIDTH_M,
+    COLLISION_REVERSE_MIN_SPEED_MPS,
     COLLISION_SLOW_DIST_M,
     COLLISION_SLOW_TTC_S,
     COLLISION_STOP_DIST_M,
     COLLISION_STOP_TTC_S,
+    DEFAULT_ZONE_RECT,
     RED_CUBE_SAFETY_M,
-    ROBOT_SAFETY_M,
+    ROBOT_FOOTPRINT_RADIUS_M,
     CollisionLevel,
     ObstacleKind,
     RobotName,
@@ -21,6 +26,7 @@ from overhead_core.types import (
     Obstacle,
     ObstacleSet,
     RobotPose,
+    WallSegment,
 )
 
 
@@ -123,9 +129,9 @@ def test_should_return_stop_when_head_on_robots_reach_under_stop_ttc() -> None:
     obstacles = ObstacleSet(
         circles=[
             _obstacle(
-                free_dist_m + ROBOT_SAFETY_M,
+                free_dist_m + ROBOT_FOOTPRINT_RADIUS_M,
                 0.35,
-                ROBOT_SAFETY_M,
+                ROBOT_FOOTPRINT_RADIUS_M,
                 vx_mps=-half_speed_mps,
             ),
         ],
@@ -164,9 +170,9 @@ def test_should_return_slow_when_head_on_robots_approach_at_moderate_speed() -> 
     obstacles = ObstacleSet(
         circles=[
             _obstacle(
-                free_dist_m + ROBOT_SAFETY_M,
+                free_dist_m + ROBOT_FOOTPRINT_RADIUS_M,
                 0.35,
-                ROBOT_SAFETY_M,
+                ROBOT_FOOTPRINT_RADIUS_M,
                 vx_mps=-half_speed_mps,
             ),
         ],
@@ -194,7 +200,7 @@ def test_should_return_clear_when_robots_are_diverging() -> None:
             _obstacle(
                 0.9,
                 0.35,
-                ROBOT_SAFETY_M,
+                ROBOT_FOOTPRINT_RADIUS_M,
                 vx_mps=0.4,
             ),
         ],
@@ -218,7 +224,7 @@ def test_should_not_raise_level_when_obstacle_is_behind_robot() -> None:
             _obstacle(
                 0.25,
                 0.35,
-                ROBOT_SAFETY_M,
+                ROBOT_FOOTPRINT_RADIUS_M,
                 vx_mps=0.5,
             ),
         ],
@@ -399,3 +405,140 @@ def test_should_return_slow_or_clear_when_red_cube_gap_is_twenty_or_thirty_five_
         clear_gap_m,
         abs_tol=1e-6,
     )
+
+
+def test_should_return_clear_when_robot_near_bottom_wall_facing_east() -> None:
+    pose = _pose(
+        0.24,
+        0.10,
+        0.0,
+    )
+    obstacles = ObstacleSet(
+        circles=[],
+        walls=[
+            WallSegment(
+                kind=ObstacleKind.WALL,
+                x0_m=0.0,
+                y0_m=0.0,
+                x1_m=ARENA_WIDTH_M,
+                y1_m=0.0,
+            ),
+        ],
+    )
+
+    assessment = assess_collision(
+        pose,
+        (0.0, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.CLEAR
+
+
+def test_should_return_clear_when_robot_faces_straight_into_wall() -> None:
+    pose = _pose(
+        ARENA_WIDTH_M - 0.05,
+        0.35,
+        0.0,
+    )
+    obstacles = ObstacleSet(
+        circles=[],
+        walls=[
+            WallSegment(
+                kind=ObstacleKind.WALL,
+                x0_m=ARENA_WIDTH_M,
+                y0_m=0.0,
+                x1_m=ARENA_WIDTH_M,
+                y1_m=ARENA_HEIGHT_M,
+            ),
+        ],
+    )
+
+    assessment = assess_collision(
+        pose,
+        (0.0, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.CLEAR
+
+
+def test_should_return_stop_when_non_occupant_faces_delivery_zone_border() -> None:
+    zone_x_min_m, zone_y_min_m, _zone_x_max_m, zone_y_max_m = DEFAULT_ZONE_RECT
+    pose = _pose(
+        zone_x_min_m - 0.10,
+        (zone_y_min_m + zone_y_max_m) / 2.0,
+        0.0,
+    )
+    obstacles = ObstacleSet(
+        circles=[],
+        walls=[
+            WallSegment(
+                kind=ObstacleKind.ZONE,
+                x0_m=zone_x_min_m,
+                y0_m=zone_y_min_m,
+                x1_m=zone_x_min_m,
+                y1_m=zone_y_max_m,
+            ),
+        ],
+    )
+
+    assessment = assess_collision(
+        pose,
+        (0.0, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.STOP
+    assert assessment.nearest_kind == ObstacleKind.ZONE
+
+
+def test_should_return_stop_when_reversing_into_obstacle_behind_robot() -> None:
+    pose = _pose(0.5, 0.35, 0.0)
+    gap_m = COLLISION_STOP_DIST_M / 2.0
+    obstacles = ObstacleSet(
+        circles=[
+            _obstacle(
+                pose.x - ROBOT_FOOTPRINT_RADIUS_M - gap_m,
+                0.35,
+                ROBOT_FOOTPRINT_RADIUS_M,
+            ),
+        ],
+        walls=[],
+    )
+    reverse_speed_mps = -2.0 * COLLISION_REVERSE_MIN_SPEED_MPS
+
+    assessment = assess_collision(
+        pose,
+        (reverse_speed_mps, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.STOP
+    assert assessment.nearest_kind == ObstacleKind.ROBOT
+    assert abs(assessment.nearest_bearing_rad) == pytest.approx(math.pi)
+
+
+def test_should_return_clear_when_reversing_away_from_obstacle_ahead() -> None:
+    pose = _pose(0.5, 0.35, 0.0)
+    gap_m = COLLISION_STOP_DIST_M / 2.0
+    obstacles = ObstacleSet(
+        circles=[
+            _obstacle(
+                pose.x + ROBOT_FOOTPRINT_RADIUS_M + gap_m,
+                0.35,
+                ROBOT_FOOTPRINT_RADIUS_M,
+            ),
+        ],
+        walls=[],
+    )
+    reverse_speed_mps = -2.0 * COLLISION_REVERSE_MIN_SPEED_MPS
+
+    assessment = assess_collision(
+        pose,
+        (reverse_speed_mps, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.CLEAR
+    assert assessment.nearest_kind is None

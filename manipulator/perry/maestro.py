@@ -54,13 +54,60 @@ class Maestro:
     def get_us(self, channel):
         return self.get_position(channel) / 4
 
-    def set_us(self, channel, us):
+    def _clamp_us(self, channel, us):
+        """Clamps `us` to the channel limits, warning when it had to; shared by set_us/set_targets."""
         lo, hi = self.limits.get(channel, (500, 2500))
         if not lo <= us <= hi:
             clamped = min(max(us, lo), hi)
             print(f"  [aviso] canal {channel}: {us:.0f} us fuera de [{lo}, {hi}], se usa {clamped:.0f}")
             us = clamped
-        self.set_target(channel, int(round(us * 4)))
+        return us
+
+    def set_us(self, channel, us):
+        self.set_target(channel, int(round(self._clamp_us(channel, us) * 4)))
+
+    def set_targets(self, targets):
+        """Sets several channels at once with Set Multiple Targets (0x9F).
+
+        The command only takes consecutive channels, so the channels are split into runs of
+        consecutive numbers (Perry's are 0, 2, 4...: one run each). Every frame goes out in a
+        single write() so the Maestro receives them back to back, not one syscall apart.
+
+        Args:
+            targets: {channel: us}; limits are enforced exactly as in set_us.
+        """
+        channels = sorted(targets)
+        frames = bytearray()
+        run = []
+        for channel in channels:
+            if run and channel != run[-1] + 1:
+                frames += self._multi_target_frame(run, targets)
+                run = []
+            run.append(channel)
+        if run:
+            frames += self._multi_target_frame(run, targets)
+        if frames:
+            self.ser.write(bytes(frames))
+
+    def _multi_target_frame(self, run, targets):
+        frame = [0x9F, len(run), run[0]]
+        for channel in run:
+            quarter_us = int(round(self._clamp_us(channel, targets[channel]) * 4))
+            frame += [quarter_us & 0x7F, (quarter_us >> 7) & 0x7F]
+        return bytes(frame)
+
+    def run_trajectory(self, samples):
+        """Streams (t_s, {channel: us}) samples from motion.plan_move, paced on a monotonic clock.
+
+        Each sample is sent at start + t_s, so a slow write does not accumulate drift. It
+        returns once the last sample is sent; the servos may still be arriving (call wait()).
+        """
+        t0 = time.monotonic()
+        for t_s, targets in samples:
+            delay_s = t0 + t_s - time.monotonic()
+            if delay_s > 0:
+                time.sleep(delay_s)
+            self.set_targets(targets)
 
     def wait(self, timeout=8.0):
         """Espera a que todos los servos lleguen. Devuelve False si se agotó el tiempo."""

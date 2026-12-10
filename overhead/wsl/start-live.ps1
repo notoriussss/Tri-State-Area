@@ -1,23 +1,28 @@
 <#
 .SYNOPSIS
-    Starts the live overhead stack: Windows camera viewer, overhead node and Perry simulator.
+    Starts the live overhead stack: Windows camera viewer, overhead node, and Perry sim or bridge.
 
 .DESCRIPTION
-    1. Warns if the robots do not answer ping (wrong Wi-Fi?).
+    1. Warns if the robots (or the real Perry web panel when -PerryUrl is set) do not answer.
     2. Starts the Windows web viewer (owns the camera) unless something already listens on its port.
     3. Starts `ros2 launch overhead_ros live.launch.py` inside the tsa-ros WSL2 distro.
-    4. Waits for the Perry panel and prints what each robot reports on its own web status.
-    Pass -Stop to stop what this script started. Pass -NoPerrySim when the real Perry is present.
+    4. Waits for the Perry sim panel (unless -NoPerrySim or -PerryUrl is set), prints each robot's
+       web status, and prints the real Perry's arbiter state when -PerryUrl is set.
+    Pass -Stop to stop what this script started.
+    Pass -NoPerrySim when the real Perry is present and bridged elsewhere.
+    Pass -PerryUrl <url> (e.g. http://192.168.1.111:8000) to bridge the real Perry instead of
+    running the simulator.
 #>
 [CmdletBinding()]
 param(
     [switch]$Stop,
     [switch]$NoPerrySim,
+    [string]$PerryUrl = "",
     [int]$CameraIndex = 1,
     [int]$ViewerPort = 8082,
     [int]$PanelPort = 8083,
     [int]$RobotWebPort = 8081,
-    [string[]]$RobotHosts = @("10.76.16.46", "10.76.16.45"),
+    [string[]]$RobotHosts = @("192.168.1.108", "192.168.1.109"),
     [int]$StartupTimeoutS = 120
 )
 
@@ -81,9 +86,32 @@ function Get-RobotStatus {
     }
 }
 
+function Get-PerryStatus {
+    param([string]$BaseUrl)
+    try {
+        return Invoke-RestMethod -Uri "$BaseUrl/status" -TimeoutSec 3
+    }
+    catch {
+        return $null
+    }
+}
+
+function ConvertTo-WslPath {
+    param([string]$WindowsPath)
+    $resolved = (Resolve-Path -LiteralPath $WindowsPath).Path
+    if ($resolved -match '^([A-Za-z]):\\(.*)$') {
+        $drive = $Matches[1].ToLowerInvariant()
+        $rest = $Matches[2] -replace '\\', '/'
+        return "/mnt/$drive/$rest"
+    }
+    throw "Cannot convert Windows path to WSL path: $resolved"
+}
+
 if ($Stop) {
     & wsl.exe -d $DistroName -- pkill -f "ros2 launch" 2>$null
     Write-Host "[OK] Stopped ros2 launch inside $DistroName."
+    & wsl.exe -d $DistroName -- pkill -f "perry_bridge.py" 2>$null
+    Write-Host "[OK] Stopped perry_bridge.py inside $DistroName."
     if (Test-Path -LiteralPath $ViewerPidFile) {
         $viewerPid = [int](Get-Content -LiteralPath $ViewerPidFile)
         Stop-Process -Id $viewerPid -ErrorAction SilentlyContinue
@@ -122,7 +150,27 @@ else {
     Write-Host "[OK] Started the camera viewer on port $ViewerPort (pid $($viewer.Id)); log: $ViewerLogFile"
 }
 
-$perryArg = if ($NoPerrySim) { "use_perry_sim:=false" } else { "use_perry_sim:=true" }
+$perryBaseUrl = $PerryUrl.TrimEnd("/")
+$useRealPerry = -not [string]::IsNullOrWhiteSpace($perryBaseUrl)
+$skipPerrySim = $NoPerrySim -or $useRealPerry
+
+if ($useRealPerry) {
+    $initialPerryStatus = Get-PerryStatus -BaseUrl $perryBaseUrl
+    if ($null -eq $initialPerryStatus) {
+        Write-Warning "$perryBaseUrl/status does not answer. Is Perry's web panel running on that host?"
+    }
+    else {
+        Write-Host "[OK] $perryBaseUrl/status answers."
+    }
+}
+
+$perryArg = if ($skipPerrySim) { "use_perry_sim:=false" } else { "use_perry_sim:=true" }
+if ($useRealPerry) {
+    $bridgeWinPath = Join-Path $PSScriptRoot "perry_bridge.py"
+    $bridgeWslPath = (ConvertTo-WslPath -WindowsPath $bridgeWinPath).Replace("'", "'\''")
+    $quotedPerryUrl = $perryBaseUrl.Replace("'", "'\''")
+    $perryArg = "$perryArg perry_url:='$quotedPerryUrl' perry_bridge_script:='$bridgeWslPath'"
+}
 $launchCommand = "ros2 launch overhead_ros live.launch.py video_source:=http://localhost:$ViewerPort/frame.jpg $perryArg"
 $wslArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$SetupScript`" -Run `"$launchCommand`""
 Start-Process `
@@ -138,7 +186,7 @@ $isReady = $false
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 3
     $isViewerUp = Test-PortListening -Port $ViewerPort
-    $isPanelUp = $NoPerrySim -or (Test-PanelAnswering -Port $PanelPort)
+    $isPanelUp = $skipPerrySim -or (Test-PanelAnswering -Port $PanelPort)
     $isLaunchLogged = Test-LogContains -Path $WslLogFile -Pattern "Overhead node initialized"
     if ($isViewerUp -and $isPanelUp -and $isLaunchLogged) {
         $isReady = $true
@@ -153,8 +201,29 @@ if (-not $isReady) {
 
 Write-Host ""
 Write-Host "Viewer:      http://localhost:$ViewerPort"
-if (-not $NoPerrySim) {
+if (-not $skipPerrySim) {
     Write-Host "Perry panel: http://localhost:$PanelPort"
+}
+elseif ($useRealPerry) {
+    Write-Host "Perry panel: $perryBaseUrl"
+}
+if ($useRealPerry) {
+    $perryStatus = Get-PerryStatus -BaseUrl $perryBaseUrl
+    if ($null -eq $perryStatus) {
+        Write-Warning "Perry ($perryBaseUrl): /status unreachable."
+    }
+    else {
+        $arbiterState = "UNKNOWN"
+        if ($null -ne $perryStatus.PSObject.Properties["arbiter"] -and $null -ne $perryStatus.arbiter) {
+            if ($null -ne $perryStatus.arbiter.PSObject.Properties["state"]) {
+                $arbiterState = [string]$perryStatus.arbiter.state
+            }
+        }
+        Write-Host "Perry ($perryBaseUrl): arbiter state=$arbiterState"
+        if ($arbiterState -eq "STOP") {
+            Write-Host "  -> STOP: press `"Habilitar zona (FREE)`" on Perry's panel ($perryBaseUrl) to let robots enter."
+        }
+    }
 }
 Write-Host ""
 Write-Host "Robots (own web status; a pose means /world/state arrives and the robot is located):"

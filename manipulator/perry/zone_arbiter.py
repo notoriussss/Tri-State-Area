@@ -258,10 +258,10 @@ class ZoneArbiter:
         with self._lock:
             self._carrying = carrying
 
-    def increment_sorted(self) -> int:
-        """Incrementa el contador de cubos clasificados con éxito por Perry."""
+    def increment_sorted(self, count: int = 1) -> int:
+        """Incrementa el contador de cubos clasificados con éxito por Perry (2 si fue un par)."""
         with self._lock:
-            self._sorted_total += 1
+            self._sorted_total += count
             return self._sorted_total
 
     def consume_trigger_sort(self) -> bool:

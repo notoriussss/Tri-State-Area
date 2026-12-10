@@ -184,3 +184,28 @@ def test_ensure_parked_when_unparked_moves_and_succeeds(cfg):
     assert m.positions[2] == cfg["poses"]["reposo"]["hombro"]
     assert m.positions[4] == cfg["poses"]["reposo"]["codo"]
     assert m.positions[6] == cfg["poses"]["reposo"]["muneca"]
+
+
+def test_reach_correction_interpolates_and_changes_the_requested_row():
+    from reach import interp_reach, reach_correction_cm
+
+    cfg = _load_cfg_for_correction()
+    assert reach_correction_cm(cfg, 10.0) == 0.0  # constant before the first point
+    assert abs(reach_correction_cm(cfg, 13.22) - 0.25) < 1e-9  # halfway between 12 and 14.44
+    assert reach_correction_cm(cfg, 19.0) == 0.75  # constant after the last point
+    plain = interp_reach({**cfg, "reach": {**cfg["reach"], "r_correction_cm": []}}, 16.0, "grip")
+    fixed = interp_reach(cfg, 16.0, "grip")
+    asked = interp_reach(
+        {**cfg, "reach": {**cfg["reach"], "r_correction_cm": []}},
+        16.0 + reach_correction_cm(cfg, 16.0),
+        "grip",
+    )
+    assert fixed == asked and fixed != plain
+
+
+def _load_cfg_for_correction():
+    import yaml
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "config" / "arm.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))

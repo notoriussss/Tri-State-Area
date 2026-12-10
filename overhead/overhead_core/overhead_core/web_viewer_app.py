@@ -26,6 +26,7 @@ from overhead_core.constants import (
     DEFAULT_WEB_PORT,
     FPS_SMOOTHING_ALPHA,
     JPEG_EXTENSION,
+    LOG_FORMAT,
     THREAD_JOIN_TIMEOUT_S,
     WINDOWS_PLATFORM,
     RobotDetector,
@@ -39,7 +40,11 @@ from overhead_core.viewer_safety import (
     ViewerSafety,
     build_robot_statuses,
 )
-from overhead_core.web_viewer import ViewerSnapshot, create_web_server
+from overhead_core.web_viewer import (
+    RingBufferLogHandler,
+    ViewerSnapshot,
+    create_web_server,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -373,8 +378,12 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point for running the standalone overhead camera web viewer."""
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        format=LOG_FORMAT,
     )
+    log_handler = RingBufferLogHandler()
+    log_handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root_logger = logging.getLogger()
+    root_logger.addHandler(log_handler)
     args = build_arg_parser().parse_args(argv)
     pipeline_config = build_pipeline_config(args)
 
@@ -398,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         frame_provider=state.get_snapshot,
         on_recalibrate=state.recalibrate,
         on_snapshot=state.save_raw_snapshot,
+        log_provider=log_handler.get_lines,
     )
     LOGGER.info(
         "Overhead web viewer serving at http://%s:%d",
@@ -413,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
         server.stop()
         capture_thread.join(timeout=THREAD_JOIN_TIMEOUT_S)
         cap.release()
+        root_logger.removeHandler(log_handler)
     return 0
 
 

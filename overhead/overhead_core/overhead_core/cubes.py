@@ -6,9 +6,92 @@ import cv2
 import numpy as np
 
 from overhead_core.constants import (
+    CUBE_CLUMP_MAX_ASPECT,
+    CUBE_CLUMP_MAX_SOLIDITY,
+    CUBE_CLUMP_MIN_AREA_PX,
+    CUBE_CLUMP_MIN_SOLIDITY,
+    CUBE_SINGLE_MAX_AREA_PX,
+    CUBE_SINGLE_MAX_ASPECT,
+    CUBE_SINGLE_MIN_SOLIDITY,
     DEFAULT_MIN_AREA_PX,
+    EXPECTED_CUBE_AREA_PX,
     MAX_CUBE_AREA_PX,
+    MAX_CUBE_CLUMP_CUBES,
+    MIN_CLUMP_CUBES,
 )
+from overhead_core.cube_clumps import (
+    compute_contour_geometry,
+    split_cube_clump,
+)
+
+
+def _extract_contour_cubes(
+    color: str,
+    contour: np.ndarray,
+    *,
+    min_area_px: int,
+    max_area_px: int,
+) -> list[tuple[str, float, float, float]]:
+    """Classifies a contour as a single cube, a splittable clump, or non-cube noise."""
+    area_px = float(cv2.contourArea(contour))
+    if area_px < min_area_px:
+        return []
+
+    aspect_ratio, solidity = compute_contour_geometry(
+        contour,
+        area_px,
+    )
+    is_valid_single = (
+        area_px <= min(max_area_px, CUBE_SINGLE_MAX_AREA_PX)
+        and aspect_ratio <= CUBE_SINGLE_MAX_ASPECT
+        and solidity >= CUBE_SINGLE_MIN_SOLIDITY
+    )
+    if is_valid_single:
+        moments = cv2.moments(contour)
+        if moments["m00"] <= 0.0:
+            return []
+
+        u_px = float(moments["m10"] / moments["m00"])
+        v_px = float(moments["m01"] / moments["m00"])
+        return [
+            (
+                str(color),
+                u_px,
+                v_px,
+                area_px,
+            )
+        ]
+
+    estimated_cubes = max(
+        MIN_CLUMP_CUBES,
+        round(area_px / EXPECTED_CUBE_AREA_PX),
+    )
+    # Big convex blobs are robot markers; only a small convex pair may be two aligned cubes.
+    is_solidity_ok = solidity >= CUBE_CLUMP_MIN_SOLIDITY and (
+        solidity <= CUBE_CLUMP_MAX_SOLIDITY or area_px <= max_area_px
+    )
+    is_valid_clump = (
+        area_px >= CUBE_CLUMP_MIN_AREA_PX
+        and estimated_cubes <= MAX_CUBE_CLUMP_CUBES
+        and is_solidity_ok
+        and aspect_ratio <= CUBE_CLUMP_MAX_ASPECT
+    )
+    if not is_valid_clump:
+        return []
+
+    return [
+        (
+            str(color),
+            u_px,
+            v_px,
+            cube_area_px,
+        )
+        for u_px, v_px, cube_area_px in split_cube_clump(
+            contour,
+            area_px,
+            estimated_cubes,
+        )
+    ]
 
 
 def detect_cubes(
@@ -78,22 +161,12 @@ def detect_cubes(
         )
 
         for contour in contours:
-            area = cv2.contourArea(contour)
-            if area < min_area_px or area > max_area_px:
-                continue
-
-            moments = cv2.moments(contour)
-            if moments["m00"] <= 0.0:
-                continue
-
-            u_px = float(moments["m10"] / moments["m00"])
-            v_px = float(moments["m01"] / moments["m00"])
-            detections.append(
-                (
-                    str(color),
-                    u_px,
-                    v_px,
-                    float(area),
+            detections.extend(
+                _extract_contour_cubes(
+                    color,
+                    contour,
+                    min_area_px=min_area_px,
+                    max_area_px=max_area_px,
                 )
             )
 

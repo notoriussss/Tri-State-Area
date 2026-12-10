@@ -116,3 +116,10 @@ def test_move_via_top_from_non_rest_is_unchanged(cfg):
     assert m.sets[:3] == travel
     assert m.sets[3] == (_ch(cfg, "base"), 1800)
     assert len(m.sets) == 4
+
+
+def test_unfold_rest_flag_off_ignores_the_stagger(cfg):
+    assert cfg["motion"]["stagger_s"] > 0
+    m = _at_rest_arm(cfg)
+    unfold_rest(m, cfg)
+    assert [ch for ch, _ in m.sets] == [_ch(cfg, j) for j in ("muneca", "codo", "hombro")]

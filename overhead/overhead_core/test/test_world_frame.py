@@ -117,16 +117,16 @@ def test_should_detect_robot_pose_when_synthetic_triangle_present() -> None:
     )
     triangle_pts = np.array(
         [
-            [670, 300],
-            [610, 235],
-            [610, 365],
+            [720, 300],
+            [560, 255],
+            [560, 345],
         ],
         dtype=np.int32,
     )
     cv2.fillPoly(
         image,
         [triangle_pts],
-        (0, 0, 255),
+        (200, 0, 133),
     )
     corners = detect_arena_corners(image)
     homography = compute_homography(
@@ -177,13 +177,13 @@ def _make_two_triangle_arena_image(
     cv2.fillPoly(
         image,
         [phineas_pts],
-        (0, 0, 255),
+        (200, 0, 133),
     )
     if ferb_pts is not None:
         cv2.fillPoly(
             image,
             [ferb_pts],
-            (0, 75, 255),
+            (0, 255, 0),
         )
     corners = detect_arena_corners(image)
     homography = compute_homography(
@@ -197,9 +197,9 @@ def _make_two_triangle_arena_image(
 def test_should_apply_heading_offset_and_wrap_when_configured() -> None:
     phineas_pts = np.array(
         [
-            [450, 220],
-            [415, 300],
-            [485, 300],
+            [450, 180],
+            [405, 340],
+            [495, 340],
         ],
         dtype=np.int32,
     )
@@ -250,17 +250,17 @@ def test_should_apply_heading_offset_and_wrap_when_configured() -> None:
 def test_should_rotate_position_offset_by_final_heading_when_configured() -> None:
     phineas_pts = np.array(
         [
-            [350, 300],
-            [270, 265],
-            [270, 335],
+            [370, 300],
+            [210, 255],
+            [210, 345],
         ],
         dtype=np.int32,
     )
     ferb_pts = np.array(
         [
-            [690, 300],
-            [610, 265],
-            [610, 335],
+            [720, 300],
+            [560, 255],
+            [560, 345],
         ],
         dtype=np.int32,
     )
@@ -373,9 +373,9 @@ def test_should_ignore_cube_sized_red_blob_when_below_robot_min_area() -> None:
 def test_should_discard_cube_near_triangle_hull_only_when_triangle_detector_active() -> None:
     phineas_pts = np.array(
         [
-            [350, 300],
-            [270, 265],
-            [270, 335],
+            [370, 300],
+            [210, 255],
+            [210, 345],
         ],
         dtype=np.int32,
     )
@@ -383,8 +383,8 @@ def test_should_discard_cube_near_triangle_hull_only_when_triangle_detector_acti
     # Place a small red blob 10 px past the triangle tip (inside dilated hull) and a far cube
     cv2.rectangle(
         image,
-        (360, 292),
-        (376, 308),
+        (380, 292),
+        (396, 308),
         (0, 0, 255),
         -1,
     )

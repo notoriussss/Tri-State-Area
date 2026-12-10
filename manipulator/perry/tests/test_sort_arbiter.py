@@ -134,8 +134,8 @@ def test_sort_loop_transitions_to_free_when_no_cubes(cfg):
     assert arbiter.occupant_msg == ""
 
 
-def test_sort_loop_transitions_to_blocked_when_cubes_unreachable(cfg):
-    """Si quedan cubos fuera de alcance que no se pueden recoger, pasa a BLOCKED."""
+def test_sort_loop_stays_free_when_cubes_unreachable(cfg):
+    """Cubos fuera de alcance quedan pendientes pero no bloquean la zona."""
     arbiter = ZoneArbiter(initial_state=PerryState.STOP)
     m = DummyMaestro(energized=True, parked=True)
     # Cubo a 25 cm (fuera de max_r = 19.5 cm)
@@ -144,8 +144,8 @@ def test_sort_loop_transitions_to_blocked_when_cubes_unreachable(cfg):
 
     done = sort_loop(cfg, m, cam, log, run=True, arbiter=arbiter)
     assert done == 0
-    assert arbiter.state == PerryState.BLOCKED
-    assert arbiter.occupant_msg == "perry"
+    assert arbiter.state == PerryState.FREE
+    assert arbiter.occupant_msg == ""
 
 
 def test_sort_loop_transitions_to_stop_when_cancelled(cfg):

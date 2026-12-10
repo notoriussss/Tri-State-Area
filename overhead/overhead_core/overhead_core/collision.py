@@ -1,11 +1,12 @@
-"""Forward-cone collision level assessment and time-to-collision calculation."""
+"""Motion-direction cone collision level assessment and time-to-collision calculation."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from overhead_core.constants import (
     COLLISION_CONE_HALF_ANGLE_RAD,
     COLLISION_CONE_RAY_COUNT,
+    COLLISION_REVERSE_MIN_SPEED_MPS,
     COLLISION_SLOW_DIST_M,
     COLLISION_SLOW_TTC_S,
     COLLISION_STOP_DIST_M,
@@ -15,7 +16,10 @@ from overhead_core.constants import (
     CollisionLevel,
     ObstacleKind,
 )
-from overhead_core.geometry import world_to_robot
+from overhead_core.geometry import (
+    world_to_robot,
+    wrap_angle_rad,
+)
 from overhead_core.radar import (
     ray_free_distance,
     spread_angles,
@@ -44,6 +48,7 @@ class CollisionConfig:
     stop_dist_m: float = COLLISION_STOP_DIST_M
     slow_ttc_s: float = COLLISION_SLOW_TTC_S
     stop_ttc_s: float = COLLISION_STOP_TTC_S
+    reverse_min_speed_mps: float = COLLISION_REVERSE_MIN_SPEED_MPS
 
 
 def closest_approach_time_s(
@@ -205,6 +210,16 @@ def _min_cone_ttc_s(
     return min_ttc_s
 
 
+def _is_reversing(
+    pose: RobotPose,
+    velocity: tuple[float, float],
+    config: CollisionConfig,
+) -> bool:
+    """Returns True when the robot moves tail first faster than the reverse threshold."""
+    forward_speed_mps = velocity[0] * math.cos(pose.theta) + velocity[1] * math.sin(pose.theta)
+    return forward_speed_mps < -config.reverse_min_speed_mps
+
+
 def assess_collision(
     pose: RobotPose,
     velocity: tuple[float, float],
@@ -212,10 +227,12 @@ def assess_collision(
     *,
     config: CollisionConfig | None = None,
 ) -> CollisionAssessment:
-    """Assesses forward-cone collision risk for a robot given arena obstacles.
+    """Assesses collision risk in the robot's direction of motion given arena obstacles.
 
     Evaluates free distance across rays spanning +-cone_half_angle_rad around the scoop
-    and time to collision across circular obstacles whose bearing lies in that cone.
+    and time to collision across circular obstacles whose bearing lies in that cone. While the
+    robot reverses, the cone is centred on its tail instead, because the rear reaches as far
+    behind the centre as the scoop does ahead. The nearest bearing stays in the robot frame.
 
     Args:
         pose: Ego robot pose in the arena frame (meters, radians).
@@ -227,15 +244,34 @@ def assess_collision(
         CollisionAssessment combining distance and time-to-collision severity levels.
     """
     cfg = config if config is not None else CollisionConfig()
-    free_dist_m, nearest_kind, nearest_dist_m, nearest_bearing_rad = _nearest_cone_hit(
-        pose,
+    # The robot's line sensor owns the black arena border; keep ZONE segments (Perry's rule).
+    filtered_obstacles = replace(
         obstacles,
-        config=cfg,
+        walls=[segment for segment in obstacles.walls if segment.kind != ObstacleKind.WALL],
     )
-    ttc_s = _min_cone_ttc_s(
+    is_reversing = _is_reversing(
         pose,
         velocity,
-        obstacles,
+        cfg,
+    )
+    # Only the side the robot drives into matters: a front obstacle must not block backing away.
+    cone_offset_rad = math.pi if is_reversing else 0.0
+    cone_pose = replace(
+        pose,
+        theta=wrap_angle_rad(pose.theta + cone_offset_rad),
+    )
+    free_dist_m, nearest_kind, nearest_dist_m, cone_bearing_rad = _nearest_cone_hit(
+        cone_pose,
+        filtered_obstacles,
+        config=cfg,
+    )
+    nearest_bearing_rad = cone_bearing_rad
+    if nearest_kind is not None:
+        nearest_bearing_rad = wrap_angle_rad(cone_bearing_rad + cone_offset_rad)
+    ttc_s = _min_cone_ttc_s(
+        cone_pose,
+        velocity,
+        filtered_obstacles,
         config=cfg,
     )
     dist_level = _distance_level(

@@ -48,6 +48,10 @@ class GraspCfg:
                                  # sobre la cara de arriba). 0 = sin restricción
     push_far_tol: float = 0.0    # un cubo que YA estaba fuera de lugar puede quedar hasta esto más lejos al
                                  # empujar (06-11: 2 mm, menos que el ruido de la cámara, trababan la zona)
+    pair_enabled: bool = False   # agarrar dos cubos pegados del mismo color de una vez
+    pair_dist_max_cm: float = 2.05     # distancia máxima entre centros de un par (lado 1.9 + ruido)
+    pair_radial_min_deg: float = 30.0  # como radial_min_deg pero para pares (08-12: 25 en arm.yaml; 3 de 3 pruebas a mano)
+    pair_angle_tol_deg: float = 8.0    # tolerancia de ángulo de caras y de alineación (par a ras)
 
 
 def blocked_behind(c, cubes, g):
@@ -140,11 +144,15 @@ def axis_is_free(c, others, direction, g, extra=0.0):
     return not any(o.color != c.color and _overlap(pinch, _square(o, g), touch) for o in others if o is not c)
 
 
-def radial_ok(c, direction, g):
-    """¿Se puede cerrar en `direction`? Lejos del eje, no en línea con el brazo (ver radial_min_deg)."""
-    if g.radial_min_deg <= 0 or hypot(c.x, c.y) <= g.radial_min_r:
+def radial_ok(c, direction, g, min_deg=None):
+    """¿Se puede cerrar en `direction`? Lejos del eje, no en línea con el brazo (ver radial_min_deg).
+
+    min_deg: ángulo mínimo con la línea del brazo; por defecto g.radial_min_deg (los pares usan el suyo).
+    """
+    limit = g.radial_min_deg if min_deg is None else min_deg
+    if limit <= 0 or hypot(c.x, c.y) <= g.radial_min_r:
         return True
-    return 90.0 - abs(relative_giro(c, direction)) >= g.radial_min_deg
+    return 90.0 - abs(relative_giro(c, direction)) >= limit
 
 
 def axis_clearance(c, others, direction, g, cap=2.0):
@@ -257,6 +265,86 @@ def grab_succeeded(before, after, target):
     """
     count = lambda cubes: sum(1 for c in cubes if c.color == target.color)  # noqa: E731
     return count(after) < count(before)
+
+
+@dataclass
+class Pair:
+    """Two touching same-color cubes lifted in one grasp. Duck-types as a Cube at the pair center."""
+    color: str
+    x: float
+    y: float
+    direction: float     # closing direction of the fingers (deg): across the SHORT side of the pair
+    members: tuple       # the two Cube objects
+
+    @property
+    def angle(self):
+        # why: lets axis_is_free/_fingers/pick treat the pair like a cube whose face normal is the closing line
+        return self.direction
+
+
+def _fold90(angle):
+    """Angle difference folded into [-45, 45): cube faces repeat every 90 degrees."""
+    return (angle + 45.0) % 90.0 - 45.0
+
+
+def _is_flush_pair(a, b, g):
+    d = hypot(b.x - a.x, b.y - a.y)
+    if a.color != b.color or d > g.pair_dist_max_cm:
+        return False
+    line = degrees(atan2(b.y - a.y, b.x - a.x))
+    tol = g.pair_angle_tol_deg
+    # why: the line of centers must run along a face normal (flush); a staggered pair cannot be gripped
+    # across its short side without the fingers landing on a corner
+    return abs(_fold90(a.angle - b.angle)) <= tol and abs(_fold90(line - a.angle)) <= tol
+
+
+def find_pairs(cubes, g):
+    """Isolated pairs of flush, touching, same-color cubes.
+
+    A cube touching two partners makes an ambiguous group (a row of three): the whole group is skipped,
+    so no cube ever belongs to more than one pair. The fingers close across the short side (line of
+    centers - 90 deg); closing across the long side (3.8 cm) never fits in the open gripper (max 3.6).
+    """
+    partners = {i: [j for j, b in enumerate(cubes) if j != i and _is_flush_pair(cubes[i], b, g)]
+                for i in range(len(cubes))}
+    pairs = []
+    for i, found in partners.items():
+        if len(found) != 1 or partners[found[0]] != [i] or found[0] < i:
+            continue
+        a, b = cubes[i], cubes[found[0]]
+        line = degrees(atan2(b.y - a.y, b.x - a.x))
+        closing = (line - 90.0 + 90.0) % 180.0 - 90.0   # same line either way: keep it in [-90, 90)
+        pairs.append(Pair(a.color, (a.x + b.x) / 2, (a.y + b.y) / 2, closing, (a, b)))
+    return pairs
+
+
+def pair_axis_is_free(pair, others, g, reachable=None):
+    """Can the fingers close across the pair? `others` excludes the two members.
+
+    Same rules as one cube (fingers on no other cube, nothing trapped between them, closing not in line
+    with the arm), plus nothing of the pair's own color between the fingers and, if given, `reachable`
+    holds for the center and for both members.
+    """
+    if reachable is not None and not all(reachable(k) for k in (pair, *pair.members)):
+        return False
+    if not radial_ok(pair, pair.direction, g, g.pair_radial_min_deg) or not axis_is_free(pair, others, pair.direction, g):
+        return False
+    pinch, touch = _pinch_box(pair, pair.direction, g), max(g.eps, 0.1)
+    return not any(_overlap(pinch, _square(o, g), touch) for o in others)
+
+
+def pair_members_gone(before, after, pair, same_cm):
+    """How many members of a lifted pair are gone (0, 1 or 2).
+
+    A member counts as gone only if no cube of its color is left near its old position AND the color
+    count dropped by that much: the first test alone is fooled by a cube pushed away by a failed grasp
+    (same trap as grab_succeeded), the second alone by a cube that appeared elsewhere.
+    """
+    near = lambda m: any(k.color == m.color and hypot(k.x - m.x, k.y - m.y) <= same_cm  # noqa: E731
+                         for k in after)
+    by_position = sum(1 for m in pair.members if not near(m))
+    count = lambda cubes: sum(1 for k in cubes if k.color == pair.color)  # noqa: E731
+    return min(by_position, max(0, count(before) - count(after)))
 
 
 def _freedom(cubes, g, reachable):

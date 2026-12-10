@@ -40,8 +40,9 @@ joints:
 # se cierra (1700 = cierre firme). Con 750 abría 2,4 cm: sobre un cubo de 1,9 quedaban 2,5 mm por lado
 # y un dedo caía sobre la cara de arriba. closed: 2000 (Cristian, 05-11); si zumba al llevar el cubo, 1700.
 # push_closed: para EMPUJAR, puntas juntas (~2 mm entre ellas, medido 28-10 sin zumbido)
-gripper: {channel: 10, open: 1300, closed: 2450, push_closed: 2350, min: 500, max: 2500}   # open 1000 = 3,2 cm (05-11)
+gripper: {channel: 10, open: 1400, closed: 2450, push_closed: 2350, min: 500, max: 2500}   # open 1000 = 3,2 cm (05-11)
 # 24-11: open 1000 midió 2,5 cm y 1100-1350 ~3-3,5 cm: se subió a 1300.
+# 08-12: 1300 no abría del todo (a 1350 y 1400 abre más, medido a mano): open 1400.
 # 24-11: closed 2000 dejaba 2,7 cm entre las puntas (cubo de 1,9 cm: no lo apretaba); 2200 = 2,1 cm; 2350 = 1,6 cm.
 # Con closed 2450 el amarillo se agarra (más fuerza de agarre); el tiempo de espera al cerrar no era la causa.
 
@@ -58,7 +59,7 @@ camera:
   # la cámara: solo cambian corners_px (las esquinas del azul en la imagen nueva).
   # 05-11: la base se corrió 1,8 cm hacia la zona (los cubos que dejan los carros en el borde lejano
   # quedaban fuera de alcance): a cada X se le restó 1,8. Antes: [[21.47, 7.90], [21.19, -8.40], ...].
-  corners_px: [[247.6, 126.7], [411.6, 119.4], [413.4, 220.0], [252.8, 226.9]]
+  corners_px: [[268.6, 117.4], [433.5, 116.6], [432.2, 216.4], [269.9, 215.9]]
   corners_cm: [[19.67, 7.90], [19.39, -8.40], [9.68, -8.02], [9.97, 8.13]]
   zone: {x_min: 8.2, x_max: 20.5, y_abs: 9.5}    # solo se buscan cubos aquí (el azul más un margen)
   height_cm: 70.0          # altura del lente sobre la mesa: corrige la paralaje (la cámara ve la cara
@@ -111,6 +112,10 @@ grasp:
                        # de costado, ninguno. A 12,6 cm en línea sí agarró (05-11)
   push_far_tol: 0.3    # 06-11: un cubo ya fuera de alcance puede quedar hasta 3 mm más lejos al empujar (siempre en
                        # la zona). Con 0, 2 mm de diferencia (ruido de cámara) hacían decir «nada que hacer»
+  pair_enabled: true     # 08-12: two touching same-color cubes are picked in ONE grasp (see grasp.find_pairs)
+  pair_dist_max_cm: 2.05 # max center distance of a pair: cube side 1.9 + camera noise
+  pair_radial_min_deg: 15.0  # 08-12: minimo angulo con la linea del brazo para cerrar sobre un par (un cubo suelto sigue en 30); a mano funciono con 29,3 (10-12: 25 -> 15 to try red pairs at 20-23 deg; untested below 25)
+  pair_angle_tol_deg: 8.0  # max disagreement of the face angles and of the line of centers (flush, not staggered)
   push_dir_step: 30   # empujar también en cualquier dirección (cada 30°), no solo perpendicular a las caras
 push_lift_us: 20       # al empujar, la pinza va este tanto (hombro) más alta que al agarrar
 push_step_cm: 0.5      # el empuje avanza de a estos cm
@@ -130,8 +135,8 @@ sort:
   # objetivo y, al terminar, los que queden; los apoya en la mesa en poses.descarte (base), en la postura de
   # agarre a cada una de estas distancias (cm, filas enseñadas), con el hombro discard_lift_us más alto.
   discard_colors: [rojo]
-  discard_rs: [16.0, 13.83, 18.06]   # ~2 cm entre lugares: el siguiente rojo no cae encima del anterior
-  discard_lift_us: 90      # 1330 a 16 cm, verificado a mano: apoya sin que el cubo rebote
+  discard_rs: [19.0, 17.0, 15.0]   # 10-12: far first, away from the zone wall (max_r is 19.5); ~2 cm between spots
+  discard_lift_us: 20      # 10-12: 90 left the tip in the air; 20 grazes the table (checked by hand at r=19, hombro 1200)
 
 # Posturas enseñadas: la punta toca el papel. r = distancia al eje de la base (cm).
 # Origen: poses del Maestro Control Center (20-10) sobre el rectángulo de 16,5 × 8,5 cm
@@ -139,6 +144,8 @@ sort:
 reach:
   max_r: 19.5     # LÍMITE DURO (cm): más lejos el hombro no aguanta el brazo estirado y se desploma
                   # (27-10, con el resorte). Coincide con la franja de entrega 12–19,5 cm.
+  # 08-12: medido con la camara lateral (DroidCam), la pinza cae corta a partir de ~14 cm: [r pedido, cm extra]
+  r_correction_cm: [[12.0, 0.0], [14.44, 0.5], [18.0, 0.75]]
   approach_shoulder_us: 100   # para acercarse: el hombro va hacia atrás esto (la punta sube unos cm)
   grip_shoulder_offset_us: -30  # 27-10: con el resorte nuevo el brazo queda más alto; se baja el hombro esto al agarrar
   rows:
@@ -159,6 +166,28 @@ reach:
 # Pose de traslado: brazo alto (punta a ~12 cm) para girar la base sin barrer contenedores ni cubos.
 # Todo movimiento sube aquí primero, gira arriba y baja al final. Sin base ni giro: no los toca.
 travel: {hombro: 1450, codo: 1300, muneca: 2000}
+
+# Movimiento sincronizado (motion.py): las articulaciones salen y llegan juntas, con perfil de aceleración.
+# simultaneous: false = comportamiento de siempre (una articulación a la vez). Activar solo tras probar
+# en el brazo real, despacio y con la mano en el interruptor de la fuente.
+# profile: trapezoid | scurve (aceleración continua, menos sacudida)
+# TODOS los límites de abajo son PLACEHOLDERS CONSERVADORES, NO MEDIDOS: la velocidad real del S06NF
+# es desconocida (hay que medirla en el brazo, con el voltaje de la fuente ya medido). Subirlos de a poco.
+# Los 500 us/s y 1500 us/s^2 igualan el movimiento actual (speed 20 = ~500 us/s, acceleration 5 = ~1560 us/s^2
+# de la Maestro): con menos, encender simultaneous haria el brazo MAS lento que hoy.
+motion:
+  simultaneous: true
+  profile: trapezoid
+  servo_period_s: 0.02       # periodo de muestreo de la trayectoria (50 Hz)
+  min_step_us: 4.0           # zona muerta del servo: no se emite un objetivo nuevo hasta que cambie esto. PLACEHOLDER, medir
+  settle_s: 0.3              # pausa tras cada trayectoria: la Maestro (velocidad 0) dice 'llego' antes que el servo. PLACEHOLDER
+  stagger_s: 0.3             # cascada: cada articulacion arranca stagger_s despues de la anterior. PLACEHOLDER, afinar en el brazo real
+  joints:                    # max_us_per_s: pulso/s; max_accel_us_per_s2: pulso/s^2
+    base:   {max_us_per_s: 1000, max_accel_us_per_s2: 3000}
+    hombro: {max_us_per_s: 800, max_accel_us_per_s2: 2400}
+    codo:   {max_us_per_s: 800, max_accel_us_per_s2: 2400}
+    muneca: {max_us_per_s: 800, max_accel_us_per_s2: 2400}
+    giro:   {max_us_per_s: 1000, max_accel_us_per_s2: 3000}
 
 # Posiciones fijas: pulso por canal (base, hombro, codo, muneca, giro). Cajas del Control Center.
 poses:
@@ -185,7 +214,9 @@ poses:
   # izquierdo. Las posturas salen de sort.discard_rs (05-11: a 16 cm, hombro 1330, verificado a mano).
   # 06-11: giro 2247 (~80°): los dedos abren a lo largo del brazo y no hacia la caja verde. Con 1447 el dedo
   # de ese lado chocaba con la caja al bajar y al abrir; probado a 16 cm, cerrar y abrir sin tocarla (~3 mm de luz).
-  descarte: {base: 520, giro: 2247}
+  # 10-12: the boxes moved back and the old spot (base 520, ~85 deg) ended up inside the green box. The new
+  # spot is on the free table between the blue zone and the green box (~58 deg left), base 900 (~54 deg), taught by hand at r=19 on 10-12.
+  descarte: {base: 900, giro: 2247}
 
 # Tolerancia y estabilización para verificar posición de reposo (Fase 1: reach.py)
 park_tolerance_us: 30     # margen aceptable (±us) en travel y base para declarar reposo

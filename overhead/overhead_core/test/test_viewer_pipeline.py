@@ -62,19 +62,19 @@ def _make_synthetic_arena_image() -> np.ndarray:
         (0, 0, 255),
         -1,
     )
-    # Red Phineas triangle pointing right (rear edge 130 px is longest side, area 3900 px)
+    # Purple Phineas elongated arrow pointing right (base 90 px, legs 166 px, area 7200 px)
     triangle_pts = np.array(
         [
-            [670, 300],
-            [610, 235],
-            [610, 365],
+            [720, 300],
+            [560, 255],
+            [560, 345],
         ],
         dtype=np.int32,
     )
     cv2.fillPoly(
         img,
         [triangle_pts],
-        (0, 0, 255),
+        (200, 0, 133),
     )
     return img
 
@@ -331,8 +331,8 @@ def test_should_discard_cube_inside_dilated_robot_hull_when_viewer_processes_fra
     # Add a small orange-ish/red cube blob right next to the Phineas triangle (inside dilation)
     cv2.rectangle(
         image,
-        (680, 292),
-        (696, 308),
+        (730, 292),
+        (746, 308),
         (0, 0, 255),
         -1,
     )
