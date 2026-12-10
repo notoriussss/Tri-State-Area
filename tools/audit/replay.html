@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>ROS plan audit replay</title>
+<style>body{background:#101822;color:#eef;font:16px system-ui;max-width:1000px;margin:30px auto}svg{background:#172634;width:100%}input{width:100%}</style>
+<h1>ROS plan / observed trajectory</h1><p id="integrity"></p><p>Offline recording. No robot controls. Gold: plan received before observation; mint: observed trail. Empty MANUAL plans are not tracking successes.</p>
+<input id="time" type="range" min="0" value="0"><p id="label"></p><svg id="map" viewBox="-20 -20 700 400"></svg>
+<script>const D=__DATA__,slider=document.getElementById('time'),map=document.getElementById('map');
+document.getElementById('integrity').textContent='Journal complete: '+D.journal_complete+'; plan publications: '+D.plan_publications;
+slider.max=Math.max(0,D.frames.length-1);function draw(){const i=Number(slider.value),f=D.frames[i];if(!f)return;const pts=a=>a.map(p=>p.x*500+','+p.y*500).join(' ');
+document.getElementById('label').textContent='Observation '+(i+1)+'/'+D.frames.length+'; plan event '+f.plan_seq+'; '+(f.path.length?'published route':'no usable published route');
+map.innerHTML='<g transform="translate(0 350) scale(1,-1)"><polyline fill="none" stroke="#fbd77d" stroke-width="3" points="'+pts(f.path)+'"/><polyline fill="none" stroke="#65e9c3" stroke-width="2" points="'+pts(D.frames.slice(Math.max(0,i-40),i+1).filter(x=>x.segment===f.segment).map(x=>x.pose))+'"/><circle r="5" fill="#d5b9ff" cx="'+f.pose.x*500+'" cy="'+f.pose.y*500+'"/></g>';}
+slider.oninput=draw;draw();</script>

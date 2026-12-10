@@ -1,0 +1,13 @@
+{
+  "robot": "ferb",
+  "output_dir": "captures",
+  "duration_s": 420,
+  "ros_url": "http://127.0.0.1:19093",
+  "required_sources": ["Cenital", "Detector", "ferb", "ROS"],
+  "sources": {
+    "Cenital": {"url": "http://127.0.0.1:8092/stream/raw.mjpg", "video": true},
+    "Detector": {"url": "http://127.0.0.1:8092/status", "video": false},
+    "ferb": {"url": "http://FERB_HOST:8081/api/status", "video": false},
+    "phineas": {"url": "http://PHINEAS_HOST:8081/api/status", "video": false}
+  }
+}
