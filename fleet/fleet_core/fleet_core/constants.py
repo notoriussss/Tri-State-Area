@@ -345,3 +345,20 @@ class VirtualSensorEvent(StrEnum):
     LEFT_ZONE = "left:zone"
     NEAR_RED_PREFIX = "near:red"
     NEAR_ROBOT = "near:robot"
+
+
+CONTROL_TOKEN_BYTES = 24
+MAX_CONTROL_BODY_BYTES = 1024
+ERR_STOP_REQUIRED = "Stop is latched; explicitly enable a mode first"
+ERR_STALE_CONTROL = "Stale control generation; refresh status"
+ERR_FRESH_POSE_REQUIRED = "Fresh camera position required before explicit rearm"
+ERR_SAFETY_TRIP_PENDING = "Safety stop is pending; refresh status after it completes"
+
+
+class SafetyStopReason(StrEnum):
+    """Identifies the local motion inhibition cause, not a hardware stop confirmation."""
+
+    STARTUP = "STARTUP"
+    OPERATOR = "OPERATOR"
+    POSE_LOST = "POSE_LOST"
+    HARDWARE_ERROR = "HARDWARE_ERROR"

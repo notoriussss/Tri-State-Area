@@ -1,6 +1,7 @@
 """Embedded HTTP web controller and live arena map dashboard for collector_node."""
 
 import json
+import math
 import threading
 from collections.abc import Callable
 from http import HTTPStatus
@@ -9,6 +10,9 @@ from http.server import (
     ThreadingHTTPServer,
 )
 from typing import Any
+
+from fleet_core.constants import MAX_CONTROL_BODY_BYTES
+from fleet_core.stop_gate import ControlStatus, StopGate
 
 DEFAULT_WEB_HOST: str = "0.0.0.0"
 DEFAULT_WEB_PORT: int = 8081
@@ -101,6 +105,9 @@ INDEX_HTML: str = """<!DOCTYPE html>
     <button data-cmd="0,0,-1">E Turn R</button>
     <button data-cmd="0,1,0">A Strafe L</button>
     <button id="stopBtn" class="stop">STOP</button>
+  <button id="resumeManual">Enable MANUAL</button>
+  <p id="stopFeedback" role="status">Stop latch active. Enable a mode explicitly.</p>
+  <p id="safetyStopVal" role="status"></p>
     <button data-cmd="0,-1,0">D Strafe R</button>
     <div></div>
     <button data-cmd="-1,0,0">S Back</button>
@@ -111,61 +118,138 @@ INDEX_HTML: str = """<!DOCTYPE html>
 <script>
 let activeCmd = null;
 let autoEnabled = false;
+let controlToken = null;
+let stopLatched = true;
+let stopPending = false;
+let localStop = true;
+let uiGeneration = 0;
+const keys = new Set();
+const keyMap = { w:[1,0,0], s:[-1,0,0], a:[0,1,0], d:[0,-1,0], q:[0,0,1], e:[0,0,-1] };
 const canvas = document.getElementById('arenaCanvas');
 const ctx = canvas.getContext('2d');
 const cubeColors = { blue: '#3b82f6', yellow: '#eab308', red: '#ef4444' };
+const feedback = document.getElementById('stopFeedback');
 
-async function postJson(url, body) {
-  try {
-    await fetch(url, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body),
-    });
-  } catch (e) {}
-}
-function sendStop() {
+function clearInput() {
   activeCmd = null;
-  postJson('/api/cmd', {vx: 0, vy: 0, wz: 0});
+  keys.clear();
+  document.querySelectorAll('button[data-cmd]').forEach(b => b.classList.remove('active'));
+}
+async function postJson(url, body) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({...body, control_token:controlToken}),
+    signal: AbortSignal.timeout(1500),
+  });
+  if (!response.ok) throw Error('HTTP ' + response.status);
+  return await response.json();
+}
+async function sendStop() {
+  const generation = ++uiGeneration;
+  clearInput();
+  localStop = true;
+  stopLatched = true;
+  stopPending = true;
+  feedback.textContent = 'STOP requested; awaiting controller acknowledgement';
+  try {
+    const data = await postJson('/api/stop', {});
+    if (generation !== uiGeneration) return;
+    controlToken = data.control_token;
+    autoEnabled = false;
+    feedback.textContent = 'STOP acknowledged by software. Physical stop not measured.';
+  } catch (e) {
+    if (generation !== uiGeneration) return;
+    feedback.textContent = 'STOP NOT CONFIRMED - use physical power cut. ' + e.message;
+  } finally {
+    if (generation === uiGeneration) {
+      stopPending = false;
+      stopLatched = true;
+      localStop = true;
+    }
+  }
+}
+async function enableMode(auto) {
+  clearInput();
+  if (stopPending) return;
+  const generation = ++uiGeneration;
+  localStop = true;
+  try {
+    const data = await postJson('/api/mode', {auto});
+    if (generation !== uiGeneration) return;
+    controlToken = data.control_token;
+    stopLatched = !!data.stop_latched;
+    localStop = stopLatched;
+    autoEnabled = auto;
+    feedback.textContent = 'Mode enabled explicitly';
+  } catch (e) {
+    if (generation !== uiGeneration) return;
+    stopLatched = true;
+    localStop = true;
+    feedback.textContent = 'Mode not enabled: ' + e.message;
+  }
+}
+function releaseInput() {
+  clearInput();
+  if (!autoEnabled && !localStop && !stopLatched) {
+    postJson('/api/cmd', {vx:0, vy:0, wz:0}).catch(() => sendStop());
+  }
 }
 document.querySelectorAll('button[data-cmd]').forEach(btn => {
   const [vx, vy, wz] = btn.dataset.cmd.split(',').map(Number);
-  const start = (e) => {
-    e.preventDefault(); activeCmd = {vx, vy, wz}; btn.classList.add('active');
-  };
-  const end = (e) => { e.preventDefault(); btn.classList.remove('active'); sendStop(); };
-  btn.addEventListener('pointerdown', start);
-  btn.addEventListener('pointerup', end);
-  btn.addEventListener('pointerleave', end);
-  btn.addEventListener('pointercancel', end);
+  btn.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    if (!localStop && !stopLatched && !autoEnabled && !stopPending) {
+      activeCmd = {vx, vy, wz};
+      btn.classList.add('active');
+    }
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(name => {
+    btn.addEventListener(name, e => {
+      e.preventDefault();
+      releaseInput();
+    });
+  });
 });
-document.getElementById('stopBtn').addEventListener('click', () => {
-  if (autoEnabled) postJson('/api/mode', {auto: false});
-  sendStop();
-});
+document.getElementById('stopBtn').addEventListener('click', sendStop);
 document.getElementById('toggleAuto').addEventListener('click', () => {
-  sendStop();
-  postJson('/api/mode', {auto: !autoEnabled});
+  return autoEnabled ? sendStop() : enableMode(true);
 });
-const keys = new Set();
-const keyMap = { w:[1,0,0], s:[-1,0,0], a:[0,1,0], d:[0,-1,0], q:[0,0,1], e:[0,0,-1] };
-window.addEventListener('keydown', (e) => {
+document.getElementById('resumeManual').addEventListener('click', () => enableMode(false));
+window.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
-  if (k === ' ') { sendStop(); return; }
-  if (keyMap[k]) keys.add(k);
+  if (k === ' ') {
+    e.preventDefault();
+    return sendStop();
+  }
+  if (keyMap[k] && !localStop && !stopLatched && !autoEnabled && !stopPending && !e.repeat) {
+    keys.add(k);
+  }
 });
-window.addEventListener('keyup', (e) => {
+window.addEventListener('keyup', e => {
   const k = e.key.toLowerCase();
-  if (keyMap[k]) { keys.delete(k); if (!keys.size) sendStop(); }
+  if (keyMap[k]) {
+    keys.delete(k);
+    if (!keys.size) releaseInput();
+  }
+});
+window.addEventListener('blur', () => {
+  if (activeCmd || keys.size) sendStop();
+  else clearInput();
 });
 setInterval(() => {
+  if (localStop || stopLatched || stopPending || autoEnabled || !controlToken) return;
   let cmd = activeCmd;
   if (!cmd && keys.size) {
     let vx = 0, vy = 0, wz = 0;
-    keys.forEach(k => { vx += keyMap[k][0]; vy += keyMap[k][1]; wz += keyMap[k][2]; });
+    keys.forEach(k => {
+      vx += keyMap[k][0];
+      vy += keyMap[k][1];
+      wz += keyMap[k][2];
+    });
     cmd = {vx, vy, wz};
   }
-  if (cmd && !autoEnabled) postJson('/api/cmd', cmd);
+  if (cmd) postJson('/api/cmd', cmd).catch(() => sendStop());
 }, 100);
 
 function drawArena(s) {
@@ -288,10 +372,18 @@ function renderCubesList(cubes, targetId) {
 }
 
 setInterval(async () => {
+  const generation = uiGeneration;
   try {
     const r = await fetch('/api/status');
     const s = await r.json();
-    autoEnabled = !!s.auto_enabled;
+    if (generation !== uiGeneration) return;
+    if (!stopPending) {
+      controlToken = s.control_token;
+      stopLatched = !!s.stop_latched;
+      autoEnabled = !!s.auto_enabled;
+      if (stopLatched) localStop = true;
+    }
+    document.getElementById('safetyStopVal').textContent = s.safety_stop_reason || '';
     document.getElementById('robot').textContent = s.robot_name.toUpperCase();
     const badge = document.getElementById('modeBadge');
     badge.textContent = autoEnabled ? 'AUTO' : 'MANUAL';
@@ -334,11 +426,11 @@ class CollectorWebServer:
         get_status: Callable[[], dict[str, Any]],
         on_cmd: Callable[[float, float, float], None],
         on_mode: Callable[[bool], None],
+        on_stop: Callable[[], None],
     ) -> None:
         """Binds the HTTP server and starts a daemon thread to serve requests."""
+        self._stop_gate = StopGate(on_stop=on_stop, on_mode=on_mode, on_cmd=on_cmd)
         self._get_status = get_status
-        self._on_cmd = on_cmd
-        self._on_mode = on_mode
         handler_cls = self._build_handler()
         self._server = ThreadingHTTPServer(
             (host, port),
@@ -350,6 +442,10 @@ class CollectorWebServer:
         )
         self._thread.start()
 
+    def latch_stop(self) -> ControlStatus:
+        """Shares the HTTP latch with onboard safety trips and invalidates queued requests."""
+        return self._stop_gate.stop()
+
     def close(self) -> None:
         """Stops the HTTP server cleanly."""
         self._server.shutdown()
@@ -357,9 +453,7 @@ class CollectorWebServer:
 
     def _build_handler(self) -> type[BaseHTTPRequestHandler]:
         """Creates a request handler bound to this server's callbacks."""
-        get_status = self._get_status
-        on_cmd = self._on_cmd
-        on_mode = self._on_mode
+        server = self
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -372,36 +466,16 @@ class CollectorWebServer:
                     return
 
                 if self.path == "/api/status":
-                    payload = json.dumps(get_status()).encode("utf-8")
+                    payload = json.dumps(
+                        dict(server._get_status(), **server._stop_gate.status())
+                    ).encode("utf-8")
                     self._send_bytes(payload, "application/json")
                     return
 
                 self.send_error(HTTPStatus.NOT_FOUND)
 
             def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                try:
-                    data = json.loads(raw.decode("utf-8"))
-                except ValueError:
-                    self.send_error(HTTPStatus.BAD_REQUEST)
-                    return
-
-                if self.path == "/api/cmd":
-                    on_cmd(
-                        float(data.get("vx", 0.0)),
-                        float(data.get("vy", 0.0)),
-                        float(data.get("wz", 0.0)),
-                    )
-                    self._send_bytes(b'{"ok":true}', "application/json")
-                    return
-
-                if self.path == "/api/mode":
-                    on_mode(bool(data.get("auto", False)))
-                    self._send_bytes(b'{"ok":true}', "application/json")
-                    return
-
-                self.send_error(HTTPStatus.NOT_FOUND)
+                server._dispatch_post(self)
 
             def _send_bytes(
                 self,
@@ -415,3 +489,44 @@ class CollectorWebServer:
                 self.wfile.write(payload)
 
         return _Handler
+
+    def _control_request(self, path: str, data: dict[str, Any]) -> ControlStatus:
+        """Validates requests before allowing a callback to touch motion state."""
+        token = data.get("control_token")
+        if path == "/api/stop":
+            return self._stop_gate.stop()
+        if path == "/api/cmd":
+            values = tuple(float(data.get(key, 0)) for key in ("vx", "vy", "wz"))
+            if not all(math.isfinite(value) for value in values):
+                raise ValueError("Non-finite velocity")
+            if not token and not any(values):
+                return self._stop_gate.stop()
+            return self._stop_gate.command(*values, token=token)
+        if path == "/api/mode":
+            auto = data.get("auto")
+            if not isinstance(auto, bool):
+                raise ValueError("Mode must be boolean")
+            if not token and not auto:
+                return self._stop_gate.stop()
+            return self._stop_gate.mode(auto, token)
+        raise LookupError(path)
+
+    def _dispatch_post(self, handler: BaseHTTPRequestHandler) -> None:
+        """Converts control validation and hardware failures into explicit HTTP errors."""
+        try:
+            length = int(handler.headers.get("Content-Length", "0"))
+            if not 0 <= length <= MAX_CONTROL_BODY_BYTES:
+                raise ValueError("Invalid control request size")
+            data = json.loads(handler.rfile.read(length) or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("Control request must be an object")
+            result = self._control_request(handler.path, data)
+            handler._send_bytes(json.dumps(result).encode(), "application/json")
+        except PermissionError:
+            handler.send_error(HTTPStatus.CONFLICT)
+        except (ValueError, TypeError):
+            handler.send_error(HTTPStatus.BAD_REQUEST)
+        except LookupError:
+            handler.send_error(HTTPStatus.NOT_FOUND)
+        except Exception:
+            handler.send_error(HTTPStatus.SERVICE_UNAVAILABLE)

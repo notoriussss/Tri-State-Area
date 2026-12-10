@@ -1,6 +1,7 @@
 """Thin ROS 2 node running onboard each collector Raspberry Pi 5 (Phineas / Ferb)."""
 
 import math
+import threading
 import time
 
 import rclpy
@@ -32,6 +33,8 @@ from fleet_core.constants import (
     DEFAULT_RR_CHANNELS,
     DEFAULT_RR_INVERTED,
     DEFAULT_RR_PINS,
+    ERR_FRESH_POSE_REQUIRED,
+    ERR_SAFETY_TRIP_PENDING,
     HAL_WATCHDOG_TIMEOUT_S,
     HALF_TRACK_M,
     HALF_WHEELBASE_M,
@@ -49,6 +52,7 @@ from fleet_core.constants import (
     CubeColor,
     MotorDriverType,
     RobotName,
+    SafetyStopReason,
     VirtualSensorEvent,
 )
 from fleet_core.hal_guard import (
@@ -150,6 +154,13 @@ class CollectorNode(Node):
     def __init__(self) -> None:
         """Declares parameters, initializes fleet_core and HAL, and wires ROS interfaces."""
         super().__init__(NODE_NAME)
+        self._control_lock = threading.RLock()
+        self._control_epoch = 0
+        self._stop_requested = threading.Event()
+        self._stop_requested.set()
+        self._safety_trip_pending = threading.Event()
+        self._stop_reason = SafetyStopReason.STARTUP
+        self._web_server = None
         self._declare_all_parameters()
 
         self._robot_name = str(self.get_parameter("robot_name").value)
@@ -178,9 +189,8 @@ class CollectorNode(Node):
             ManualControlConfig(
                 cmd_timeout_s=float(self.get_parameter("watchdog_timeout_s").value),
             ),
-            auto_enabled=bool(self.get_parameter("auto_enabled").value),
+            auto_enabled=False,
         )
-        self._web_server = self._build_web_server()
 
         self._peer_plan: PlanSnapshot | None = None
         self._latest_plan: PlanSnapshot | None = None
@@ -192,6 +202,7 @@ class CollectorNode(Node):
         self._rel_sent_s: float | None = None
         self._rel_sent: tuple[bool, str] = (False, "")
 
+        self._web_server = self._build_web_server()
         self._create_ros_interfaces()
         self._create_timers()
         self.get_logger().info(
@@ -219,6 +230,10 @@ class CollectorNode(Node):
         self.declare_parameter("half_wheelbase_m", HALF_WHEELBASE_M)
         self.declare_parameter("half_track_m", HALF_TRACK_M)
         self.declare_parameter("max_wheel_speed_mps", DEFAULT_MAX_WHEEL_SPEED_MPS)
+        self._declare_hardware_parameters()
+
+    def _declare_hardware_parameters(self) -> None:
+        """Declares HAL and embedded controller parameters without initializing hardware."""
         self.declare_parameter("motor_driver", MotorDriverType.FUSION_HAT.value)
         self.declare_parameter("fl_channels", list(DEFAULT_FL_CHANNELS))
         self.declare_parameter("fr_channels", list(DEFAULT_FR_CHANNELS))
@@ -430,24 +445,32 @@ class CollectorNode(Node):
 
     def _on_control_tick(self) -> None:
         """Runs one 20 Hz decision cycle and drives the onboard HAL."""
+        with self._control_lock:
+            if self._stop_requested.is_set():
+                return
+            control_epoch = self._control_epoch
         now_s = time.monotonic()
         dt_s = max(
             0.0,
             now_s - self._last_tick_s,
         )
         self._last_tick_s = now_s
+        own_pose = self._world_model.own_pose(now_s)
+        if not self._valid_camera_pose(own_pose):
+            self._trip_safety_stop(SafetyStopReason.POSE_LOST)
+            return
 
         if not self._manual.auto_enabled:
             cmd = self._manual.current_cmd(now_s)
             self._last_cmd = cmd
-            self._hal.drive(
+            self._drive_if_current(
                 cmd,
                 now_s,
+                epoch=control_epoch,
                 allow_line_escape=cmd.vx_mps < 0.0,
             )
             return
 
-        own_pose = self._world_model.own_pose(now_s)
         traffic_must_wait = False
         traffic_evasion_cmd: VelocityCmd | None = None
         if own_pose is not None:
@@ -489,11 +512,13 @@ class CollectorNode(Node):
         )
         self._latest_plan = output.plan
         self._last_cmd = output.cmd
-        self._hal.drive(
+        if not self._drive_if_current(
             output.cmd,
             now_s,
+            epoch=control_epoch,
             allow_line_escape=output.allow_line_escape,
-        )
+        ):
+            return
         self._sync_zone_protocol(
             output.want_zone,
             output.release_zone,
@@ -503,7 +528,17 @@ class CollectorNode(Node):
 
     def _on_watchdog_tick(self) -> None:
         """Enforces the local 300 ms HAL watchdog and black-line stop."""
-        self._hal.tick(time.monotonic())
+        with self._control_lock:
+            if self._stop_requested.is_set():
+                self._try_stop()
+                return
+            try:
+                self._hal.tick(time.monotonic())
+                return
+            except Exception as error:
+                self._mark_safety_stop(SafetyStopReason.HARDWARE_ERROR)
+                self.get_logger().error(f"HAL watchdog failed; motion inhibited: {error}")
+        self._trip_safety_stop(SafetyStopReason.HARDWARE_ERROR)
 
     def _on_publish_plan(self) -> None:
         """Publishes the latest RobotPlan on /<robot>/plan."""
@@ -627,6 +662,7 @@ class CollectorNode(Node):
             get_status=self._web_status_payload,
             on_cmd=self._on_web_cmd,
             on_mode=self._on_web_mode,
+            on_stop=self._on_web_stop,
         )
         self.get_logger().info(f"Web controller listening on http://{host}:{port}")
         return server
@@ -645,10 +681,93 @@ class CollectorNode(Node):
             now_s=time.monotonic(),
         )
 
+    @staticmethod
+    def _valid_camera_pose(pose: Pose2D | None) -> bool:
+        """Accepts finite observed poses after WorldModel's local freshness check."""
+        return pose is not None and all(
+            math.isfinite(value) for value in (pose.x_m, pose.y_m, pose.theta_rad)
+        )
+
+    def _mark_safety_stop(self, reason: SafetyStopReason) -> None:
+        """Inhibits rearm while the caller holds the control lock, before gate acquisition."""
+        self._safety_trip_pending.set()
+        self._stop_requested.set()
+        self._stop_reason = reason
+
+    def _trip_safety_stop(self, reason: SafetyStopReason) -> None:
+        """Invalidates HTTP requests without reversing the gate-to-control lock order."""
+        with self._control_lock:
+            self._mark_safety_stop(reason)
+        try:
+            if self._web_server is not None:
+                self._web_server.latch_stop()
+            else:
+                self._on_web_stop()
+        except Exception as error:
+            self.get_logger().error(f"Safety stop write failed; retry remains latched: {error}")
+        finally:
+            with self._control_lock:
+                self._safety_trip_pending.clear()
+
+    def _try_stop(self) -> None:
+        """Contains recoverable zero-write errors so the next watchdog can retry."""
+        try:
+            self._hal.stop(time.monotonic())
+        except Exception as error:
+            self.get_logger().error(f"Zero write failed; stop remains latched: {error}")
+
+    def _drive_if_current(
+        self,
+        cmd: VelocityCmd,
+        now_s: float,
+        *,
+        epoch: int,
+        allow_line_escape: bool = False,
+    ) -> bool:
+        """Rechecks observation after lock contention before any nonzero hardware write."""
+        with self._control_lock:
+            if self._stop_requested.is_set() or epoch != self._control_epoch:
+                self._last_cmd = ZERO_VELOCITY_CMD
+                self._latest_plan = None
+                self._try_stop()
+                return False
+            if self._valid_camera_pose(self._world_model.own_pose(time.monotonic())):
+                self._hal.drive(cmd, now_s, allow_line_escape=allow_line_escape)
+                return True
+            self._mark_safety_stop(SafetyStopReason.POSE_LOST)
+        self._trip_safety_stop(SafetyStopReason.POSE_LOST)
+        return False
+
+    def _on_web_stop(self) -> None:
+        """Latches inhibition before writing zeros; an HTTP failure never acknowledges braking."""
+        self._stop_requested.set()
+        with self._control_lock:
+            self._control_epoch += 1
+            self._manual.set_auto(False)
+            self._last_cmd = ZERO_VELOCITY_CMD
+            self._latest_plan = None
+            if not self._safety_trip_pending.is_set():
+                self._stop_reason = SafetyStopReason.OPERATOR
+            self._hal.stop(time.monotonic())
+
     def _on_web_mode(self, auto_enabled: bool) -> None:
-        """Switches between AUTO and MANUAL modes from the browser UI."""
-        self._manual.set_auto(auto_enabled)
-        self._hal.stop(time.monotonic())
+        """Rearms only after a fresh explicit request, valid pose and successful zero write."""
+        self._stop_requested.set()
+        with self._control_lock:
+            self._control_epoch += 1
+            self._manual.set_auto(False)
+            self._last_cmd = ZERO_VELOCITY_CMD
+            self._latest_plan = None
+            self._hal.stop(time.monotonic())
+            if self._safety_trip_pending.is_set():
+                raise PermissionError(ERR_SAFETY_TRIP_PENDING)
+            if not self._valid_camera_pose(self._world_model.own_pose(time.monotonic())):
+                self._stop_reason = SafetyStopReason.POSE_LOST
+                raise PermissionError(ERR_FRESH_POSE_REQUIRED)
+            self._traffic.reset()
+            self._manual.set_auto(auto_enabled)
+            self._stop_reason = None
+            self._stop_requested.clear()
 
     def _web_status_payload(self) -> dict[str, object]:
         """Builds JSON status, pose/angle, path, and cube coordinates for the web UI."""
@@ -705,6 +824,8 @@ class CollectorNode(Node):
         )
         return {
             "robot_name": self._robot_name,
+            "safety_stop_reason": self._stop_reason,
+            "position_valid": self._valid_camera_pose(pose),
             "auto_enabled": self._manual.auto_enabled,
             "hal_mode": status.mode.value,
             "fsm_state": self._fsm.state.value,

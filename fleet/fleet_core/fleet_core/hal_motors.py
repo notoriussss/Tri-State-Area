@@ -1,6 +1,7 @@
 """Motor hardware backends for collector robots (Fusion HAT+, Cokoino GPIO, Fake)."""
 
 from dataclasses import dataclass
+from importlib import import_module
 from typing import Any
 
 from fleet_core.constants import (
@@ -147,20 +148,25 @@ class MotorBackend:
                 max_duty_ratio=self._config.max_duty_ratio,
             )
             if duty != self._last_duty[wheel]:
-                self._last_duty[wheel] = duty
                 self._write(
                     wheel,
                     duty,
                 )
+                self._last_duty[wheel] = duty
 
     def stop(self) -> None:
-        """Brakes all four wheels immediately."""
-        self.set(
-            dict.fromkeys(
-                WHEEL_ORDER,
-                0.0,
-            )
-        )
+        """Forces every wheel to zero, attempting all wheels even after I/O failure."""
+        first_error: Exception | None = None
+        for wheel in WHEEL_ORDER:
+            try:
+                self._write(wheel, 0.0)
+                self._last_duty[wheel] = 0.0
+            except Exception as error:
+                self._last_duty[wheel] = None
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
 
     def close(self) -> None:
         """Stops all motors and releases underlying hardware resources."""
@@ -209,13 +215,11 @@ class GpioMotors(MotorBackend):
     def __init__(self, config: MotorHardwareConfig) -> None:
         """Enables both DRV8833 H-bridges and allocates PWM devices."""
         super().__init__(config)
-        from gpiozero import (
-            Motor,
-            OutputDevice,
-        )
+        # Hardware modules stay lazy so fake backends work without Raspberry Pi drivers.
+        gpiozero = import_module("gpiozero")
 
         self._nsleep = [
-            OutputDevice(
+            gpiozero.OutputDevice(
                 pin,
                 active_high=True,
                 initial_value=True,
@@ -225,7 +229,7 @@ class GpioMotors(MotorBackend):
         self._motors = {}
         for wheel in WHEEL_ORDER:
             in1, in2 = config.pins_for(wheel)
-            motor = Motor(
+            motor = gpiozero.Motor(
                 forward=in1,
                 backward=in2,
                 pwm=True,
@@ -261,10 +265,7 @@ class FusionHatMotors(MotorBackend):
         self._sdk_motors: dict[WheelName, Any] | None = None
         self._bus: Any = None
         self._address = config.i2c_address
-        self._channels = {
-            wheel: config.channels_for(wheel)
-            for wheel in WHEEL_ORDER
-        }
+        self._channels = {wheel: config.channels_for(wheel) for wheel in WHEEL_ORDER}
         try:
             self._sdk_motors = self._init_sdk_motors()
         except ImportError:
@@ -273,7 +274,7 @@ class FusionHatMotors(MotorBackend):
 
     def _init_sdk_motors(self) -> dict[WheelName, Any]:
         """Opens motor ports M0..M3 using SunFounder's fusion_hat kernel driver SDK."""
-        from fusion_hat.motor import Motor
+        sdk = import_module("fusion_hat.motor")
 
         motors: dict[WheelName, Any] = {}
         for wheel in WHEEL_ORDER:
@@ -282,7 +283,7 @@ class FusionHatMotors(MotorBackend):
             if port is None:
                 raise ValueError(f"{ERR_UNKNOWN_FUSION_CHANNEL}: {channels!r}")
 
-            motor = Motor(port)
+            motor = sdk.Motor(port)
             motor.set_is_reverse(False)
             motors[wheel] = motor
 
@@ -290,9 +291,9 @@ class FusionHatMotors(MotorBackend):
 
     def _init_smbus_motors(self, i2c_bus: int) -> None:
         """Falls back to direct SMBus I2C PWM timer initialization."""
-        from smbus2 import SMBus
+        smbus = import_module("smbus2")
 
-        self._bus = SMBus(
+        self._bus = smbus.SMBus(
             i2c_bus,
             force=True,
         )
