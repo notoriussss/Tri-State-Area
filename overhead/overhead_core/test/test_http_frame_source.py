@@ -27,9 +27,7 @@ from overhead_core.frame_source import (
 )
 from overhead_core.state_machine import OverheadEvent
 
-FIXTURE_PATH: Path = (
-    Path(__file__).resolve().parent / "fixtures" / "arena_two_robots_2026-11-24.jpg"
-)
+FIXTURE_PATH: Path = Path(__file__).resolve().parent / "fixtures" / "arena_real_2026-11-24.jpg"
 EXPECTED_FRAME_SHAPE: tuple[int, int, int] = (720, 1280, 3)
 
 

@@ -118,6 +118,7 @@ DEFAULT_RECTIFY_PX_PER_M: float = 500.0
 HEADING_STEP_PX: float = 20.0
 METERS_TO_CM: float = 100.0
 EMPTY_DARK_PIXEL_MIN_COUNT: int = 1
+# A real tape corner never sits on the image border; a leaked floor region does.
 MIN_CORNER_BOUND_MARGIN_PX: float = 1.0
 
 # Default HSV ranges [H, S, V] matching overhead.yaml
@@ -249,8 +250,12 @@ HTTP_PATH_SNAPSHOT: str = "/snapshot.jpg"
 HTTP_PATH_FRAME: str = "/frame.jpg"
 HTTP_PATH_RECALIBRATE: str = "/recalibrate"
 HTTP_PATH_STATUS: str = "/status"
+HTTP_PATH_LOGS: str = "/logs"
 HTTP_QUERY_VIEW_KEY: str = "view"
 MSG_NO_FRAME_AVAILABLE: str = "No frame captured yet"
+CONTENT_TYPE_TEXT: str = "text/plain; charset=utf-8"
+LOG_BUFFER_MAX_LINES: int = 500
+LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
 # HTTP frame source defaults and logging.
 # Live 2026-12-01 (150 s Ferb AUTO clip): Windows viewer delivered 1197 frames at 8 fps with
@@ -536,8 +541,8 @@ STATUS_FLOAT_PRECISION: int = 3
 
 # Robot link check defaults, web status schema keys, and diagnostic messages
 DEFAULT_ROBOT_HOSTS: tuple[str, ...] = (
-    "192.168.1.105",
-    "192.168.1.106",
+    "192.168.1.104",
+    "192.168.1.103",
 )
 DEFAULT_ROBOT_WEB_PORT: int = 8081
 DEFAULT_ROBOT_LINK_LISTEN_S: float = 15.0

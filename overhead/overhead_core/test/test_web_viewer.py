@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import logging
 import threading
 import urllib.error
 import urllib.request
@@ -22,7 +23,9 @@ from overhead_core.constants import (
 from overhead_core.types import RobotSafetyStatus
 from overhead_core.web_viewer import (
     FrameProvider,
+    LogProvider,
     OverheadWebServer,
+    RingBufferLogHandler,
     ViewerSnapshot,
     create_web_server,
 )
@@ -82,6 +85,7 @@ def _running_server(
     *,
     on_recalibrate: Callable[[], bool] | None = None,
     on_snapshot: Callable[[ViewerSnapshot], Path | None] | None = None,
+    log_provider: LogProvider | None = None,
 ) -> Iterator[OverheadWebServer]:
     """Starts an OverheadWebServer on localhost port 0 and cleans it up on exit."""
     server = create_web_server(
@@ -90,6 +94,7 @@ def _running_server(
         frame_provider=frame_provider,
         on_recalibrate=on_recalibrate,
         on_snapshot=on_snapshot,
+        log_provider=log_provider,
     )
     thread = threading.Thread(
         target=server.serve_forever,
@@ -226,6 +231,33 @@ def test_should_return_empty_robots_list_in_status_when_none_present():
     }
 
 
+def test_should_return_recent_logs_when_get_logs():
+    handler = RingBufferLogHandler(max_lines=10)
+    handler.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+    record = logging.LogRecord(
+        name="overhead_test",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="calibration succeeded",
+        args=(),
+        exc_info=None,
+    )
+    handler.emit(record)
+
+    with _running_server(
+        _make_fake_snapshot,
+        log_provider=handler.get_lines,
+    ) as server:
+        port = server.server_address[1]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/logs") as resp:
+            status = resp.status
+            body = resp.read().decode("utf-8")
+
+    assert status == 200
+    assert "[INFO] calibration succeeded" in body
+
+
 def test_should_stream_mjpeg_multipart_when_get_stream():
     with _running_server(_make_fake_snapshot) as server:
         port = server.server_address[1]
@@ -269,7 +301,7 @@ def test_should_save_raw_jpeg_file_when_snapshot_saved(tmp_path: Path):
 def test_should_return_clean_fixture_jpeg_without_green_calibration_when_get_frame(
     tmp_path: Path,
 ):
-    fixture_path = Path(__file__).resolve().parent / "fixtures" / "arena_two_robots_2026-11-24.jpg"
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "arena_real_2026-11-24.jpg"
     raw_bytes = np.frombuffer(
         fixture_path.read_bytes(),
         dtype=np.uint8,

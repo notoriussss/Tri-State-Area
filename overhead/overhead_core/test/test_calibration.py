@@ -28,10 +28,13 @@ PARALLELOGRAM_BOTTOM_Y_PX: float = PARALLELOGRAM_TOP_Y_PX + PARALLELOGRAM_HEIGHT
 PARALLELOGRAM_SKEW_DX_PX: float = round(
     PARALLELOGRAM_HEIGHT_PX * math.tan(PARALLELOGRAM_SKEW_RAD),
 )
+EDGE_CORNER_X_PX: float = 0.0
+EDGE_CORNER_Y_PX: float = float(TEST_IMAGE_HEIGHT_PX - 1)
 
 
-def test_should_accept_detected_quad_when_real_arena_photo_provided():
-    fixture_path = Path(__file__).parent / "fixtures" / "arena_real_2026-11-24.jpg"
+def _detect_fixture_quad(filename: str) -> tuple[np.ndarray, int, int]:
+    """Loads a fixture photo and returns (detected_corners, width_px, height_px)."""
+    fixture_path = Path(__file__).parent / "fixtures" / filename
     image = cv2.imdecode(
         np.fromfile(
             str(fixture_path),
@@ -42,6 +45,11 @@ def test_should_accept_detected_quad_when_real_arena_photo_provided():
     assert image is not None
     height_px, width_px = image.shape[:2]
     corners = detect_arena_corners(image)
+    return corners, width_px, height_px
+
+
+def test_should_accept_detected_quad_when_real_arena_photo_provided():
+    corners, width_px, height_px = _detect_fixture_quad("arena_real_2026-11-24.jpg")
 
     is_valid = validate_arena_quad(
         corners,
@@ -209,17 +217,7 @@ def test_should_reject_quad_when_concave():
 
 
 def test_should_accept_detected_quad_when_corner_markers_live_photo_provided() -> None:
-    fixture_path = Path(__file__).parent / "fixtures" / "arena_corner_markers_2026-12-02.jpg"
-    image = cv2.imdecode(
-        np.fromfile(
-            str(fixture_path),
-            np.uint8,
-        ),
-        cv2.IMREAD_COLOR,
-    )
-    assert image is not None
-    height_px, width_px = image.shape[:2]
-    corners = detect_arena_corners(image)
+    corners, width_px, height_px = _detect_fixture_quad("arena_corner_markers_2026-12-02.jpg")
 
     is_valid = validate_arena_quad(
         corners,
@@ -286,6 +284,56 @@ def test_should_reject_quad_when_parallelogram_skewed_fifteen_degrees() -> None:
                 PARALLELOGRAM_TOP_Y_PX,
             ],
             [VALID_LEFT_X_PX + PARALLELOGRAM_SKEW_DX_PX, PARALLELOGRAM_TOP_Y_PX],
+        ],
+        dtype=np.float32,
+    )
+
+    is_valid = validate_arena_quad(
+        corners,
+        image_width_px=TEST_IMAGE_WIDTH_PX,
+        image_height_px=TEST_IMAGE_HEIGHT_PX,
+        arena_width_m=ARENA_WIDTH_M,
+        arena_height_m=ARENA_HEIGHT_M,
+    )
+
+    assert is_valid is False
+
+
+def test_should_reject_quad_when_robot_covers_tape() -> None:
+    corners, width_px, height_px = _detect_fixture_quad("arena_robot_on_tape_2026-12-08.jpg")
+
+    is_valid = validate_arena_quad(
+        corners,
+        image_width_px=width_px,
+        image_height_px=height_px,
+        arena_width_m=ARENA_WIDTH_M,
+        arena_height_m=ARENA_HEIGHT_M,
+    )
+
+    assert is_valid is False
+
+
+def test_should_accept_quad_when_tape_is_clear() -> None:
+    corners, width_px, height_px = _detect_fixture_quad("arena_tape_clear_2026-12-08.jpg")
+
+    is_valid = validate_arena_quad(
+        corners,
+        image_width_px=width_px,
+        image_height_px=height_px,
+        arena_width_m=ARENA_WIDTH_M,
+        arena_height_m=ARENA_HEIGHT_M,
+    )
+
+    assert is_valid is True
+
+
+def test_should_reject_quad_when_one_vertex_touches_image_edge() -> None:
+    corners = np.array(
+        [
+            [EDGE_CORNER_X_PX, EDGE_CORNER_Y_PX],
+            [VALID_RIGHT_X_PX, VALID_BOTTOM_Y_PX],
+            [VALID_RIGHT_X_PX, VALID_TOP_Y_PX],
+            [VALID_LEFT_X_PX, VALID_TOP_Y_PX],
         ],
         dtype=np.float32,
     )
