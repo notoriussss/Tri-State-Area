@@ -296,18 +296,94 @@ function drawArena(s) {
     ctx.fillText('#' + c.id + (isBlocked ? ' X' : ''), cx + 7, cy + 3);
   });
 
-  // Draw robot helper (position + heading arrow)
-  function drawBot(p, color, label) {
+  // Draw robot helper (scaled chassis + front scoop + capture window)
+  function drawBot(p, color, label, fp, isOwn) {
     if (!p) return;
     const rx = toX(p.x), ry = toY(p.y);
+    const cosT = Math.cos(p.theta_rad), sinT = Math.sin(p.theta_rad);
+    const pt = (lx, ly) => [
+      toX(p.x + lx * cosT - ly * sinT),
+      toY(p.y + lx * sinT + ly * cosT),
+    ];
+
+    if (fp) {
+      const rear = fp.chassis_rear_m || 0.093;
+      const front = fp.chassis_front_m || 0.093;
+      const hw = fp.chassis_half_width_m || 0.0805;
+      const baseX = fp.scoop_base_x_m || front;
+      const tipX = isOwn ? (fp.scoop_tip_x_m || 0.145) : (fp.peer_scoop_tip_x_m || 0.145);
+      const baseHw = fp.scoop_base_half_width_m || 0.075;
+      const tipHw = fp.scoop_tip_half_width_m || 0.085;
+
+      // Chassis rectangle
+      const cPts = [pt(-rear, -hw), pt(front, -hw), pt(front, hw), pt(-rear, hw)];
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cPts[0][0], cPts[0][1]);
+      for (let i = 1; i < cPts.length; i++) ctx.lineTo(cPts[i][0], cPts[i][1]);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Two separate front paddles (right and left sides, open in the middle)
+      const rightBase = pt(baseX, -baseHw);
+      const rightTip = pt(tipX, -tipHw);
+      const leftBase = pt(baseX, baseHw);
+      const leftTip = pt(tipX, tipHw);
+      ctx.strokeStyle = isOwn ? '#22d3ee' : '#c084fc';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(rightBase[0], rightBase[1]);
+      ctx.lineTo(rightTip[0], rightTip[1]);
+      ctx.moveTo(leftBase[0], leftBase[1]);
+      ctx.lineTo(leftTip[0], leftTip[1]);
+      ctx.stroke();
+
+      // Capture window dashed box for own robot
+      if (isOwn && fp.capture_max_ahead_m) {
+        const minA = fp.capture_min_ahead_m || 0.02;
+        const maxA = fp.capture_max_ahead_m;
+        const maxL = fp.capture_max_lateral_m || tipHw;
+        const wPts = [pt(minA, -maxL), pt(maxA, -maxL), pt(maxA, maxL), pt(minA, maxL)];
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(wPts[0][0], wPts[0][1]);
+        for (let i = 1; i < wPts.length; i++) ctx.lineTo(wPts[i][0], wPts[i][1]);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Oriented safety ellipse enclosing rear overhang, chassis, and front paddles
+      const ellA = isOwn ? fp.ellipse_semi_major_m : fp.peer_ellipse_semi_major_m;
+      const ellB = isOwn ? fp.ellipse_semi_minor_m : fp.peer_ellipse_semi_minor_m;
+      const ellCx = (isOwn ? fp.ellipse_local_cx_m : fp.peer_ellipse_local_cx_m) || 0;
+      if (ellA && ellB) {
+        const ec = pt(ellCx, 0);
+        ctx.save();
+        ctx.strokeStyle = isOwn ? 'rgba(34, 197, 94, 0.55)' : 'rgba(168, 85, 247, 0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.ellipse(ec[0], ec[1], ellA * scale, ellB * scale, -p.theta_rad, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    } else {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 11, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    const ax = rx + cosT * 16;
+    const ay = ry - sinT * 16;
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
     ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(rx, ry, 11, 0, Math.PI * 2);
-    ctx.stroke();
-    const ax = rx + Math.cos(p.theta_rad) * 18;
-    const ay = ry - Math.sin(p.theta_rad) * 18;
     ctx.beginPath();
     ctx.moveTo(rx, ry);
     ctx.lineTo(ax, ay);
@@ -316,12 +392,12 @@ function drawArena(s) {
     ctx.arc(ax, ay, 3, 0, Math.PI * 2);
     ctx.fill();
     ctx.font = '10px sans-serif';
-    ctx.fillText(label, rx - 14, ry - 14);
+    ctx.fillText(label, rx - 14, ry - 18);
   }
-  drawBot(s.peer_pose, '#a855f7', 'peer');
+  drawBot(s.peer_pose, '#a855f7', 'peer', s.footprint, false);
   const activePose = s.own_pose || s.estimated_pose;
   const botColor = s.pose_source === 'predicted' ? '#f59e0b' : '#22c55e';
-  drawBot(activePose, botColor, s.robot_name);
+  drawBot(activePose, botColor, s.robot_name, s.footprint, true);
 }
 
 function renderCubesList(cubes, targetId) {
@@ -452,73 +528,79 @@ class CollectorWebServer:
 
     def _build_handler(self) -> type[BaseHTTPRequestHandler]:
         """Creates a request handler bound to this server's callbacks."""
-        get_status = self._get_status
-        get_logs = self._get_logs
-        on_cmd = self._on_cmd
-        on_mode = self._on_mode
+        server_ref = self
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
             def do_GET(self) -> None:  # noqa: N802
-                parsed = urlsplit(self.path)
-                if parsed.path == "/":
-                    payload = INDEX_HTML.encode("utf-8")
-                    self._send_bytes(payload, "text/html; charset=utf-8")
-                    return
-
-                if parsed.path == "/api/status":
-                    payload = json.dumps(get_status()).encode("utf-8")
-                    self._send_bytes(payload, "application/json")
-                    return
-
-                if parsed.path == "/api/log":
-                    since_seq = _parse_since_seq(parsed.query)
-                    entries = get_logs(since_seq) if get_logs is not None else []
-                    payload = json.dumps(entries).encode("utf-8")
-                    self._send_bytes(payload, "application/json")
-                    return
-
-                self.send_error(HTTPStatus.NOT_FOUND)
+                server_ref._dispatch_get(self)
 
             def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                try:
-                    data = json.loads(raw.decode("utf-8"))
-                except ValueError:
-                    self.send_error(HTTPStatus.BAD_REQUEST)
-                    return
-
-                if self.path == "/api/cmd":
-                    on_cmd(
-                        float(data.get("vx", 0.0)),
-                        float(data.get("vy", 0.0)),
-                        float(data.get("wz", 0.0)),
-                    )
-                    self._send_bytes(b'{"ok":true}', "application/json")
-                    return
-
-                if self.path == "/api/mode":
-                    on_mode(bool(data.get("auto", False)))
-                    self._send_bytes(b'{"ok":true}', "application/json")
-                    return
-
-                self.send_error(HTTPStatus.NOT_FOUND)
-
-            def _send_bytes(
-                self,
-                payload: bytes,
-                content_type: str,
-            ) -> None:
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                server_ref._dispatch_post(self)
 
         return _Handler
+
+    def _dispatch_get(self, handler: BaseHTTPRequestHandler) -> None:
+        """Serves HTML, status JSON, or log entries for a GET request."""
+        parsed = urlsplit(handler.path)
+        if parsed.path == "/":
+            _send_http_bytes(handler, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if parsed.path == "/api/status":
+            _send_http_bytes(
+                handler, json.dumps(self._get_status()).encode("utf-8"), "application/json"
+            )
+            return
+
+        if parsed.path == "/api/log":
+            since_seq = _parse_since_seq(parsed.query)
+            entries = self._get_logs(since_seq) if self._get_logs is not None else []
+            _send_http_bytes(handler, json.dumps(entries).encode("utf-8"), "application/json")
+            return
+
+        handler.send_error(HTTPStatus.NOT_FOUND)
+
+    def _dispatch_post(self, handler: BaseHTTPRequestHandler) -> None:
+        """Handles manual velocity or auto-mode POST commands."""
+        length = int(handler.headers.get("Content-Length", "0"))
+        raw = handler.rfile.read(length) if length > 0 else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            handler.send_error(HTTPStatus.BAD_REQUEST)
+            return
+
+        if handler.path == "/api/cmd":
+            self._on_cmd(
+                float(data.get("vx", 0.0)),
+                float(data.get("vy", 0.0)),
+                float(data.get("wz", 0.0)),
+            )
+            _send_http_bytes(handler, b'{"ok":true}', "application/json")
+            return
+
+        if handler.path == "/api/mode":
+            self._on_mode(bool(data.get("auto", False)))
+            _send_http_bytes(handler, b'{"ok":true}', "application/json")
+            return
+
+        handler.send_error(HTTPStatus.NOT_FOUND)
+
+
+def _send_http_bytes(
+    handler: BaseHTTPRequestHandler,
+    payload: bytes,
+    content_type: str,
+) -> None:
+    """Writes an HTTP 200 response with the given payload and content type."""
+    handler.send_response(HTTPStatus.OK)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(payload)))
+    handler.end_headers()
+    handler.wfile.write(payload)
 
 
 def _parse_since_seq(query: str) -> int:

@@ -37,6 +37,18 @@
     half_track_m: 0.0655
     max_wheel_speed_mps: 0.24
 
+    # Front scoop & full-body safety ellipse geometry (meters, robot frame +x forward, +y left).
+    # Calibrated from live overhead capture (2026-12-10, 5px rectified grid).
+    scoop_base_x_m: 0.100
+    scoop_tip_x_m: 0.128
+    scoop_base_half_width_m: 0.064
+    scoop_tip_half_width_m: 0.0637
+    scoop_pocket_depth_m: 0.028
+    rear_overhang_m: 0.175
+    peer_scoop_tip_x_m: 0.155
+    peer_scoop_half_width_m: 0.067
+    peer_rear_overhang_m: 0.175
+
     # Motor backend: "fusion_hat" (I2C 0x17), "gpio" (Cokoino 2x DRV8833), or "fake".
     motor_driver: "fusion_hat"
     fl_channels: [6, 7]

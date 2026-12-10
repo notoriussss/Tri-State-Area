@@ -7,6 +7,9 @@ from fleet_core.constants import (
     DEADLOCK_TIMEOUT_S,
     DEFAULT_DEADLOCK_REVERSE_DISTANCE_M,
     DEFAULT_DEADLOCK_REVERSE_SPEED_MPS,
+    DEFAULT_MIN_ELLIPSE_CLEARANCE_M,
+    DEFAULT_PEER_REAR_OVERHANG_M,
+    DEFAULT_REAR_OVERHANG_M,
     DEFAULT_SIDESTEP_DISTANCE_M,
     DEFAULT_SIDESTEP_SPEED_MPS,
     PEER_COLLISION_ALERT_M,
@@ -33,9 +36,14 @@ from fleet_core.navigation import (
     is_corridor_clear,
     is_inside_virtual_margin,
 )
+from fleet_core.scoop import (
+    build_robot_safety_ellipse,
+    ellipses_clearance_m,
+)
 from fleet_core.types import (
     PlanSnapshot,
     Pose2D,
+    ScoopGeometry,
     VelocityCmd,
 )
 
@@ -79,6 +87,11 @@ class TrafficConfig:
     deadlock_reverse_speed_mps: float = DEFAULT_DEADLOCK_REVERSE_SPEED_MPS
     peer_plan_timeout_s: float = PEER_PLAN_TIMEOUT_S
     peer_static_timeout_s: float = PEER_STATIC_TIMEOUT_S
+    own_scoop: ScoopGeometry | None = None
+    peer_scoop: ScoopGeometry | None = None
+    own_rear_overhang_m: float = DEFAULT_REAR_OVERHANG_M
+    peer_rear_overhang_m: float = DEFAULT_PEER_REAR_OVERHANG_M
+    min_ellipse_clearance_m: float = DEFAULT_MIN_ELLIPSE_CLEARANCE_M
 
 
 @dataclass(frozen=True)
@@ -139,9 +152,7 @@ def classify_encounter(
     """
     own_restricted = own_state in RESTRICTED_STATES
     peer_restricted = peer_state in RESTRICTED_STATES if peer_state is not None else False
-    is_peer_zone_priority = (
-        peer_state in ZONE_PRIORITY_STATES and own_state in YIELD_TO_ZONE_STATES
-    )
+    is_peer_zone_priority = peer_state in ZONE_PRIORITY_STATES and own_state in YIELD_TO_ZONE_STATES
 
     if own_restricted and not peer_restricted:
         return TrafficSituation.HOLD_PRIORITY
@@ -160,8 +171,7 @@ def classify_encounter(
     opposite_diff = abs(wrap_angle(peer_pose.theta_rad - own_pose.theta_rad - math.pi))
 
     is_head_on = (
-        abs_bearing <= TRAFFIC_HEAD_ON_CONE_RAD
-        and opposite_diff <= TRAFFIC_HEAD_ON_HEADING_TOL_RAD
+        abs_bearing <= TRAFFIC_HEAD_ON_CONE_RAD and opposite_diff <= TRAFFIC_HEAD_ON_HEADING_TOL_RAD
     )
     if is_head_on:
         return TrafficSituation.HEAD_ON
@@ -364,6 +374,64 @@ class TrafficCoordinator:
             now_s=now_s,
         )
 
+    def _uses_ellipses(self) -> bool:
+        """Returns True when per-robot scoop geometry enables elliptical conflict checks."""
+        return self._config.own_scoop is not None or self._config.peer_scoop is not None
+
+    def _pair_clearance_m(
+        self,
+        own_pose: Pose2D,
+        peer_pose: Pose2D,
+    ) -> float:
+        """Computes boundary clearance between own and peer safety ellipses."""
+        own_scoop = self._config.own_scoop or ScoopGeometry()
+        peer_scoop = self._config.peer_scoop or ScoopGeometry()
+        own_ellipse = build_robot_safety_ellipse(
+            own_pose,
+            own_scoop,
+            rear_overhang_m=self._config.own_rear_overhang_m,
+        )
+        peer_ellipse = build_robot_safety_ellipse(
+            peer_pose,
+            peer_scoop,
+            rear_overhang_m=self._config.peer_rear_overhang_m,
+        )
+        return ellipses_clearance_m(
+            own_ellipse,
+            peer_ellipse,
+        )
+
+    def _is_elliptical_conflict(
+        self,
+        own_pose: Pose2D,
+        peer_pose: Pose2D,
+        *,
+        own_cmd: VelocityCmd | None,
+    ) -> bool:
+        """Returns True when elliptical safety clearance is below threshold now or at 0.5 s."""
+        clearance_now = self._pair_clearance_m(
+            own_pose,
+            peer_pose,
+        )
+        if clearance_now < self._config.min_ellipse_clearance_m:
+            return True
+        if own_cmd is None:
+            return False
+
+        cos_theta = math.cos(own_pose.theta_rad)
+        sin_theta = math.sin(own_pose.theta_rad)
+        dt = self._config.projection_horizon_s
+        proj_pose = Pose2D(
+            x_m=own_pose.x_m + (own_cmd.vx_mps * cos_theta - own_cmd.vy_mps * sin_theta) * dt,
+            y_m=own_pose.y_m + (own_cmd.vx_mps * sin_theta + own_cmd.vy_mps * cos_theta) * dt,
+            theta_rad=wrap_angle(own_pose.theta_rad + own_cmd.wz_radps * dt),
+        )
+        clearance_proj = self._pair_clearance_m(
+            proj_pose,
+            peer_pose,
+        )
+        return clearance_proj < self._config.min_ellipse_clearance_m
+
     def _is_conflict_active(
         self,
         own_pose: Pose2D,
@@ -372,9 +440,16 @@ class TrafficCoordinator:
         own_cmd: VelocityCmd | None,
         overhead_alert: bool,
     ) -> bool:
-        """Returns True when separation is below 34 cm now or projected at 0.5 s."""
+        """Returns True when safety clearance is violated now or projected at 0.5 s."""
         if overhead_alert:
             return True
+
+        if self._uses_ellipses():
+            return self._is_elliptical_conflict(
+                own_pose,
+                peer_pose,
+                own_cmd=own_cmd,
+            )
 
         dist_now = math.hypot(
             peer_pose.x_m - own_pose.x_m,
@@ -453,14 +528,19 @@ class TrafficCoordinator:
                 )
 
         # In SEE_RED/OVERTAKING, if starboard moves into the peer on our right, step port away.
-        dist_now = math.hypot(
-            peer_pose.x_m - own_pose.x_m,
-            peer_pose.y_m - own_pose.y_m,
-        )
-        is_urgent_port_escape = (
-            situation != TrafficSituation.HEAD_ON
-            and dist_now < self._config.alert_distance_m * TRAFFIC_URGENT_CLEAR_RATIO
-        )
+        if self._uses_ellipses():
+            is_urgent_close = (
+                self._pair_clearance_m(own_pose, peer_pose)
+                < self._config.min_ellipse_clearance_m * TRAFFIC_URGENT_CLEAR_RATIO
+            )
+        else:
+            dist_now = math.hypot(
+                peer_pose.x_m - own_pose.x_m,
+                peer_pose.y_m - own_pose.y_m,
+            )
+            is_urgent_close = dist_now < self._config.alert_distance_m * TRAFFIC_URGENT_CLEAR_RATIO
+
+        is_urgent_port_escape = situation != TrafficSituation.HEAD_ON and is_urgent_close
         if is_urgent_port_escape:
             port_offset = (
                 0.0,

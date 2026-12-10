@@ -2074,9 +2074,7 @@ def test_should_advance_two_stage_push_without_replan_moved_when_stage_moves_cub
         robot_name=RobotName.FERB.value,
     )
     out_stage2 = fsm.step(model, CycleInputs(now_s=2.1, dt_s=0.05, line_detected=False))
-    replan_moved_logs = [
-        e for e in fsm.drain_events() if "replan_moved" in e.detail
-    ]
+    replan_moved_logs = [e for e in fsm.drain_events() if "replan_moved" in e.detail]
 
     assert out_push.state == PlannerState.PUSH
     assert out_stage_done.state == PlannerState.PUSH
@@ -2118,9 +2116,7 @@ def test_should_reach_approach_near_zone_without_no_path_or_duplicate_log() -> N
     fsm.drain_events()
     fsm._set_plan_result(PlanResultKind.NO_PATH, now_s=2.0)
     fsm._set_plan_result(PlanResultKind.NO_PATH, now_s=2.2)
-    no_path_logs = [
-        e for e in fsm.drain_events() if PlanResultKind.NO_PATH.value in e.detail
-    ]
+    no_path_logs = [e for e in fsm.drain_events() if PlanResultKind.NO_PATH.value in e.detail]
 
     assert plan_status_after_direct == PlanResultKind.OK
     assert math.hypot(cmd_direct.vx_mps, cmd_direct.vy_mps) > 0.0

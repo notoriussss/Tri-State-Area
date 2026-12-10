@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from fleet_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
+    DEFAULT_REAR_OVERHANG_M,
     PEER_COLLISION_ALERT_M,
     POINT_EPSILON_M,
     RED_STRICT_RADIUS_M,
@@ -18,11 +19,16 @@ from fleet_core.constants import (
     VirtualSensorEvent,
 )
 from fleet_core.math_utils import wrap_angle
+from fleet_core.scoop import (
+    build_robot_safety_ellipse,
+    ellipses_clearance_m,
+)
 from fleet_core.types import (
     CubeObservation,
     Pose2D,
     RobotObservation,
     RobotSensors,
+    ScoopGeometry,
     VelocityCmd,
     VirtualSensorsSnapshot,
     WorldSnapshot,
@@ -57,10 +63,7 @@ class MockPerryArbiter:
         self._holder: str = ""
         self._expires_at_s: float = 0.0
         self.gate_closed: bool = False
-        self.delivered_counts: dict[str, int] = {
-            color.value: 0
-            for color in CubeColor
-        }
+        self.delivered_counts: dict[str, int] = {color.value: 0 for color in CubeColor}
         self.delivered_total: int = 0
 
     def occupant(self, now_s: float) -> str:
@@ -114,12 +117,18 @@ class ArenaSimulator:
         self,
         robots: dict[str, Pose2D],
         cubes: list[SimCube],
+        *,
+        robot_scoops: dict[str, ScoopGeometry] | None = None,
     ) -> None:
-        """Initializes arena entities and collision telemetry."""
+        """Initializes arena entities, optional per-robot scoops, and collision telemetry."""
         self.robots: dict[str, Pose2D] = dict(robots)
         self.cubes: list[SimCube] = list(cubes)
+        self._robot_scoops: dict[str, ScoopGeometry] = (
+            dict(robot_scoops) if robot_scoops is not None else {}
+        )
         self._prev_in_zone: set[str] = set()
         self.min_robot_distance_m: float = math.inf
+        self.min_ellipse_clearance_m: float = math.inf
 
     def step(
         self,
@@ -143,9 +152,10 @@ class ArenaSimulator:
             )
             self.robots[name] = new_pose
             self._resolve_cube_pushes(
+                name,
                 new_pose,
-                dx_world,
-                dy_world,
+                dx_world=dx_world,
+                dy_world=dy_world,
             )
 
         self._update_min_robot_distance()
@@ -201,14 +211,24 @@ class ArenaSimulator:
 
     def _resolve_cube_pushes(
         self,
+        robot_name: str,
         pose: Pose2D,
+        *,
         dx_world: float,
         dy_world: float,
     ) -> None:
-        """Pushes any cube contacting the robot scoop or chassis forward smoothly."""
+        """Pushes any cube contacting the robot's per-robot scoop or chassis smoothly."""
         cos_theta = math.cos(pose.theta_rad)
         sin_theta = math.sin(pose.theta_rad)
         forward_step_m = dx_world * cos_theta + dy_world * sin_theta
+        scoop = self._robot_scoops.get(robot_name)
+        contact_dist_m = scoop.tip_x_m if scoop is not None else DEFAULT_SCOOP_CONTACT_DIST_M
+        half_width_m = scoop.max_half_width_m if scoop is not None else DEFAULT_SCOOP_HALF_WIDTH_M
+        hold_ahead_m = (
+            (scoop.base_x_m + scoop.tip_x_m) / 2.0
+            if scoop is not None
+            else DEFAULT_SCOOP_HOLD_AHEAD_M
+        )
 
         for cube in self.cubes:
             rel_x = cube.x_m - pose.x_m
@@ -217,12 +237,12 @@ class ArenaSimulator:
             lateral_m = -sin_theta * rel_x + cos_theta * rel_y
             is_in_scoop_pocket = (
                 forward_step_m >= -POINT_EPSILON_M
-                and 0.0 <= ahead_m <= DEFAULT_SCOOP_CONTACT_DIST_M
-                and abs(lateral_m) <= DEFAULT_SCOOP_HALF_WIDTH_M
+                and 0.0 <= ahead_m <= contact_dist_m
+                and abs(lateral_m) <= half_width_m
             )
             if is_in_scoop_pocket:
-                cube.x_m = pose.x_m + DEFAULT_SCOOP_HOLD_AHEAD_M * cos_theta
-                cube.y_m = pose.y_m + DEFAULT_SCOOP_HOLD_AHEAD_M * sin_theta
+                cube.x_m = pose.x_m + hold_ahead_m * cos_theta
+                cube.y_m = pose.y_m + hold_ahead_m * sin_theta
                 continue
 
             dist = math.hypot(
@@ -235,7 +255,7 @@ class ArenaSimulator:
                 cube.y_m += (rel_y / dist) * push + dy_world * 0.5
 
     def _update_min_robot_distance(self) -> None:
-        """Tracks closest approach between Phineas and Ferb across the simulation."""
+        """Tracks closest center distance and elliptical clearance between Phineas and Ferb."""
         if RobotName.PHINEAS.value not in self.robots or RobotName.FERB.value not in self.robots:
             return
 
@@ -248,6 +268,22 @@ class ArenaSimulator:
         self.min_robot_distance_m = min(
             self.min_robot_distance_m,
             dist,
+        )
+        s1 = self._robot_scoops.get(RobotName.PHINEAS.value, ScoopGeometry())
+        s2 = self._robot_scoops.get(RobotName.FERB.value, ScoopGeometry())
+        e1 = build_robot_safety_ellipse(
+            p1,
+            s1,
+            rear_overhang_m=DEFAULT_REAR_OVERHANG_M,
+        )
+        e2 = build_robot_safety_ellipse(
+            p2,
+            s2,
+            rear_overhang_m=DEFAULT_REAR_OVERHANG_M,
+        )
+        self.min_ellipse_clearance_m = min(
+            self.min_ellipse_clearance_m,
+            ellipses_clearance_m(e1, e2),
         )
 
     def _compute_virtual_sensors(self, now_s: float) -> VirtualSensorsSnapshot:

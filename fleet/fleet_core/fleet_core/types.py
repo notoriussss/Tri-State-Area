@@ -6,6 +6,11 @@ from dataclasses import (
 )
 
 from fleet_core.constants import (
+    DEFAULT_SCOOP_BASE_HALF_WIDTH_M,
+    DEFAULT_SCOOP_BASE_X_M,
+    DEFAULT_SCOOP_POCKET_DEPTH_M,
+    DEFAULT_SCOOP_TIP_HALF_WIDTH_M,
+    DEFAULT_SCOOP_TIP_X_M,
     CubeColor,
     ObstacleLevel,
     PlannerLogEventKind,
@@ -47,6 +52,25 @@ class MecanumGeometry:
     wheel_radius_m: float
     half_wheelbase_m: float
     half_track_m: float
+
+
+@dataclass(frozen=True)
+class ScoopGeometry:
+    """Per-robot front scoop dimensions in the robot local frame (+x forward, +y left)."""
+
+    base_x_m: float = DEFAULT_SCOOP_BASE_X_M
+    tip_x_m: float = DEFAULT_SCOOP_TIP_X_M
+    base_half_width_m: float = DEFAULT_SCOOP_BASE_HALF_WIDTH_M
+    tip_half_width_m: float = DEFAULT_SCOOP_TIP_HALF_WIDTH_M
+    pocket_depth_m: float = DEFAULT_SCOOP_POCKET_DEPTH_M
+
+    @property
+    def max_half_width_m(self) -> float:
+        """Returns the widest lateral half-width of the scoop in meters."""
+        return max(
+            self.base_half_width_m,
+            self.tip_half_width_m,
+        )
 
 
 @dataclass(frozen=True)

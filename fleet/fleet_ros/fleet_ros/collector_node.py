@@ -32,8 +32,12 @@ from fleet_core.constants import (
     DEFAULT_ODOM_SCALE_WZ,
     DEFAULT_OUTER_EXCURSION_M,
     DEFAULT_PARK_UPPER_XY,
+    DEFAULT_PEER_REAR_OVERHANG_M,
+    DEFAULT_PEER_SCOOP_HALF_WIDTH_M,
+    DEFAULT_PEER_SCOOP_TIP_X_M,
     DEFAULT_PRE_ZONE_UPPER_Y_M,
     DEFAULT_PWM_FREQUENCY_HZ,
+    DEFAULT_REAR_OVERHANG_M,
     DEFAULT_RETURN_TO_FOV_TIMEOUT_S,
     DEFAULT_RL_CHANNELS,
     DEFAULT_RL_INVERTED,
@@ -41,6 +45,11 @@ from fleet_core.constants import (
     DEFAULT_RR_CHANNELS,
     DEFAULT_RR_INVERTED,
     DEFAULT_RR_PINS,
+    DEFAULT_SCOOP_BASE_HALF_WIDTH_M,
+    DEFAULT_SCOOP_BASE_X_M,
+    DEFAULT_SCOOP_POCKET_DEPTH_M,
+    DEFAULT_SCOOP_TIP_HALF_WIDTH_M,
+    DEFAULT_SCOOP_TIP_X_M,
     HAL_WATCHDOG_TIMEOUT_S,
     HALF_TRACK_M,
     HALF_WHEELBASE_M,
@@ -49,6 +58,8 @@ from fleet_core.constants import (
     POSE_LOST_REPORT_S,
     PRE_ZONE_X_M,
     RED_TRANSIT_RADIUS_M,
+    ROBOT_CHASSIS_LENGTH_M,
+    ROBOT_CHASSIS_WIDTH_M,
     STATUS_RATE_HZ,
     WHEEL_RADIUS_M,
     ZONE_CALL_TIMEOUT_S,
@@ -97,6 +108,11 @@ from fleet_core.mission import (
     classify_cube_reachability,
 )
 from fleet_core.navigation import NavigationConfig
+from fleet_core.scoop import (
+    build_robot_safety_ellipse,
+    compute_traffic_alert_distance_m,
+    derive_scoop_parameters,
+)
 from fleet_core.state_machine import (
     CollectorStateMachine,
     CycleInputs,
@@ -113,6 +129,7 @@ from fleet_core.types import (
     PlanSnapshot,
     Pose2D,
     RobotStatusSnapshot,
+    ScoopGeometry,
     VelocityCmd,
 )
 from fleet_core.world_model import (
@@ -184,6 +201,7 @@ class CollectorNode(Node):
         self._robot_name = str(self.get_parameter("robot_name").value)
         self._peer_name = str(self.get_parameter("peer_name").value)
         self._call_timeout_s = float(self.get_parameter("zone_call_timeout_s").value)
+        self._load_footprint_geometry()
 
         self._world_model = WorldModel(
             WorldModelConfig(
@@ -192,7 +210,17 @@ class CollectorNode(Node):
             )
         )
         self._traffic = TrafficCoordinator(
-            TrafficConfig(robot_name=self._robot_name),
+            TrafficConfig(
+                robot_name=self._robot_name,
+                alert_distance_m=compute_traffic_alert_distance_m(
+                    self._scoop,
+                    self._peer_scoop_tip_x_m,
+                ),
+                own_scoop=self._scoop,
+                peer_scoop=self._peer_scoop,
+                own_rear_overhang_m=self._rear_overhang_m,
+                peer_rear_overhang_m=self._peer_rear_overhang_m,
+            ),
         )
         self._heartbeat = ZoneHeartbeat(
             timeout_s=float(self.get_parameter("zone_heartbeat_timeout_s").value),
@@ -270,6 +298,26 @@ class CollectorNode(Node):
         self.declare_parameter("half_wheelbase_m", HALF_WHEELBASE_M)
         self.declare_parameter("half_track_m", HALF_TRACK_M)
         self.declare_parameter("max_wheel_speed_mps", DEFAULT_MAX_WHEEL_SPEED_MPS)
+        self._declare_footprint_parameters()
+        self._declare_hardware_parameters()
+        self.declare_parameter("auto_enabled", False)
+        self.declare_parameter("web_host", DEFAULT_WEB_HOST)
+        self.declare_parameter("web_port", DEFAULT_WEB_PORT)
+
+    def _declare_footprint_parameters(self) -> None:
+        """Declares per-robot scoop geometry and rear overhang parameters."""
+        self.declare_parameter("scoop_base_x_m", DEFAULT_SCOOP_BASE_X_M)
+        self.declare_parameter("scoop_tip_x_m", DEFAULT_SCOOP_TIP_X_M)
+        self.declare_parameter("scoop_base_half_width_m", DEFAULT_SCOOP_BASE_HALF_WIDTH_M)
+        self.declare_parameter("scoop_tip_half_width_m", DEFAULT_SCOOP_TIP_HALF_WIDTH_M)
+        self.declare_parameter("scoop_pocket_depth_m", DEFAULT_SCOOP_POCKET_DEPTH_M)
+        self.declare_parameter("rear_overhang_m", DEFAULT_REAR_OVERHANG_M)
+        self.declare_parameter("peer_scoop_tip_x_m", DEFAULT_PEER_SCOOP_TIP_X_M)
+        self.declare_parameter("peer_scoop_half_width_m", DEFAULT_PEER_SCOOP_HALF_WIDTH_M)
+        self.declare_parameter("peer_rear_overhang_m", DEFAULT_PEER_REAR_OVERHANG_M)
+
+    def _declare_hardware_parameters(self) -> None:
+        """Declares motor driver and bottom line sensor parameters."""
         self.declare_parameter("motor_driver", MotorDriverType.FUSION_HAT.value)
         self.declare_parameter("fl_channels", list(DEFAULT_FL_CHANNELS))
         self.declare_parameter("fr_channels", list(DEFAULT_FR_CHANNELS))
@@ -292,15 +340,42 @@ class CollectorNode(Node):
         self.declare_parameter("line_adc_channel", DEFAULT_LINE_ADC_CHANNEL)
         self.declare_parameter("line_black_mv", DEFAULT_LINE_BLACK_MV)
         self.declare_parameter("battery_v", DEFAULT_BATTERY_V)
-        self.declare_parameter("auto_enabled", False)
-        self.declare_parameter("web_host", DEFAULT_WEB_HOST)
-        self.declare_parameter("web_port", DEFAULT_WEB_PORT)
+
+    def _load_footprint_geometry(self) -> None:
+        """Loads own and peer scoop dimensions and rear overhangs from ROS parameters."""
+        self._scoop = ScoopGeometry(
+            base_x_m=float(self.get_parameter("scoop_base_x_m").value),
+            tip_x_m=float(self.get_parameter("scoop_tip_x_m").value),
+            base_half_width_m=float(self.get_parameter("scoop_base_half_width_m").value),
+            tip_half_width_m=float(self.get_parameter("scoop_tip_half_width_m").value),
+            pocket_depth_m=float(self.get_parameter("scoop_pocket_depth_m").value),
+        )
+        self._rear_overhang_m = float(self.get_parameter("rear_overhang_m").value)
+        self._peer_scoop_tip_x_m = float(self.get_parameter("peer_scoop_tip_x_m").value)
+        self._peer_scoop_half_width_m = float(
+            self.get_parameter("peer_scoop_half_width_m").value,
+        )
+        self._peer_rear_overhang_m = float(
+            self.get_parameter("peer_rear_overhang_m").value,
+        )
+        self._peer_scoop = ScoopGeometry(
+            base_x_m=DEFAULT_SCOOP_BASE_X_M,
+            tip_x_m=self._peer_scoop_tip_x_m,
+            base_half_width_m=self._peer_scoop_half_width_m,
+            tip_half_width_m=self._peer_scoop_half_width_m,
+        )
+        self._derived_scoop = derive_scoop_parameters(self._scoop)
 
     def _build_fsm_config(self) -> StateMachineConfig:
-        """Builds StateMachineConfig from declared ROS parameters."""
+        """Builds StateMachineConfig from declared ROS parameters and scoop geometry."""
+        derived = self._derived_scoop
         nav_cfg = NavigationConfig(
             red_transit_radius_m=float(self.get_parameter("red_transit_radius_m").value),
             outer_excursion_m=float(self.get_parameter("outer_excursion_m").value),
+            corridor_half_width_m=derived.corridor_half_width_m,
+            approach_offset_m=derived.approach_offset_m,
+            border_approach_offset_m=derived.border_approach_offset_m,
+            scoop_engage_offset_m=derived.scoop_engage_offset_m,
         )
         max_blind_nav_s = float(self.get_parameter("max_blind_nav_s").value)
         mental_cfg = MentalModelConfig(
@@ -329,6 +404,15 @@ class CollectorNode(Node):
             navigation=nav_cfg,
             mental_model=mental_cfg,
             allow_border_crossing=bool(self.get_parameter("allow_border_crossing").value),
+            scoop_max_lateral_m=derived.scoop_max_lateral_m,
+            deliver_scoop_max_lateral_m=derived.deliver_scoop_max_lateral_m,
+            scoop_max_ahead_m=derived.scoop_max_ahead_m,
+            deliver_scoop_max_ahead_m=derived.deliver_scoop_max_ahead_m,
+            scoop_min_ahead_m=derived.scoop_min_ahead_m,
+            deliver_scoop_reach_m=derived.deliver_scoop_reach_m,
+            deliver_final_push_margin_m=derived.deliver_final_push_margin_m,
+            red_forward_stop_radius_m=derived.red_forward_stop_radius_m,
+            scoop_forward_hazard_half_width_m=derived.scoop_forward_hazard_half_width_m,
         )
 
     def _build_hal_guard(self) -> HalGuard:
@@ -885,17 +969,10 @@ class CollectorNode(Node):
             if self._latest_plan is not None
             else []
         )
-        target_pose_obj = (
-            self._latest_plan.target_pose
-            if self._latest_plan is not None
-            else None
-        )
-        has_active_target = (
-            target_pose_obj is not None
-            and (
-                self._latest_plan.target_cube_id > 0
-                or self._fsm.state not in (PlannerState.IDLE, PlannerState.STOPPED)
-            )
+        target_pose_obj = self._latest_plan.target_pose if self._latest_plan is not None else None
+        has_active_target = target_pose_obj is not None and (
+            self._latest_plan.target_cube_id > 0
+            or self._fsm.state not in (PlannerState.IDLE, PlannerState.STOPPED)
         )
         target_pose_dict = (
             {
@@ -968,6 +1045,41 @@ class CollectorNode(Node):
                 "zone_max_y_m": ZONE_MAX_Y_M,
                 "outer_excursion_m": self._outer_excursion_m,
             },
+            "footprint": self._serialize_footprint_payload(),
+        }
+
+    def _serialize_footprint_payload(self) -> dict[str, float]:
+        """Serializes robot chassis, scoop, and safety ellipse dimensions for the web UI."""
+        origin = Pose2D(x_m=0.0, y_m=0.0, theta_rad=0.0)
+        own_ellipse = build_robot_safety_ellipse(
+            origin,
+            self._scoop,
+            rear_overhang_m=self._rear_overhang_m,
+        )
+        peer_ellipse = build_robot_safety_ellipse(
+            origin,
+            self._peer_scoop,
+            rear_overhang_m=self._peer_rear_overhang_m,
+        )
+        return {
+            "chassis_rear_m": round(ROBOT_CHASSIS_LENGTH_M / 2.0, 4),
+            "chassis_front_m": round(ROBOT_CHASSIS_LENGTH_M / 2.0, 4),
+            "chassis_half_width_m": round(ROBOT_CHASSIS_WIDTH_M / 2.0, 4),
+            "rear_overhang_m": round(self._rear_overhang_m, 4),
+            "scoop_base_x_m": round(self._scoop.base_x_m, 4),
+            "scoop_tip_x_m": round(self._scoop.tip_x_m, 4),
+            "scoop_base_half_width_m": round(self._scoop.base_half_width_m, 4),
+            "scoop_tip_half_width_m": round(self._scoop.tip_half_width_m, 4),
+            "capture_min_ahead_m": round(self._derived_scoop.scoop_min_ahead_m, 4),
+            "capture_max_ahead_m": round(self._derived_scoop.scoop_max_ahead_m, 4),
+            "capture_max_lateral_m": round(self._derived_scoop.scoop_max_lateral_m, 4),
+            "ellipse_semi_major_m": round(own_ellipse.semi_major_m, 4),
+            "ellipse_semi_minor_m": round(own_ellipse.semi_minor_m, 4),
+            "ellipse_local_cx_m": round(own_ellipse.local_center_x_m, 4),
+            "peer_scoop_tip_x_m": round(self._peer_scoop_tip_x_m, 4),
+            "peer_ellipse_semi_major_m": round(peer_ellipse.semi_major_m, 4),
+            "peer_ellipse_semi_minor_m": round(peer_ellipse.semi_minor_m, 4),
+            "peer_ellipse_local_cx_m": round(peer_ellipse.local_center_x_m, 4),
         }
 
     def _init_log_file_path(self) -> Path | None:

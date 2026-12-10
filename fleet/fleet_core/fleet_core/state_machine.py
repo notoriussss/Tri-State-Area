@@ -182,8 +182,11 @@ class StateMachineConfig:
     scoop_lost_timeout_s: float = DEFAULT_SCOOP_LOST_TIMEOUT_S
     deliver_occlusion_timeout_s: float = DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S
     deliver_scoop_reach_m: float = DEFAULT_DELIVER_SCOOP_REACH_M
+    deliver_final_push_margin_m: float = DELIVER_FINAL_PUSH_MARGIN_M
     deliver_max_robot_x_m: float = DEFAULT_DELIVER_MAX_ROBOT_X_M
     deliver_cube_depth_m: float = DEFAULT_DELIVER_CUBE_DEPTH_M
+    red_forward_stop_radius_m: float = RED_FORWARD_STOP_RADIUS_M
+    scoop_forward_hazard_half_width_m: float = SCOOP_FORWARD_HAZARD_HALF_WIDTH_M
     cube_reid_radius_m: float = DEFAULT_CUBE_REID_RADIUS_M
     push_max_cross_track_m: float = DEFAULT_PUSH_MAX_CROSS_TRACK_M
     push_cte_gain_rad_per_m: float = DEFAULT_PUSH_CTE_GAIN_RAD_PER_M
@@ -756,17 +759,20 @@ class CollectorStateMachine:
             return output
 
         obstacles = world_model.own_obstacles(now_s)
-        if output.state == PlannerState.DELIVER and obstacles is not None:
-            if obstacles.level == ObstacleLevel.STOP:
-                obstacles = RobotObstacles(
-                    name=obstacles.name,
-                    sectors_m=obstacles.sectors_m,
-                    level=ObstacleLevel.SLOW,
-                    time_to_collision_s=obstacles.time_to_collision_s,
-                    nearest_kind=obstacles.nearest_kind,
-                    nearest_dist_m=obstacles.nearest_dist_m,
-                    nearest_bearing_rad=obstacles.nearest_bearing_rad,
-                )
+        if (
+            output.state == PlannerState.DELIVER
+            and obstacles is not None
+            and obstacles.level == ObstacleLevel.STOP
+        ):
+            obstacles = RobotObstacles(
+                name=obstacles.name,
+                sectors_m=obstacles.sectors_m,
+                level=ObstacleLevel.SLOW,
+                time_to_collision_s=obstacles.time_to_collision_s,
+                nearest_kind=obstacles.nearest_kind,
+                nearest_dist_m=obstacles.nearest_dist_m,
+                nearest_bearing_rad=obstacles.nearest_bearing_rad,
+            )
 
         guarded_cmd = apply_obstacle_guard(
             output.cmd,
@@ -795,9 +801,7 @@ class CollectorStateMachine:
         self._log_guard_event(obstacles)
         self._last_cmd = guarded_cmd
         stall_reason = (
-            StallReason.OBSTACLE_STOP
-            if guarded_cmd == ZERO_VELOCITY_CMD
-            else output.stall_reason
+            StallReason.OBSTACLE_STOP if guarded_cmd == ZERO_VELOCITY_CMD else output.stall_reason
         )
         return CycleOutput(
             state=output.state,
@@ -872,7 +876,7 @@ class CollectorStateMachine:
             )
 
         stop_radius_m = (
-            RED_FORWARD_STOP_RADIUS_M
+            self._config.red_forward_stop_radius_m
             if cmd.vx_mps > POINT_EPSILON_M
             else RED_MOTION_STOP_RADIUS_M
         )
@@ -918,7 +922,10 @@ class CollectorStateMachine:
             if is_forward_corridor:
                 along_m = cos_dir * dx + sin_dir * dy
                 perp_m = abs(-sin_dir * dx + cos_dir * dy)
-                if 0.0 < along_m <= stop_radius_m and perp_m <= SCOOP_FORWARD_HAZARD_HALF_WIDTH_M:
+                if (
+                    0.0 < along_m <= stop_radius_m
+                    and perp_m <= self._config.scoop_forward_hazard_half_width_m
+                ):
                     return True
                 continue
 
@@ -1409,8 +1416,7 @@ class CollectorStateMachine:
             decision.target_cube.y_m,
         )
         red_positions = tuple(
-            (red.x_m, red.y_m)
-            for red in world_model.cubes_by_color(CubeColor.RED, inputs.now_s)
+            (red.x_m, red.y_m) for red in world_model.cubes_by_color(CubeColor.RED, inputs.now_s)
         )
         goal_xy = push_goal_for_cube(
             self._last_cube_xy,
@@ -1424,9 +1430,7 @@ class CollectorStateMachine:
             config=self._config.navigation,
         )
         chosen_plan = (
-            contact_plan
-            if contact_plan.mode != PushMode.UNREACHABLE
-            else decision.push_plan
+            contact_plan if contact_plan.mode != PushMode.UNREACHABLE else decision.push_plan
         )
         self._push_plan = chosen_plan
         self._runtime.pivot_target_theta_rad = chosen_plan.pivot_target_theta_rad
@@ -1666,9 +1670,7 @@ class CollectorStateMachine:
             inputs=inputs,
         )
         if stall_output is None:
-            stall_reason = (
-                self._last_stall_reason if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
-            )
+            stall_reason = self._last_stall_reason if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
             stall_output = self._make_output(
                 cmd=cmd,
                 now_s=inputs.now_s,
@@ -1768,10 +1770,7 @@ class CollectorStateMachine:
 
     def _is_pivot_pending(self) -> bool:
         """Returns True when the current stage requires an in-place pivot first."""
-        return (
-            self._runtime.pivot_target_theta_rad is not None
-            and not self._runtime.pivot_done
-        )
+        return self._runtime.pivot_target_theta_rad is not None and not self._runtime.pivot_done
 
     def _clear_pivot_state(self) -> None:
         """Resets pending in-place pivot metadata."""
@@ -2128,8 +2127,7 @@ class CollectorStateMachine:
             for red in world_model.cubes_by_color(CubeColor.RED, inputs.now_s)
         )
         can_slot_pivot = (
-            in_scoop
-            and abs(wrap_angle(slot_heading)) <= self._config.deliver_max_zone_angle_rad
+            in_scoop and abs(wrap_angle(slot_heading)) <= self._config.deliver_max_zone_angle_rad
         )
         pivot = (
             best_safe_pivot_delta(
@@ -2154,8 +2152,10 @@ class CollectorStateMachine:
             )
 
         err_rad, pivot_dir = pivot
-        sign = float(pivot_dir) if (pivot_dir != 0 and abs(err_rad) > QUARTER_TURN_RAD) else (
-            1.0 if err_rad >= 0.0 else -1.0
+        sign = (
+            float(pivot_dir)
+            if (pivot_dir != 0 and abs(err_rad) > QUARTER_TURN_RAD)
+            else (1.0 if err_rad >= 0.0 else -1.0)
         )
         min_wz = min(
             self._config.controller.min_angular_radps,
@@ -2558,9 +2558,7 @@ class CollectorStateMachine:
         else:
             self._runtime.deliver_stall_since_s = None
 
-        stall_reason = (
-            self._last_stall_reason if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
-        )
+        stall_reason = self._last_stall_reason if cmd == ZERO_VELOCITY_CMD else StallReason.NONE
         return self._make_output(
             cmd=cmd,
             now_s=inputs.now_s,
@@ -2579,21 +2577,20 @@ class CollectorStateMachine:
     ) -> CycleOutput:
         """Pushes the cube straight to push_end_x, tolerating overhead occlusion."""
         has_visibly_outside_cube = (
-            cube is not None
-            and cube.x_m < ZONE_GREEN_LINE_X_M + self._config.deliver_cube_depth_m
+            cube is not None and cube.x_m < ZONE_GREEN_LINE_X_M + self._config.deliver_cube_depth_m
         )
         push_limit_x = (
             min(
                 max(slot_xy[0], self._deliver_push_end_x(slot_xy)),
-                ZONE_MAX_X_M - DELIVER_FINAL_PUSH_MARGIN_M,
+                ZONE_MAX_X_M - self._config.deliver_final_push_margin_m,
             )
             if has_visibly_outside_cube
             else self._deliver_push_end_x(slot_xy)
         )
         if own_pose.x_m >= push_limit_x:
-            is_delivered = (
-                cube is None and self._deliver_had_cube_in_scoop
-            ) or (cube is not None and is_cube_in_delivery_zone(cube))
+            is_delivered = (cube is None and self._deliver_had_cube_in_scoop) or (
+                cube is not None and is_cube_in_delivery_zone(cube)
+            )
             return self._abort_deliver_to_leave(
                 own_pose,
                 world_model,
@@ -2760,9 +2757,7 @@ class CollectorStateMachine:
             or (is_outside_funnel and own_pose.x_m <= PRE_ZONE_X_M + DEFAULT_PRE_ZONE_TOLERANCE_M)
         )
         if is_physically_clear:
-            delivered_color = (
-                self._config.mission.target_color if self._delivered_ok else None
-            )
+            delivered_color = self._config.mission.target_color if self._delivered_ok else None
             self._target_cube_id = None
             self._last_cube_xy = None
             self._push_plan = None
@@ -3091,8 +3086,7 @@ class CollectorStateMachine:
         """Returns the active push waypoint, recomputing PushPlan if needed."""
         if self._push_plan is None:
             red_positions = tuple(
-                (red.x_m, red.y_m)
-                for red in world_model.cubes_by_color(CubeColor.RED, now_s)
+                (red.x_m, red.y_m) for red in world_model.cubes_by_color(CubeColor.RED, now_s)
             )
             goal_xy = push_goal_for_cube(
                 (cube.x_m, cube.y_m),
@@ -3537,9 +3531,12 @@ class CollectorStateMachine:
         stage_goal: Point2D,
     ) -> Pose2D:
         """Recomputes the cube-aligned approach pose or tracks contact-pivot pose."""
-        if self._is_scoop_extract_stage0() and self._push_plan is not None:
-            if self._push_plan.approach_pose is not None:
-                return self._push_plan.approach_pose
+        if (
+            self._is_scoop_extract_stage0()
+            and self._push_plan is not None
+            and self._push_plan.approach_pose is not None
+        ):
+            return self._push_plan.approach_pose
 
         has_pivot_plan = (
             self._stage_idx == 0
@@ -3630,9 +3627,7 @@ class CollectorStateMachine:
             goal_pose.y_m - own_pose.y_m,
         )
         is_final_target_blocked_only = (
-            not waypoints
-            and extra_obstacles
-            and dist_to_goal_m <= DEFAULT_APPROACH_FINAL_DIST_M
+            not waypoints and extra_obstacles and dist_to_goal_m <= DEFAULT_APPROACH_FINAL_DIST_M
         )
         if is_final_target_blocked_only:
             waypoints = plan_transit_waypoints(
@@ -3725,12 +3720,8 @@ class CollectorStateMachine:
         best_theta = desired_theta
         best_delta = math.inf
         for cand in candidates:
-            is_start_ok = is_rear_clear_for_camera(
-                Pose2D(own_pose.x_m, own_pose.y_m, cand)
-            )
-            is_end_ok = is_rear_clear_for_camera(
-                Pose2D(next_xy[0], next_xy[1], cand)
-            )
+            is_start_ok = is_rear_clear_for_camera(Pose2D(own_pose.x_m, own_pose.y_m, cand))
+            is_end_ok = is_rear_clear_for_camera(Pose2D(next_xy[0], next_xy[1], cand))
             if not (is_start_ok and is_end_ok):
                 continue
 
@@ -3806,11 +3797,7 @@ class CollectorStateMachine:
             return False
 
         self._runtime.parked_recheck_at_s = now_s + self._config.parked_recheck_s
-        red_positions = tuple(
-            (cube.x_m, cube.y_m)
-            for cube in cubes
-            if cube.color == CubeColor.RED
-        )
+        red_positions = tuple((cube.x_m, cube.y_m) for cube in cubes if cube.color == CubeColor.RED)
         restored_any = False
         for cube in cubes:
             is_excluded_own = (
@@ -3913,11 +3900,7 @@ class CollectorStateMachine:
             )
             self._last_logged_state = output.state
 
-        stall_reason = (
-            output.stall_reason
-            if output.cmd == ZERO_VELOCITY_CMD
-            else StallReason.NONE
-        )
+        stall_reason = output.stall_reason if output.cmd == ZERO_VELOCITY_CMD else StallReason.NONE
         self._last_stall_reason = stall_reason
         if stall_reason == StallReason.NONE:
             self._last_logged_stall_reason = StallReason.NONE
