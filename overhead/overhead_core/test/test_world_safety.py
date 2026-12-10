@@ -6,6 +6,7 @@ from overhead_core.constants import (
     COLLISION_STOP_DIST_M,
     RADAR_SECTOR_COUNT,
     RED_CUBE_SAFETY_M,
+    ROBOT_FOOTPRINT_CIRCLE_COUNT,
     CollisionLevel,
     CubeColor,
     ObstacleKind,
@@ -51,7 +52,7 @@ def test_should_return_stop_for_both_when_two_robots_move_head_on() -> None:
         config=SafetyConfig(),
     )
 
-    assert len(result.circles) == 2
+    assert len(result.circles) == 2 * ROBOT_FOOTPRINT_CIRCLE_COUNT
     assert all(circle.kind == ObstacleKind.ROBOT for circle in result.circles)
     assert result.per_robot[RobotName.PHINEAS].assessment.level == CollisionLevel.STOP
     assert result.per_robot[RobotName.FERB].assessment.level == CollisionLevel.STOP
@@ -75,7 +76,9 @@ def test_should_return_clear_with_eight_sectors_when_one_robot_alone_in_empty_ar
     )
 
     phineas_safety = result.per_robot[RobotName.PHINEAS]
-    assert [circle.kind for circle in result.circles] == [ObstacleKind.ROBOT]
+    assert [circle.kind for circle in result.circles] == [
+        ObstacleKind.ROBOT,
+    ] * ROBOT_FOOTPRINT_CIRCLE_COUNT
     assert len(phineas_safety.sectors) == RADAR_SECTOR_COUNT
     assert phineas_safety.assessment.level == CollisionLevel.CLEAR
 
@@ -111,7 +114,7 @@ def test_should_lower_sector_zero_when_red_cube_is_straight_ahead() -> None:
         expected_dist_m,
         abs_tol=1e-6,
     )
-    assert len(cube_result.circles) == 2  # the red cube and the robot itself
+    assert len(cube_result.circles) == 1 + ROBOT_FOOTPRINT_CIRCLE_COUNT  # red cube + robot itself
     assert cube_result.circles[0].kind == ObstacleKind.RED_CUBE
 
 

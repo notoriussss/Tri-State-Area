@@ -7,7 +7,7 @@ Docker Desktop on Windows 11 runs containers inside a separate NAT/bridge VM. Fa
 Using a dedicated WSL2 distro (`tsa-ros`, imported from `tri-state-area/overhead:lyrical`) avoids that gap:
 
 1. **WSL2 `networkingMode=mirrored`** mirrors the Windows host Wi-Fi interface directly into WSL2, so the distro uses the real Wi-Fi IP and DDS locators are reachable from the robots.
-2. **Fast DDS `ROS_STATIC_PEERS`** (`192.168.1.104;192.168.1.103`, set only on the PC in `overhead/wsl/robots.env`) performs unicast discovery directly to both robots even when the campus Wi-Fi blocks multicast.
+2. **Fast DDS `ROS_STATIC_PEERS`** (`192.168.1.108;192.168.1.109`, set only on the PC in `overhead/wsl/robots.env`) performs unicast discovery directly to both robots even when the campus Wi-Fi blocks multicast.
 
 ## Files
 
@@ -117,8 +117,8 @@ in the same instant, the two participants raced for the same DDS ports and the r
 matched the simulator.
 
 Robot addresses (site config, change them in `robots.env`, `robots.yaml` and the `-RobotHosts`
-default of `start-live.ps1` when the Wi-Fi changes): Phineas `192.168.1.104`, Ferb `192.168.1.103`
-on `CevicheRed 2.0` as of 2026-12-02 (before: `10.76.16.46` / `.45` on `AP-Prototipos`, `10.217.177.13` / `.198` on `paquidermos`).
+default of `start-live.ps1` when the Wi-Fi changes): Phineas `192.168.1.108`, Ferb `192.168.1.109`
+on `CevicheRed 2.0` as of 2026-12-10 (before: `10.76.16.46` / `.45` on `AP-Prototipos`, `10.217.177.13` / `.198` on `paquidermos`).
 
 ## Troubleshooting
 
@@ -145,7 +145,7 @@ message type gives up after about 1 s; pass the type, for example
 
 - **`ros2 node list` does not show `collector_node` for both robots:**
   - Verify inside WSL that `collector_node` appears for both robots (`.\setup-wsl.ps1 -Run "ros2 node list"`).
-  - Confirm both PC and robots are on the same Wi-Fi subnet (`192.168.1.0/24`) and ping `192.168.1.104` and `192.168.1.103`.
+  - Confirm both PC and robots are on the same Wi-Fi subnet (`192.168.1.0/24`) and ping `192.168.1.108` and `192.168.1.109`.
   - Check `overhead/overhead_ros/config/robots.yaml` and `overhead/wsl/robots.env` if robot IPs changed.
 - **Hyper-V firewall blocking inbound DDS packets:**
   - In Windows 11 mirrored mode, WSL2 inbound traffic is governed by the Hyper-V firewall even when a standard Windows Firewall rule exists. Verify in an elevated PowerShell:
@@ -156,7 +156,7 @@ message type gives up after about 1 s; pass the type, for example
 - **Windows network profile set to `Public` instead of `Private`:**
   - Windows often classifies campus Wi-Fi as `Public`, which drops unsolicited inbound traffic unless rules apply to `Any` profile. `setup-wsl.ps1` creates `'TSA ROS DDS'` on `Profile Any`, or you can inspect profiles with `Get-NetConnectionProfile`.
 - **Robot web endpoint unreachable (`WEB_UNREACHABLE`):**
-  - Test directly from Windows or WSL: `curl http://192.168.1.104:8081/api/status` and `curl http://192.168.1.103:8081/api/status`.
+  - Test directly from Windows or WSL: `curl http://192.168.1.108:8081/api/status` and `curl http://192.168.1.109:8081/api/status`.
 
 ## Rollback
 

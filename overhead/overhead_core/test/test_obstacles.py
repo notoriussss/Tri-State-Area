@@ -2,11 +2,15 @@
 
 import math
 
+import pytest
 from overhead_core.constants import (
     CARRY_EXTENSION_M,
     CUBE_SAFETY_M,
     RED_CUBE_SAFETY_M,
-    ROBOT_SAFETY_M,
+    ROBOT_FOOTPRINT_CIRCLE_COUNT,
+    ROBOT_FOOTPRINT_RADIUS_M,
+    ROBOT_REAR_REACH_M,
+    ROBOT_SCOOP_REACH_M,
     CubeColor,
     ObstacleKind,
     RobotName,
@@ -14,6 +18,7 @@ from overhead_core.constants import (
 from overhead_core.obstacles import (
     ObstacleConfig,
     build_obstacles_for,
+    robot_footprint_circles,
 )
 from overhead_core.types import RobotPose
 
@@ -68,7 +73,72 @@ def test_should_assign_red_and_normal_safety_radii_when_cubes_present() -> None:
     )
 
 
+def test_should_span_rear_to_scoop_reach_when_theta_is_zero() -> None:
+    pose = RobotPose(
+        name=RobotName.PHINEAS,
+        x=0.40,
+        y=0.30,
+        theta=0.0,
+        confidence=1.0,
+    )
+
+    circles = robot_footprint_circles(pose)
+
+    assert len(circles) == ROBOT_FOOTPRINT_CIRCLE_COUNT
+    assert [r for _x, _y, r in circles] == pytest.approx(
+        [ROBOT_FOOTPRINT_RADIUS_M] * ROBOT_FOOTPRINT_CIRCLE_COUNT
+    )
+    assert [y for _x, y, _r in circles] == pytest.approx([pose.y] * ROBOT_FOOTPRINT_CIRCLE_COUNT)
+    assert max(x + r for x, _y, r in circles) == pytest.approx(pose.x + ROBOT_SCOOP_REACH_M)
+    assert min(x - r for x, _y, r in circles) == pytest.approx(pose.x - ROBOT_REAR_REACH_M)
+
+
+def test_should_align_footprint_along_positive_y_when_theta_is_half_pi() -> None:
+    pose = RobotPose(
+        name=RobotName.PHINEAS,
+        x=0.40,
+        y=0.30,
+        theta=math.pi / 2.0,
+        confidence=1.0,
+    )
+
+    circles = robot_footprint_circles(pose)
+
+    assert len(circles) == ROBOT_FOOTPRINT_CIRCLE_COUNT
+    assert [x for x, _y, _r in circles] == pytest.approx([pose.x] * ROBOT_FOOTPRINT_CIRCLE_COUNT)
+    assert max(y + r for _x, y, r in circles) == pytest.approx(pose.y + ROBOT_SCOOP_REACH_M)
+    assert min(y - r for _x, y, r in circles) == pytest.approx(pose.y - ROBOT_REAR_REACH_M)
+
+
+def test_should_advance_front_edge_by_carry_extension_when_carrying() -> None:
+    pose = RobotPose(
+        name=RobotName.PHINEAS,
+        x=0.40,
+        y=0.30,
+        theta=0.0,
+        confidence=1.0,
+    )
+
+    circles = robot_footprint_circles(
+        pose,
+        is_carrying=True,
+    )
+
+    assert len(circles) == ROBOT_FOOTPRINT_CIRCLE_COUNT
+    assert max(x + r for x, _y, r in circles) == pytest.approx(
+        pose.x + ROBOT_SCOOP_REACH_M + CARRY_EXTENSION_M
+    )
+    assert min(x - r for x, _y, r in circles) == pytest.approx(pose.x - ROBOT_REAR_REACH_M)
+
+
 def test_should_exclude_self_and_include_other_robot_velocity_when_building_obstacles() -> None:
+    ferb = RobotPose(
+        name=RobotName.FERB,
+        x=0.80,
+        y=0.50,
+        theta=1.0,
+        confidence=0.9,
+    )
     robots = [
         RobotPose(
             name=RobotName.PHINEAS,
@@ -77,13 +147,7 @@ def test_should_exclude_self_and_include_other_robot_velocity_when_building_obst
             theta=0.0,
             confidence=1.0,
         ),
-        RobotPose(
-            name=RobotName.FERB,
-            x=0.80,
-            y=0.50,
-            theta=1.0,
-            confidence=0.9,
-        ),
+        ferb,
     ]
     velocities = {
         RobotName.PHINEAS: (0.10, 0.0),
@@ -98,35 +162,32 @@ def test_should_exclude_self_and_include_other_robot_velocity_when_building_obst
         config=_default_config(),
     )
 
-    assert len(obstacle_set.circles) == 1
-    other = obstacle_set.circles[0]
-    assert other.kind == ObstacleKind.ROBOT
-    assert other.obstacle_id == 0
-    assert math.isclose(
-        other.x_m,
-        0.80,
-    )
-    assert math.isclose(
-        other.y_m,
-        0.50,
-    )
-    assert math.isclose(
-        other.radius_m,
-        ROBOT_SAFETY_M,
-    )
-    assert other.vx_mps == -0.25
-    assert other.vy_mps == 0.15
+    assert len(obstacle_set.circles) == ROBOT_FOOTPRINT_CIRCLE_COUNT
+    expected_circles = robot_footprint_circles(ferb)
+    for obstacle, (exp_x, exp_y, exp_r) in zip(
+        obstacle_set.circles,
+        expected_circles,
+        strict=True,
+    ):
+        assert obstacle.kind == ObstacleKind.ROBOT
+        assert obstacle.obstacle_id == 0
+        assert obstacle.x_m == pytest.approx(exp_x)
+        assert obstacle.y_m == pytest.approx(exp_y)
+        assert obstacle.radius_m == pytest.approx(exp_r)
+        assert obstacle.vx_mps == -0.25
+        assert obstacle.vy_mps == 0.15
 
 
-def test_should_extend_radius_when_other_robot_is_carrying_cube() -> None:
+def test_should_extend_footprint_when_other_robot_is_carrying_cube() -> None:
+    phineas = RobotPose(
+        name=RobotName.PHINEAS,
+        x=0.20,
+        y=0.30,
+        theta=0.0,
+        confidence=1.0,
+    )
     robots = [
-        RobotPose(
-            name=RobotName.PHINEAS,
-            x=0.20,
-            y=0.30,
-            theta=0.0,
-            confidence=1.0,
-        ),
+        phineas,
         RobotPose(
             name=RobotName.FERB,
             x=0.80,
@@ -146,12 +207,10 @@ def test_should_extend_radius_when_other_robot_is_carrying_cube() -> None:
         ),
     )
 
-    assert len(obstacle_set.circles) == 1
-    phineas_circle = obstacle_set.circles[0]
-    assert phineas_circle.obstacle_id == 1
-    assert math.isclose(
-        phineas_circle.radius_m,
-        ROBOT_SAFETY_M + CARRY_EXTENSION_M,
+    assert len(obstacle_set.circles) == ROBOT_FOOTPRINT_CIRCLE_COUNT
+    assert {c.obstacle_id for c in obstacle_set.circles} == {1}
+    assert max(c.x_m + c.radius_m for c in obstacle_set.circles) == pytest.approx(
+        phineas.x + ROBOT_SCOOP_REACH_M + CARRY_EXTENSION_M
     )
 
 

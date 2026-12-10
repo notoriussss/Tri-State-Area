@@ -26,7 +26,6 @@ from overhead_core.constants import (
     RADAR_SPOKE_MAX_LEN_PX,
     RADAR_SPOKE_THICKNESS_PX,
     RECTIFY_MARGIN_M,
-    ROBOT_SAFETY_M,
     ROBOT_SAFETY_RING_THICKNESS_PX,
     SAFETY_CIRCLE_ALPHA,
     SAFETY_CIRCLE_GRAY_THICKNESS_PX,
@@ -37,6 +36,7 @@ from overhead_core.constants import (
     CollisionLevel,
     ObstacleKind,
 )
+from overhead_core.obstacles import robot_footprint_circles
 from overhead_core.types import (
     CollisionAssessment,
     Obstacle,
@@ -234,7 +234,7 @@ def _draw_robot_ring_and_label(
     assessment: CollisionAssessment,
     config: SafetyOverlayConfig,
 ) -> None:
-    """Draws a robot's collision-level safety ring and nearest-distance label."""
+    """Draws a robot's collision-level safety footprint and nearest-distance label."""
     center_px = world_to_rectified_px(
         pose.x,
         pose.y,
@@ -243,18 +243,26 @@ def _draw_robot_ring_and_label(
         margin_m=config.margin_m,
     )
     ring_color = COLLISION_LEVEL_COLOR_BGR[assessment.level]
-    ring_radius_px = max(
-        1,
-        int(round(ROBOT_SAFETY_M * config.px_per_m)),
-    )
-    cv2.circle(
-        image_bgr,
-        center_px,
-        ring_radius_px,
-        ring_color,
-        ROBOT_SAFETY_RING_THICKNESS_PX,
-        lineType=cv2.LINE_AA,
-    )
+    for x_m, y_m, radius_m in robot_footprint_circles(pose):
+        circle_px = world_to_rectified_px(
+            x_m,
+            y_m,
+            arena_height_m=config.arena_height_m,
+            px_per_m=config.px_per_m,
+            margin_m=config.margin_m,
+        )
+        ring_radius_px = max(
+            1,
+            int(round(radius_m * config.px_per_m)),
+        )
+        cv2.circle(
+            image_bgr,
+            circle_px,
+            ring_radius_px,
+            ring_color,
+            ROBOT_SAFETY_RING_THICKNESS_PX,
+            lineType=cv2.LINE_AA,
+        )
     label_pos = (
         center_px[0] + LABEL_OFFSET_X_PX,
         center_px[1] + SAFETY_LABEL_OFFSET_Y_PX,

@@ -3,6 +3,6 @@
 robot_link_check_node:
   ros__parameters:
     robot_names: ["phineas", "ferb"]
-    robot_hosts: ["192.168.1.104", "192.168.1.103"]
+    robot_hosts: ["192.168.1.108", "192.168.1.109"]
     robot_web_port: 8081
     listen_s: 15.0

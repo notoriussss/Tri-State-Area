@@ -15,7 +15,7 @@ from overhead_core.constants import (
     COLLISION_STOP_TTC_S,
     DEFAULT_ZONE_RECT,
     RED_CUBE_SAFETY_M,
-    ROBOT_SAFETY_M,
+    ROBOT_FOOTPRINT_RADIUS_M,
     CollisionLevel,
     ObstacleKind,
     RobotName,
@@ -127,9 +127,9 @@ def test_should_return_stop_when_head_on_robots_reach_under_stop_ttc() -> None:
     obstacles = ObstacleSet(
         circles=[
             _obstacle(
-                free_dist_m + ROBOT_SAFETY_M,
+                free_dist_m + ROBOT_FOOTPRINT_RADIUS_M,
                 0.35,
-                ROBOT_SAFETY_M,
+                ROBOT_FOOTPRINT_RADIUS_M,
                 vx_mps=-half_speed_mps,
             ),
         ],
@@ -168,9 +168,9 @@ def test_should_return_slow_when_head_on_robots_approach_at_moderate_speed() -> 
     obstacles = ObstacleSet(
         circles=[
             _obstacle(
-                free_dist_m + ROBOT_SAFETY_M,
+                free_dist_m + ROBOT_FOOTPRINT_RADIUS_M,
                 0.35,
-                ROBOT_SAFETY_M,
+                ROBOT_FOOTPRINT_RADIUS_M,
                 vx_mps=-half_speed_mps,
             ),
         ],
@@ -198,7 +198,7 @@ def test_should_return_clear_when_robots_are_diverging() -> None:
             _obstacle(
                 0.9,
                 0.35,
-                ROBOT_SAFETY_M,
+                ROBOT_FOOTPRINT_RADIUS_M,
                 vx_mps=0.4,
             ),
         ],
@@ -222,7 +222,7 @@ def test_should_not_raise_level_when_obstacle_is_behind_robot() -> None:
             _obstacle(
                 0.25,
                 0.35,
-                ROBOT_SAFETY_M,
+                ROBOT_FOOTPRINT_RADIUS_M,
                 vx_mps=0.5,
             ),
         ],
