@@ -6,7 +6,10 @@ from overhead_core.constants import (
     CUBE_HEIGHT_M,
     ROBOT_MARKER_HEIGHT_M,
 )
-from overhead_core.parallax import correct_parallax
+from overhead_core.parallax import (
+    correct_parallax,
+    project_to_height,
+)
 
 
 def test_should_keep_point_unchanged_when_height_is_zero():
@@ -130,4 +133,25 @@ def test_should_correct_multiple_points_when_passed_nx2_array():
     assert np.allclose(
         corrected,
         [[0.9, 0.0], [0.0, 1.8]],
+    )
+
+
+def test_should_undo_parallax_correction_when_projecting_floor_point_to_marker_height():
+    center = np.array([0.5825, 0.35])
+    seen = np.array([[0.20, 0.60]])
+    floor = correct_parallax(
+        seen,
+        center,
+        object_height_m=ROBOT_MARKER_HEIGHT_M,
+    )
+
+    projected = project_to_height(
+        floor,
+        center,
+        object_height_m=ROBOT_MARKER_HEIGHT_M,
+    )
+
+    np.testing.assert_allclose(
+        projected,
+        seen,
     )

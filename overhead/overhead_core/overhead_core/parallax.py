@@ -13,6 +13,7 @@ __all__ = [
     "CUBE_HEIGHT_M",
     "ROBOT_MARKER_HEIGHT_M",
     "correct_parallax",
+    "project_to_height",
 ]
 
 
@@ -51,3 +52,35 @@ def correct_parallax(
     scale = (cam_height_m - object_height_m) / cam_height_m
 
     return center + (seen - center) * scale
+
+
+def project_to_height(
+    floor_xy: np.ndarray,
+    center_xy: np.ndarray,
+    *,
+    object_height_m: float = 0.0,
+    cam_height_m: float = CAM_HEIGHT_M,
+) -> np.ndarray:
+    """Projects floor points to where the camera sees them at a given height (inverse parallax).
+
+    Args:
+        floor_xy: Nx2 floor points in the arena frame, meters.
+        center_xy: Point of the floor right below the camera, arena frame, meters.
+        object_height_m: Height of the feature above the floor, meters.
+        cam_height_m: Camera height above the arena floor, meters.
+
+    Returns:
+        Nx2 points in the arena frame, meters, as the homography would return them.
+    """
+    floor = np.asarray(
+        floor_xy,
+        dtype=np.float64,
+    )
+    center = np.asarray(
+        center_xy,
+        dtype=np.float64,
+    )
+    if floor.size == 0:
+        return np.empty_like(floor)
+    scale = cam_height_m / (cam_height_m - object_height_m)
+    return center + (floor - center) * scale
