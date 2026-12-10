@@ -1,7 +1,8 @@
-"""Unit tests for forward-cone collision level and time-to-collision logic."""
+"""Unit tests for motion-direction cone collision level and time-to-collision logic."""
 
 import math
 
+import pytest
 from overhead_core.collision import (
     assess_collision,
     closest_approach_time_s,
@@ -9,6 +10,7 @@ from overhead_core.collision import (
 from overhead_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
+    COLLISION_REVERSE_MIN_SPEED_MPS,
     COLLISION_SLOW_DIST_M,
     COLLISION_SLOW_TTC_S,
     COLLISION_STOP_DIST_M,
@@ -489,3 +491,54 @@ def test_should_return_stop_when_non_occupant_faces_delivery_zone_border() -> No
 
     assert assessment.level == CollisionLevel.STOP
     assert assessment.nearest_kind == ObstacleKind.ZONE
+
+
+def test_should_return_stop_when_reversing_into_obstacle_behind_robot() -> None:
+    pose = _pose(0.5, 0.35, 0.0)
+    gap_m = COLLISION_STOP_DIST_M / 2.0
+    obstacles = ObstacleSet(
+        circles=[
+            _obstacle(
+                pose.x - ROBOT_FOOTPRINT_RADIUS_M - gap_m,
+                0.35,
+                ROBOT_FOOTPRINT_RADIUS_M,
+            ),
+        ],
+        walls=[],
+    )
+    reverse_speed_mps = -2.0 * COLLISION_REVERSE_MIN_SPEED_MPS
+
+    assessment = assess_collision(
+        pose,
+        (reverse_speed_mps, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.STOP
+    assert assessment.nearest_kind == ObstacleKind.ROBOT
+    assert abs(assessment.nearest_bearing_rad) == pytest.approx(math.pi)
+
+
+def test_should_return_clear_when_reversing_away_from_obstacle_ahead() -> None:
+    pose = _pose(0.5, 0.35, 0.0)
+    gap_m = COLLISION_STOP_DIST_M / 2.0
+    obstacles = ObstacleSet(
+        circles=[
+            _obstacle(
+                pose.x + ROBOT_FOOTPRINT_RADIUS_M + gap_m,
+                0.35,
+                ROBOT_FOOTPRINT_RADIUS_M,
+            ),
+        ],
+        walls=[],
+    )
+    reverse_speed_mps = -2.0 * COLLISION_REVERSE_MIN_SPEED_MPS
+
+    assessment = assess_collision(
+        pose,
+        (reverse_speed_mps, 0.0),
+        obstacles,
+    )
+
+    assert assessment.level == CollisionLevel.CLEAR
+    assert assessment.nearest_kind is None
