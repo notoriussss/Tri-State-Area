@@ -645,6 +645,8 @@ def _draw_rectified_view(
                 px_per_m=config.px_per_m,
                 margin_m=config.margin_m,
                 zone_rect=DEFAULT_ZONE_RECT,
+                cam_height_m=config.cam_height_m,
+                camera_center_world=config.camera_center_world,
             ),
         )
 
