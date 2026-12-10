@@ -30,10 +30,14 @@ from overhead_core.constants import (
     RECTIFY_MARGIN_M,
     ROBOT_MARKER_HEIGHT_M,
     ROBOT_SAFETY_RING_THICKNESS_PX,
+    ROBOT_SCOOP_POCKETS_M,
     SAFETY_CIRCLE_ALPHA,
     SAFETY_CIRCLE_GRAY_THICKNESS_PX,
     SAFETY_CIRCLE_RED_THICKNESS_PX,
     SAFETY_LABEL_OFFSET_Y_PX,
+    SCOOP_POCKET_COLOR_BGR,
+    SCOOP_POCKET_HEIGHT_M,
+    SCOOP_POCKET_THICKNESS_PX,
     VELOCITY_ZERO_EPSILON,
     ZONE_OUTLINE_THICKNESS_PX,
     CollisionLevel,
@@ -61,6 +65,7 @@ class SafetyOverlayConfig:
     cam_height_m: float = CAM_HEIGHT_M
     camera_center_world: tuple[float, float] = DEFAULT_CAMERA_CENTER_WORLD
     footprint_height_m: float = ROBOT_MARKER_HEIGHT_M
+    scoop_height_m: float = SCOOP_POCKET_HEIGHT_M
 
 
 def world_to_rectified_px(
@@ -234,6 +239,78 @@ def _format_safety_label(assessment: CollisionAssessment) -> str:
     return f"{assessment.level.value} {dist_cm:.0f}cm"
 
 
+def scoop_pocket_outline(pose: RobotPose) -> list[tuple[float, float]]:
+    """Returns the scoop pocket as a U polyline in the arena frame, or [] for an unknown robot.
+
+    The points run from the left wing tip along the left wing, across the blade face and out
+    along the right wing, so drawing them open shows where a held cube sits.
+
+    Args:
+        pose: Robot pose in the arena frame (meters, radians).
+
+    Returns:
+        Four (x_m, y_m) points in the arena frame, meters.
+    """
+    pocket = ROBOT_SCOOP_POCKETS_M.get(pose.name)
+    if pocket is None:
+        return []
+    blade_ahead_m, tip_ahead_m, half_width_m = pocket
+    cos_theta = math.cos(pose.theta)
+    sin_theta = math.sin(pose.theta)
+    robot_frame_points = [
+        (tip_ahead_m, half_width_m),
+        (blade_ahead_m, half_width_m),
+        (blade_ahead_m, -half_width_m),
+        (tip_ahead_m, -half_width_m),
+    ]
+    return [
+        (
+            pose.x + ahead_m * cos_theta - left_m * sin_theta,
+            pose.y + ahead_m * sin_theta + left_m * cos_theta,
+        )
+        for ahead_m, left_m in robot_frame_points
+    ]
+
+
+def _draw_scoop_pocket(
+    image_bgr: np.ndarray,
+    *,
+    pose: RobotPose,
+    config: SafetyOverlayConfig,
+) -> None:
+    """Draws the robot's scoop pocket where the camera sees the top of the blade and wings."""
+    outline = scoop_pocket_outline(pose)
+    if not outline:
+        return
+    seen_outline = project_to_height(
+        outline,
+        config.camera_center_world,
+        object_height_m=config.scoop_height_m,
+        cam_height_m=config.cam_height_m,
+    )
+    points_px = np.array(
+        [
+            world_to_rectified_px(
+                float(x_m),
+                float(y_m),
+                arena_height_m=config.arena_height_m,
+                px_per_m=config.px_per_m,
+                margin_m=config.margin_m,
+            )
+            for x_m, y_m in seen_outline
+        ],
+        dtype=np.int32,
+    )
+    cv2.polylines(
+        image_bgr,
+        [points_px],
+        isClosed=False,
+        color=SCOOP_POCKET_COLOR_BGR,
+        thickness=SCOOP_POCKET_THICKNESS_PX,
+        lineType=cv2.LINE_AA,
+    )
+
+
 def _draw_robot_ring_and_label(
     image_bgr: np.ndarray,
     *,
@@ -347,6 +424,11 @@ def draw_safety_overlay(
             annotated,
             pose=pose,
             assessment=robot_safety.assessment,
+            config=cfg,
+        )
+        _draw_scoop_pocket(
+            annotated,
+            pose=pose,
             config=cfg,
         )
 

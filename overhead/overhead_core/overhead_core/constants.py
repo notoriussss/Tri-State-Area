@@ -157,8 +157,12 @@ DEFAULT_ROBOT_HSV_RANGES: dict[
 }
 
 # Per-robot triangle marker calibration offsets (0.0 until measured on physical robots).
+# Phineas measured 2026-12-10 parked flush with the top tape (body heading 0): the camera read
+# +4.18 deg (sd 0.27 over 25 frames) because the arrow is glued slightly rotated on the roof.
+# Ferb measured the same day flush with the top tape: its arrow base is square to the body
+# (-0.06 deg), so its offset stays 0.
 DEFAULT_ROBOT_HEADING_OFFSETS_RAD: dict[str, float] = {
-    RobotName.PHINEAS.value: 0.0,
+    RobotName.PHINEAS.value: -0.073,
     RobotName.FERB.value: 0.0,
 }
 
@@ -547,6 +551,18 @@ SAFETY_CIRCLE_ALPHA: float = 0.45
 SAFETY_CIRCLE_RED_THICKNESS_PX: int = 2
 SAFETY_CIRCLE_GRAY_THICKNESS_PX: int = 1
 ROBOT_SAFETY_RING_THICKNESS_PX: int = 3
+# Scoop pocket per robot as (blade_ahead_m, tip_ahead_m, inner_half_width_m) from the pose centre,
+# overhead camera estimate 2026-12-10. Fleet keeps its own copy in fleet_ros/config/<robot>.yaml
+# (scoop_base_x_m, scoop_tip_x_m, scoop_*_half_width_m); keep both in step once ruler-measured.
+ROBOT_SCOOP_POCKETS_M: dict[str, tuple[float, float, float]] = {
+    RobotName.PHINEAS.value: (0.10, 0.156, 0.065),
+    RobotName.FERB.value: (0.123, 0.15, 0.062),
+}
+# Display only: the camera sees the top edge of the blade and wings, not their floor line, so the
+# pocket is drawn at this height (estimate, not measured; tune until the outline sits on the blade).
+SCOOP_POCKET_HEIGHT_M: float = 0.05
+SCOOP_POCKET_COLOR_BGR: tuple[int, int, int] = (255, 255, 0)
+SCOOP_POCKET_THICKNESS_PX: int = 2
 RADAR_SPOKE_THICKNESS_PX: int = 2
 RADAR_SPOKE_MAX_LEN_PX: float = 60.0
 ZONE_OUTLINE_THICKNESS_PX: int = 2

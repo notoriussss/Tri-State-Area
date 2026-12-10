@@ -32,6 +32,12 @@ from overhead_core.world_frame import (
     process_cubes,
 )
 
+# Baselines must be uncalibrated: the default offsets now hold measured per-robot values.
+ZERO_HEADING_OFFSETS_RAD: dict[str, float] = {
+    RobotName.PHINEAS.value: 0.0,
+    RobotName.FERB.value: 0.0,
+}
+
 
 def _load_real_arena_photo() -> tuple[np.ndarray, np.ndarray]:
     fixture_path = Path(__file__).parent / "fixtures" / "arena_real_2026-11-24.jpg"
@@ -211,7 +217,10 @@ def test_should_apply_heading_offset_and_wrap_when_configured() -> None:
     base_poses = detect_robot_poses(
         image,
         homography=homography,
-        config=WorldFrameConfig(robot_position_offsets_m=zero_pos_offsets),
+        config=WorldFrameConfig(
+            robot_heading_offsets_rad=ZERO_HEADING_OFFSETS_RAD,
+            robot_position_offsets_m=zero_pos_offsets,
+        ),
     )
     offset_config = WorldFrameConfig(
         robot_heading_offsets_rad={
@@ -272,6 +281,7 @@ def test_should_rotate_position_offset_by_final_heading_when_configured() -> Non
         image,
         homography=homography,
         config=WorldFrameConfig(
+            robot_heading_offsets_rad=ZERO_HEADING_OFFSETS_RAD,
             robot_position_offsets_m={
                 RobotName.PHINEAS.value: (0.0, 0.0),
                 RobotName.FERB.value: (0.08, 0.0),
