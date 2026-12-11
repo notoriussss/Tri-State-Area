@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit_web  # noqa: E402
 from audit_web import S  # noqa: E402
-from test_audit_web import MockHTTPHandler  # noqa: E402
+from .test_audit_web import MockHTTPHandler  # noqa: E402
 from zone_arbiter import PerryState, ZoneArbiter  # noqa: E402
 
 ARM_YAML = Path(__file__).resolve().parent.parent / "config" / "arm.yaml"

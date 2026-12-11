@@ -9,7 +9,7 @@ from audit_web import parse_start  # noqa: E402
 from grasp import Cube  # noqa: E402
 from planner import decide  # noqa: E402
 from sort_cubes import sort_loop  # noqa: E402
-from test_sort_arbiter import DummyCamera, DummyLog, DummyMaestro, cfg  # noqa: E402,F401
+from .test_sort_arbiter import DummyCamera, DummyLog, DummyMaestro, cfg  # noqa: E402,F401
 from zone_arbiter import PerryState, ZoneArbiter  # noqa: E402
 
 CFG = yaml.safe_load((Path(__file__).resolve().parent.parent / "config" / "arm.yaml").read_text(encoding="utf-8"))

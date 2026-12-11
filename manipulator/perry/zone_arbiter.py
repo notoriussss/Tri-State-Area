@@ -30,6 +30,9 @@ class ZoneArbiter:
         queue_ttl_s: un carro que no vuelve a pedir la llave en este tiempo pierde su lugar en la cola.
         (Los valores reales vienen de arm.yaml: fleet.)"""
         self._lock = threading.Lock()
+        self._manual_enable_token: Optional[object] = None
+        self._arm_operation_token: Optional[object] = None
+        self._arm_operation_revoked = False
         self._full_cubes = int(full_cubes)
         self._queue_ttl_s = float(queue_ttl_s)
         self._zone_cubes: int = 0
@@ -105,7 +108,8 @@ class ZoneArbiter:
         - En cualquier otro estado devuelve "perry" (zona ocupada / no disponible).
         """
         with self._lock:
-            if self._state == PerryState.FREE and self._parked_ok:
+            if (self._state == PerryState.FREE and self._parked_ok
+                    and self._arm_operation_token is None):
                 return ""
             if self._state == PerryState.RECEIVING:
                 return self._holder
@@ -147,6 +151,71 @@ class ZoneArbiter:
                 return
         self._queue.append([robot, now])
 
+    def begin_manual_enable(self) -> Optional[object]:
+        """Atomically suspends grants without stealing a collector or active arm state."""
+        with self._lock:
+            allowed = (PerryState.STOP, PerryState.BLOCKED, PerryState.FREE)
+            if self._holder or self._state not in allowed or self._arm_operation_token is not None:
+                return None
+            token = object()
+            self._manual_enable_token = token
+            self._arm_operation_token = token
+            self._arm_operation_revoked = False
+            self._state = PerryState.STOP
+            return token
+
+    def finish_manual_enable(self, token: object) -> bool:
+        """Opens only after the same verification survived all intervening state changes."""
+        with self._lock:
+            if (token is None or token is not self._manual_enable_token
+                    or self._state != PerryState.STOP or self._holder):
+                return False
+            self._manual_enable_token = None
+            self._state = PerryState.FREE
+            self._carrying = False
+            self._parked_ok = True
+            return True
+
+    def cancel_manual_enable(self, token: object) -> None:
+        """Ends an unsuccessful verification without opening or changing a newer state."""
+        with self._lock:
+            if token is self._manual_enable_token:
+                self._manual_enable_token = None
+            if token is self._arm_operation_token:
+                self._arm_operation_token = None
+
+    def begin_arm_cycle(self) -> Optional[object]:
+        """Reserves a cycle before serial access without holding the lock during I/O."""
+        with self._lock:
+            if (self._arm_operation_token is not None or self._holder
+                    or self._state in (PerryState.RECEIVING, PerryState.PICKING,
+                                       PerryState.DROPPING)):
+                return None
+            token = object()
+            self._arm_operation_token = token
+            self._arm_operation_revoked = False
+            self._state = PerryState.SCANNING
+            return token
+
+    def arm_operation_authorized(self, token: object) -> bool:
+        """Checks authority separately from ownership of an unfinished serial session."""
+        with self._lock:
+            return (token is not None and token is self._arm_operation_token
+                    and not self._arm_operation_revoked)
+
+    def revoke_arm_operation(self) -> None:
+        """Revokes progress without letting a new operation overlap unfinished I/O."""
+        with self._lock:
+            self._arm_operation_revoked = True
+            self._manual_enable_token = None
+            self._state = PerryState.STOP
+
+    def end_arm_operation(self, token: object) -> None:
+        """Releases only the operation that actually finished closing its session."""
+        with self._lock:
+            if token is self._arm_operation_token:
+                self._arm_operation_token = None
+
     # --- Operaciones de lease de la zona ---
 
     def request_zone(self, robot: str, now: Optional[float] = None) -> Tuple[bool, str, float]:
@@ -175,7 +244,7 @@ class ZoneArbiter:
             queue = self._fresh_queue(now)
             first = queue[0][0] if queue else robot
             if (self._state == PerryState.FREE and self._parked_ok and not self._gate_closed_locked()
-                    and first == robot):
+                    and first == robot and self._arm_operation_token is None):
                 self._queue = [e for e in queue if e[0] != robot]
                 self._state = PerryState.RECEIVING
                 self._holder = robot
@@ -242,6 +311,9 @@ class ZoneArbiter:
     def set_state(self, new_state: PerryState, carrying: Optional[bool] = None, parked_ok: Optional[bool] = None) -> None:
         """Actualiza el estado de Perry y flags asociados bajo lock."""
         with self._lock:
+            self._manual_enable_token = None
+            if new_state == PerryState.STOP:
+                self._arm_operation_revoked = True
             self._state = new_state
             if carrying is not None:
                 self._carrying = carrying

@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import audit_web  # noqa: E402
 from audit_web import Handler, S  # noqa: E402
 from zone_arbiter import PerryState, ZoneArbiter  # noqa: E402
+from .test_zone_clear import IMAGES_CORNERS_PX, load  # noqa: E402
 
 
 class MockRequest:
@@ -55,6 +56,8 @@ def setup_state():
     S.running = False
     S.status = "listo"
     S.cam = MagicMock()
+    S.cam.frame.return_value = load("brazo_estacionado_zona_vacia.jpg")
+    S.cfg["camera"]["corners_px"] = IMAGES_CORNERS_PX
     yield
     S.running = False
 

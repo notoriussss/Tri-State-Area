@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE.parent))
 import audit_web  # noqa: E402
 from audit_web import S, fleet_step  # noqa: E402
 from zone_arbiter import PerryState, ZoneArbiter  # noqa: E402
-from test_zone_clear import IMAGES_CORNERS_PX  # noqa: E402
+from .test_zone_clear import IMAGES_CORNERS_PX  # noqa: E402
 
 
 def load(name):

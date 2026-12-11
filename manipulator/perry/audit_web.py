@@ -691,6 +691,29 @@ def fleet_step(now, frame, launch):
         S.log.append(f"[ASENTANDO] {reason}. Zona cerrada (BLOCKED): revisar la mesa.")
 
 
+def manual_zone_clearance(camera: TopCamera | None, cfg: dict) -> tuple[int, str] | None:
+    """Checks cubes and large objects on one fresh raw frame, without moving the arm.
+
+    TopCamera.frame preserves the existing capture-age/stopped-camera contract.
+    Missing or invalid perception is not an empty zone. This image heuristic is
+    not an authoritative robot-footprint occupancy measurement.
+    """
+    if camera is None:
+        return 503, "La cámara cenital no está lista."
+    try:
+        frame = camera.frame()
+        if frame is None:
+            raise RuntimeError("Missing camera frame")
+        cubes, _ = camera.find_cubes(frame)
+        if len(cubes) > 0:
+            return 400, f"No se puede habilitar: aún quedan {len(cubes)} cubos en la zona."
+        if not zone_is_clear(frame, cfg):
+            return 400, "No se puede habilitar: hay un objeto grande en la zona."
+    except Exception as error:
+        return 503, f"No se puede verificar una imagen actual de la zona: {error}"
+    return None
+
+
 def blocked_can_reopen(frame, cubes):
     """La zona bloqueada se reabre sola solo sin cubos Y sin objeto grande (un carro no se ve como cubo)."""
     # los cubos sin caja (rojos) no traban la zona: se retiran a mano
@@ -781,19 +804,28 @@ def color_options(cfg):
     return "\n".join(f'<option value="{c}">Solo {c}</option>' for c in cfg["camera"]["colors"])
 
 
-def run_cycle(body):
+def run_cycle(body, operation_token=None):
     """Ejecuta el ciclo de clasificación en un hilo separado."""
-    mode, colors = parse_start(body)
+    arbiter = S.arbiter
+    token = operation_token if operation_token is not None else arbiter.begin_arm_cycle()
+    if token is None:
+        return
     S.running = True
     S.status = "arrancando"
-    S.stop.clear()
+    if operation_token is None:
+        S.stop.clear()
     m = None
     try:
+        if not arbiter.arm_operation_authorized(token):
+            return
+        mode, colors = parse_start(body)
         S.cfg = yaml.safe_load(YAML.read_text(encoding="utf-8"))
         cfg = S.cfg
         log = Log(cfg, sink=S.log.append,
                   image_sink=lambda name, img: name.startswith(("plan", "precision")) and setattr(S, "plan", jpg(img)))
         m = open_arm(cfg)
+        if not arbiter.arm_operation_authorized(token):
+            return
         if mode == "precision":
             from precision import precision_run
             precision_run(cfg, m, CurrentCamera(), log, stop=S.stop, status=lambda t: setattr(S, "status", t))
@@ -814,9 +846,12 @@ def run_cycle(body):
         if S.arbiter:
             S.arbiter.set_state(PerryState.STOP, carrying=False, parked_ok=False)
     finally:
-        if m:
-            m.close()
-        S.running = False
+        try:
+            if m:
+                m.close()
+        finally:
+            S.running = False
+            arbiter.end_arm_operation(token)
 
 
 BOX_LOCK = threading.Lock()  # one serial-port session at a time for /box/* requests
@@ -999,6 +1034,51 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(json.dumps(payload).encode(), "application/json")
         self.send(PAGE.replace("{{COLOR_OPTIONS}}", color_options(S.cfg)).encode("utf-8"))
 
+    def _enable_zone(self) -> None:
+        """Verifies fresh visual clearance and arm parking without overriding ownership."""
+        if S.running:
+            return self.send("No se puede habilitar mientras Perry está en marcha.".encode(), code=400)
+        arbiter = S.arbiter
+        token = arbiter.begin_manual_enable()
+        if token is None:
+            return self.send(b"Zone reservation or active verification must finish first.", code=400)
+        try:
+            clearance_error = manual_zone_clearance(S.cam, S.cfg)
+            if clearance_error is not None:
+                code, message = clearance_error
+                return self.send(message.encode(), code=code)
+            if not arbiter.arm_operation_authorized(token):
+                return self.send(b"Verification cancelled.", code=409)
+            try:
+                with open_arm(S.cfg) as m_enable:
+                    if not arbiter.arm_operation_authorized(token):
+                        return self.send(b"Verification cancelled.", code=409)
+                    from reach import is_energized, energize_to_park
+                    if not is_energized(m_enable, S.cfg):
+                        energize_to_park(m_enable, S.cfg)
+                    if not ensure_parked(m_enable, S.cfg):
+                        arbiter.set_state(PerryState.STOP, carrying=False, parked_ok=False)
+                        return self.send(
+                            "Fallo físico: el brazo no está energizado o no llegó a vista.".encode(),
+                            code=500,
+                        )
+            except Exception as error:
+                return self.send(
+                    f"Error de comunicación con la Maestro: {error}".encode(), code=500
+                )
+            # Parking can take time; do not enable from the earlier image alone.
+            clearance_error = manual_zone_clearance(S.cam, S.cfg)
+            if clearance_error is not None:
+                code, message = clearance_error
+                return self.send(message.encode(), code=code)
+            if S.running or not arbiter.finish_manual_enable(token):
+                return self.send(b"Zone state changed during verification; not enabled.", code=409)
+            S.status = "Zona habilitada manualmente (FREE)"
+            S.log.append("[OPERADOR] Zona habilitada: imagen actual despejada y reposo OK.")
+            return self.send("Zona habilitada (FREE). Lista para recibir entregas de carros.".encode())
+        finally:
+            arbiter.cancel_manual_enable(token)
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0)).decode()
 
@@ -1011,8 +1091,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send("Ya está en marcha.".encode())
             if S.cam is None:
                 return self.send("La cámara todavía no está lista.".encode())
-            threading.Thread(target=run_cycle, args=(body,), daemon=True).start()
-            return self.send("Ciclo iniciado.".encode())
+            arbiter = S.arbiter
+            token = arbiter.begin_arm_cycle()
+            if token is None:
+                return self.send(b"Arm operation or collector reservation is active.", code=409)
+            started = False
+            try:
+                S.stop.clear()
+                S.running = True
+                threading.Thread(target=run_cycle, args=(body, token), daemon=True).start()
+                started = True
+                return self.send("Ciclo iniciado.".encode())
+            except Exception as error:
+                arbiter.set_state(PerryState.STOP, parked_ok=False)
+                return self.send(f"Cannot start cycle: {error}".encode(), code=500)
+            finally:
+                if not started:
+                    S.running = False
+                    arbiter.end_arm_operation(token)
 
         # Modo paso a paso
         if self.path == "/go":
@@ -1028,35 +1124,13 @@ class Handler(BaseHTTPRequestHandler):
             if not S.running:
                 return self.send("No hay ciclo en marcha.".encode())
             S.stop.set()
+            S.arbiter.revoke_arm_operation()
             S.status = f"cancelando (pedido desde {who}): termina el movimiento y estaciona"
             return self.send("Cancelación solicitada.".encode())
 
         # Habilitar zona manualmente como FREE (Fase 5)
         if self.path == "/enable_zone":
-            if S.running:
-                return self.send("No se puede habilitar mientras Perry está en marcha.".encode(), code=400)
-            if S.cam is None:
-                return self.send("La cámara cenital no está lista.".encode(), code=503)
-
-            cubes, _ = S.cam.find_cubes()
-            if len(cubes) > 0:
-                return self.send(f"No se puede habilitar: aún quedan {len(cubes)} cubos en la zona.".encode(), code=400)
-
-            try:
-                with open_arm(S.cfg) as m_enable:
-                    from reach import is_energized, energize_to_park
-                    if not is_energized(m_enable, S.cfg):
-                        energize_to_park(m_enable, S.cfg)
-                    if not ensure_parked(m_enable, S.cfg):
-                        S.arbiter.set_state(PerryState.STOP, carrying=False, parked_ok=False)
-                        return self.send("Fallo físico: el brazo no está energizado o no llegó a vista.".encode(), code=500)
-            except Exception as e:
-                return self.send(f"Error de comunicación con la Maestro: {e}".encode(), code=500)
-
-            S.arbiter.set_state(PerryState.FREE, carrying=False, parked_ok=True)
-            S.status = "Zona habilitada manualmente (FREE)"
-            S.log.append("[OPERADOR] Zona habilitada manualmente como FREE (0 cubos y reposo OK).")
-            return self.send("Zona habilitada (FREE). Lista para recibir entregas de carros.".encode())
+            return self._enable_zone()
 
         # Bloquear zona manualmente en STOP (Fase 5)
         if self.path == "/block_zone":

@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from grasp import Cube  # noqa: E402
 from sort_cubes import sort_loop  # noqa: E402
 from zone_arbiter import PerryState, ZoneArbiter  # noqa: E402
-from test_sort_arbiter import DummyCamera, DummyLog, DummyMaestro, cfg  # noqa: E402,F401
+from .test_sort_arbiter import DummyCamera, DummyLog, DummyMaestro, cfg  # noqa: E402,F401
 
 # Real cubes from the 2026-12-08 trials.
 A = Cube("azul", 17.516, 3.973, 42.67)
