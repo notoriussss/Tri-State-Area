@@ -41,3 +41,25 @@ def test_should_reject_radially_separating_motion_without_a_chassis_axis_gap():
         0.05,
         red_positions=((0.5, 0.35),),
     )
+
+
+def test_should_reject_reverse_motion_toward_red_cube_behind() -> None:
+    is_safe = is_red_motion_safe(
+        Pose2D(0.60, 0.35, 0.0),
+        VelocityCmd(-0.12, 0.0, 0.0),
+        0.05,
+        red_positions=((0.47, 0.35),),
+    )
+
+    assert is_safe is False
+
+
+def test_should_reject_lateral_motion_toward_red_cube_at_side() -> None:
+    is_safe = is_red_motion_safe(
+        Pose2D(0.60, 0.35, 0.0),
+        VelocityCmd(0.0, 0.12, 0.0),
+        0.05,
+        red_positions=((0.60, 0.48),),
+    )
+
+    assert is_safe is False

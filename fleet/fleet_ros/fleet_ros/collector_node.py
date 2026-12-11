@@ -185,8 +185,11 @@ class CollectorNode(Node):
             renew_period_s=float(self.get_parameter("zone_lease_renew_s").value),
         )
         self._planning_executor = ProcessPlanningExecutor()
+        # Use synchronous in-process planning on the robot so sub-millimetre camera jitter
+        # does not repeatedly cancel in-flight async PlanningGateway queries.
         self._fsm = CollectorStateMachine(
-            self._build_fsm_config(), planning_gateway=PlanningGateway(self._planning_executor)
+            self._build_fsm_config(),
+            planning_gateway=None,
         )
         self._hal = self._build_hal_guard()
         self._manual = ManualControlState(

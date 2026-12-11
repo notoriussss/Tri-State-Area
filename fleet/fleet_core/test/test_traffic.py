@@ -427,3 +427,29 @@ def test_should_reject_all_retreat_directions_below_validated_horizon_distance()
         )
         is None
     )
+
+
+def test_should_not_wait_for_stopped_peer_in_traffic_coordinator() -> None:
+    coord = TrafficCoordinator(TrafficConfig(robot_name=RobotName.FERB.value))
+    own = Pose2D(0.50, 0.35, 0.0)
+    peer = Pose2D(0.70, 0.35, 0.0)
+    stopped_plan = PlanSnapshot(
+        name=RobotName.PHINEAS.value,
+        state=PlannerState.STOPPED,
+        target_cube_id=0,
+        target_pose=peer,
+        path=(),
+        received_at_s=2.0,
+    )
+
+    decision = coord.evaluate(
+        own,
+        peer,
+        own_state=PlannerState.GO_TO_APPROACH,
+        red_positions=(),
+        now_s=2.0,
+        peer_plan=stopped_plan,
+    )
+
+    assert decision.action == TrafficAction.HOLD_COURSE
+    assert decision.must_wait is False

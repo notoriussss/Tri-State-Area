@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 import pytest
-from fleet_core.constants import PlannerState, RobotName
+from fleet_core.constants import DEFAULT_PARK_LOWER_XY, PlannerState, RobotName
 from fleet_core.state_machine import (
     CollectorStateMachine,
     CycleInputs,
@@ -33,7 +33,7 @@ def _hold(peer: Pose2D) -> PlanSnapshot:
 
 def test_should_allow_parking_route_when_peer_holds_outside_physical_clearance() -> None:
     own = Pose2D(0.899, 0.3098, 0.0)
-    peer = Pose2D(0.20258, 0.51546, 0.08)
+    peer = Pose2D(0.25, 0.53, 0.08)
     name = RobotName.FERB.value
     world = WorldModel(WorldModelConfig(robot_name=name, peer_name=RobotName.PHINEAS.value))
     world.update_world(
@@ -54,7 +54,7 @@ def test_should_allow_parking_route_when_peer_holds_outside_physical_clearance()
     )
 
     assert output.cmd != ZERO_VELOCITY_CMD
-    assert output.plan.path[-1] == (0.18, 0.18)
+    assert output.plan.path[-1] == DEFAULT_PARK_LOWER_XY
 
 
 def test_should_not_evict_robot_from_route_due_only_to_empty_peer_hold_alert() -> None:

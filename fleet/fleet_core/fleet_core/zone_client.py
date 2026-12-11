@@ -13,6 +13,7 @@ from fleet_core.constants import (
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
+    ZONE_REQUEST_MIN_PERIOD_S,
     ZONE_SLOT_X_CANDIDATES_M,
     ZONE_SLOT_Y_CANDIDATES_M,
     CubeColor,
@@ -205,7 +206,14 @@ class ZoneClient:
             return False
         if self.gate_closed and not self.holds_zone:
             return False
-        if not self.holds_zone or self._last_request_s is None:
+        if not self.holds_zone:
+            if (
+                self._last_request_s is not None
+                and (now_s - self._last_request_s) < ZONE_REQUEST_MIN_PERIOD_S
+            ):
+                return False
+            return True
+        if self._last_request_s is None:
             return True
 
         return (now_s - self._last_request_s) >= self.renew_period_s

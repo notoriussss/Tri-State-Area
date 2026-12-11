@@ -8,7 +8,7 @@
     target_color: "yellow"
     pre_zone_x_m: 0.85
     pre_zone_y_m: 0.25
-    park_x_m: 0.18
+    park_x_m: 0.25
     park_y_m: 0.18
 
     # D7 red-cube avoidance radius: 0.12 m (two-step variant) or 0.17 m (strict radius).

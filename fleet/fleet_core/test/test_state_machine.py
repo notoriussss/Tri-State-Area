@@ -1122,3 +1122,249 @@ def test_should_replace_invalid_observed_next_stance_with_feasible_remaining_cha
     assert fsm.stage_block_reason is None
     assert fsm._push_plan.waypoints[0] != (0.85, 0.35)
     assert fsm._push_plan.waypoints[-1] == (0.85, 0.35)
+
+
+def test_should_leave_wait_when_traffic_wait_exceeds_cap() -> None:
+    model = _make_world_model(robot_name=RobotName.FERB.value, peer_name=RobotName.PHINEAS.value)
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    cube = CubeObservation(10, CubeColor.YELLOW, 0.70, 0.35, 0.95)
+    pose = Pose2D(0.30, 0.35, 0.0)
+    fsm._state = PlannerState.GO_TO_APPROACH
+    fsm._target_cube_id = cube.cube_id
+
+    _update_scene(model, now_s=1.0, robot_pose=pose, cubes=(cube,), robot_name=RobotName.FERB.value)
+    out_wait = fsm.step(
+        model,
+        CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False, traffic_must_wait=True),
+    )
+
+    _update_scene(model, now_s=5.1, robot_pose=pose, cubes=(cube,), robot_name=RobotName.FERB.value)
+    out_cap = fsm.step(
+        model,
+        CycleInputs(now_s=5.1, dt_s=0.05, line_detected=False, traffic_must_wait=True),
+    )
+
+    assert out_wait.state == PlannerState.WAIT
+    assert out_wait.cmd == ZERO_VELOCITY_CMD
+    assert out_cap.state == PlannerState.GO_TO_APPROACH
+
+
+def test_should_ignore_must_wait_when_in_cooldown() -> None:
+    model = _make_world_model(robot_name=RobotName.FERB.value, peer_name=RobotName.PHINEAS.value)
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    cube = CubeObservation(10, CubeColor.YELLOW, 0.70, 0.35, 0.95)
+    pose = Pose2D(0.30, 0.35, 0.0)
+    fsm._state = PlannerState.GO_TO_APPROACH
+    fsm._target_cube_id = cube.cube_id
+
+    _update_scene(model, now_s=1.0, robot_pose=pose, cubes=(cube,), robot_name=RobotName.FERB.value)
+    fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False, traffic_must_wait=True))
+
+    _update_scene(model, now_s=5.1, robot_pose=pose, cubes=(cube,), robot_name=RobotName.FERB.value)
+    fsm.step(model, CycleInputs(now_s=5.1, dt_s=0.05, line_detected=False, traffic_must_wait=True))
+
+    _update_scene(model, now_s=6.0, robot_pose=pose, cubes=(cube,), robot_name=RobotName.FERB.value)
+    out_cooldown = fsm.step(
+        model,
+        CycleInputs(now_s=6.0, dt_s=0.05, line_detected=False, traffic_must_wait=True),
+    )
+
+    assert out_cooldown.state != PlannerState.WAIT
+
+
+def test_should_align_in_request_zone_before_setting_want_zone() -> None:
+    model = _make_world_model(robot_name=RobotName.FERB.value, peer_name=RobotName.PHINEAS.value)
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    slot_xy = (1.205, 0.355)
+    cube = CubeObservation(20, CubeColor.YELLOW, 0.85, 0.355, 0.95)
+    fsm._state = PlannerState.REQUEST_ZONE
+    fsm._target_cube_id = cube.cube_id
+
+    # Heading ~40 deg off horizontal slot heading, cube inside scoop.
+    misaligned_pose = Pose2D(0.75, 0.27, 0.70)
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=misaligned_pose,
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_misaligned = fsm.step(
+        model,
+        CycleInputs(
+            now_s=1.0,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=False,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    # Heading ~5 deg off slot heading: aligned, should request zone.
+    aligned_pose = Pose2D(0.73, 0.345, 0.08)
+    _update_scene(
+        model,
+        now_s=1.1,
+        robot_pose=aligned_pose,
+        cubes=(cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_aligned = fsm.step(
+        model,
+        CycleInputs(
+            now_s=1.1,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=False,
+            delivery_slot_xy=slot_xy,
+        ),
+    )
+
+    assert out_misaligned.state == PlannerState.REQUEST_ZONE
+    assert out_misaligned.want_zone is False
+    assert out_misaligned.cmd.vx_mps < 0.0
+    assert out_misaligned.cmd.wz_radps == 0.0
+    assert out_aligned.state == PlannerState.REQUEST_ZONE
+    assert out_aligned.want_zone is True
+
+
+def test_should_release_zone_when_delivery_aborts() -> None:
+    model = _make_world_model(robot_name=RobotName.PHINEAS.value, peer_name=RobotName.FERB.value)
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
+    cube = CubeObservation(30, CubeColor.BLUE, 1.00, 0.355, 0.95)
+    pose = Pose2D(0.88, 0.355, 0.0)
+    fsm._state = PlannerState.DELIVER
+    fsm._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+    fsm._target_cube_id = cube.cube_id
+    fsm._zone_ownership_observed = True
+
+    # Cube disappeared out of scoop past scoop_lost_timeout_s -> DELIVER aborts to RECOVER.
+    _update_scene(model, now_s=1.0, robot_pose=pose, cubes=(), robot_name=RobotName.PHINEAS.value)
+    out_missing = fsm.step(
+        model,
+        CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False, zone_granted=True),
+    )
+
+    assert out_missing.state == PlannerState.IDLE
+    assert out_missing.release_zone is True
+
+    # Also test scoop-loss abort inside STRAIGHT_PUSH -> RECOVER releases held zone immediately.
+    fsm2 = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
+    fsm2._state = PlannerState.DELIVER
+    fsm2._deliver_phase = DeliverPhase.STRAIGHT_PUSH
+    fsm2._target_cube_id = cube.cube_id
+    fsm2._zone_ownership_observed = True
+    lost_cube = CubeObservation(30, CubeColor.BLUE, 0.50, 0.355, 0.95)
+
+    _update_scene(
+        model, now_s=1.0, robot_pose=pose, cubes=(lost_cube,), robot_name=RobotName.PHINEAS.value
+    )
+    fsm2.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False, zone_granted=True))
+    _update_scene(
+        model, now_s=1.5, robot_pose=pose, cubes=(lost_cube,), robot_name=RobotName.PHINEAS.value
+    )
+    out_abort = fsm2.step(
+        model,
+        CycleInputs(now_s=1.5, dt_s=0.05, line_detected=False, zone_granted=True),
+    )
+
+    assert out_abort.state == PlannerState.RECOVER
+    assert out_abort.release_zone is True
+    assert out_abort.want_zone is False
+
+
+def test_should_keep_driving_to_park_pose_when_leave_sees_zone_active_peer() -> None:
+    model = _make_world_model(robot_name=RobotName.FERB.value, peer_name=RobotName.PHINEAS.value)
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    pose = Pose2D(0.85, 0.355, 0.0)
+    peer_pose = Pose2D(1.05, 0.58, 0.0)
+    fsm._state = PlannerState.LEAVE
+    fsm._delivered_ok = True
+    fsm._zone_ownership_observed = True
+
+    model.update_world(
+        WorldSnapshot(
+            received_at_s=2.0,
+            cubes=(),
+            robots=(
+                RobotObservation(RobotName.FERB.value, pose.x_m, pose.y_m, pose.theta_rad, 0.95),
+                RobotObservation(
+                    RobotName.PHINEAS.value, peer_pose.x_m, peer_pose.y_m, peer_pose.theta_rad, 0.95
+                ),
+            ),
+        )
+    )
+    model.update_sensors(
+        VirtualSensorsSnapshot(
+            received_at_s=2.0,
+            robot_distance_m=0.14,
+            robots_in_zone=(),
+            per_robot={
+                RobotName.FERB.value: RobotSensors(RobotName.FERB.value, 0, -1.0, ()),
+            },
+        )
+    )
+    peer_plan = PlanSnapshot(
+        name=RobotName.PHINEAS.value,
+        state=PlannerState.REQUEST_ZONE,
+        target_cube_id=5,
+        target_pose=peer_pose,
+        path=(),
+        received_at_s=2.0,
+    )
+    out = fsm.step(
+        model,
+        CycleInputs(
+            now_s=2.0,
+            dt_s=0.05,
+            line_detected=False,
+            zone_granted=True,
+            traffic_must_wait=True,
+            peer_plan=peer_plan,
+        ),
+    )
+
+    assert out.state == PlannerState.LEAVE
+    assert out.release_zone is True
+    assert out.delivered_color == CubeColor.YELLOW
+    assert out.cmd != ZERO_VELOCITY_CMD
+
+
+def test_should_recheck_excluded_cube_when_cube_shifts_or_robot_parks() -> None:
+    model = _make_world_model(robot_name=RobotName.FERB.value, peer_name=RobotName.PHINEAS.value)
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    pose = Pose2D(0.30, 0.35, 0.0)
+    fsm._excluded_ids.add(99)
+    fsm._excluded_cube_positions[99] = (0.60, 0.35)
+
+    # Shifted by 10 cm (> EXCLUDED_CUBE_SHIFT_RECHECK_M): cube 99 is re-admitted in IDLE.
+    shifted_cube = CubeObservation(99, CubeColor.YELLOW, 0.70, 0.35, 0.95)
+    _update_scene(
+        model,
+        now_s=1.0,
+        robot_pose=pose,
+        cubes=(shifted_cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_shifted = fsm.step(model, CycleInputs(now_s=1.0, dt_s=0.05, line_detected=False))
+
+    assert 99 not in fsm._excluded_ids
+    assert out_shifted.state == PlannerState.GO_TO_APPROACH
+    assert fsm.target_cube_id == 99
+
+    # Also test PARKED clearing excluded cubes when no other cube is reachable.
+    fsm2 = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    fsm2._state = PlannerState.PARKED
+    fsm2._excluded_ids.add(99)
+    fsm2._excluded_cube_positions[99] = (0.70, 0.35)
+    _update_scene(
+        model,
+        now_s=2.0,
+        robot_pose=pose,
+        cubes=(shifted_cube,),
+        robot_name=RobotName.FERB.value,
+    )
+    out_parked = fsm2.step(model, CycleInputs(now_s=2.0, dt_s=0.05, line_detected=False))
+
+    assert 99 not in fsm2._excluded_ids
+    assert out_parked.state == PlannerState.GO_TO_APPROACH

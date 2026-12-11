@@ -1,8 +1,10 @@
 """Unified autonomous state machine running onboard Phineas and Ferb at ~20 Hz."""
 
+import logging
 import math
 from dataclasses import dataclass, field, replace
 
+from fleet_core.camera_view import is_rear_inside_camera_view
 from fleet_core.centered_delivery import CenteredDelivery, Stage
 from fleet_core.constants import (
     ARENA_CENTER_X_M,
@@ -30,13 +32,17 @@ from fleet_core.constants import (
     DEFAULT_SCOOP_MAX_LATERAL_M,
     DEFAULT_SCOOP_MIN_AHEAD_M,
     DEFAULT_STAGE_ARRIVAL_M,
+    EXCLUDED_CUBE_SHIFT_RECHECK_M,
     NOMINAL_RED_CHASSIS_CLEARANCE_M,
     PEER_COLLISION_ALERT_M,
     PEER_PLAN_TIMEOUT_S,
     POINT_EPSILON_M,
     PRE_ZONE_X_M,
+    REVERSE_LOOKAHEAD_M,
     ROBOT_CHASSIS_LENGTH_M,
     ROBOT_CHASSIS_WIDTH_M,
+    TRAFFIC_WAIT_CAP_S,
+    TRAFFIC_WAIT_COOLDOWN_S,
     ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
     CubeColor,
@@ -127,6 +133,7 @@ from fleet_core.types import (
 )
 from fleet_core.world_model import WorldModel
 
+_LOGGER = logging.getLogger(__name__)
 MAX_EXACT_PLANNING_RESULTS = 8
 
 
@@ -340,12 +347,15 @@ class CollectorStateMachine:
         self._recover_start_pose: Pose2D | None = None
         self._recover_retries: int = 0
         self._excluded_ids: set[int] = set()
+        self._excluded_cube_positions: dict[int, Point2D] = {}
         self._delivered_ok: bool = False
         self._last_cmd: VelocityCmd = ZERO_VELOCITY_CMD
         self._last_target_pose: Pose2D = Pose2D(0.0, 0.0, 0.0)
         self._last_path: tuple[Point2D, ...] = ()
         self._last_peer_pose: Pose2D | None = None
         self._last_peer_received_s: float | None = None
+        self._traffic_wait_since_s: float | None = None
+        self._traffic_wait_cooldown_until_s: float = -math.inf
 
     def _initialize_rearm(self) -> None:
         self._clear_reapproach()
@@ -748,9 +758,12 @@ class CollectorStateMachine:
         """Commands a safe inward escape pulse off the black border tape."""
         self._controller.reset()
         self._state = PlannerState.STOPPED
-        escape_cmd = compute_line_escape_cmd(
+        escape_cmd = self._safe_reverse_cmd(
             own_pose,
-            escape_speed_mps=self._config.line_escape_speed_mps,
+            compute_line_escape_cmd(
+                own_pose,
+                escape_speed_mps=self._config.line_escape_speed_mps,
+            ),
         )
         self._last_target_pose = Pose2D(
             x_m=ARENA_CENTER_X_M,
@@ -825,6 +838,59 @@ class CollectorStateMachine:
             for hold in cooperative_hold_candidates(inset_m)
         )
 
+    def _safe_reverse_cmd(self, own_pose: Pose2D, cmd: VelocityCmd) -> VelocityCmd:
+        """Replaces backward motion that would exit the camera view with an inward strafe."""
+        if cmd.vx_mps >= 0.0:
+            return cmd
+
+        speed_mps = math.hypot(cmd.vx_mps, cmd.vy_mps)
+        if speed_mps <= POINT_EPSILON_M:
+            return ZERO_VELOCITY_CMD
+
+        cos_theta = math.cos(own_pose.theta_rad)
+        sin_theta = math.sin(own_pose.theta_rad)
+        scale = REVERSE_LOOKAHEAD_M / speed_mps
+        world_dx = (cos_theta * cmd.vx_mps - sin_theta * cmd.vy_mps) * scale
+        world_dy = (sin_theta * cmd.vx_mps + cos_theta * cmd.vy_mps) * scale
+        predicted_pose = Pose2D(
+            own_pose.x_m + world_dx,
+            own_pose.y_m + world_dy,
+            own_pose.theta_rad,
+        )
+        if is_rear_inside_camera_view(predicted_pose):
+            return cmd
+
+        center_dx = ARENA_CENTER_X_M - own_pose.x_m
+        center_dy = ARENA_CENTER_Y_M - own_pose.y_m
+        vy_inward = -sin_theta * center_dx + cos_theta * center_dy
+        strafe_sign = 1.0 if vy_inward >= 0.0 else -1.0
+        strafe_cmd = VelocityCmd(
+            vx_mps=0.0,
+            vy_mps=strafe_sign * speed_mps,
+            wz_radps=0.0,
+        )
+        strafe_pose = Pose2D(
+            own_pose.x_m - sin_theta * strafe_sign * REVERSE_LOOKAHEAD_M,
+            own_pose.y_m + cos_theta * strafe_sign * REVERSE_LOOKAHEAD_M,
+            own_pose.theta_rad,
+        )
+        if is_rear_inside_camera_view(strafe_pose):
+            return strafe_cmd
+
+        return ZERO_VELOCITY_CMD
+
+    def _is_peer_zone_active(self, inputs: CycleInputs) -> bool:
+        """Returns True when a fresh peer plan is actively requesting or delivering."""
+        peer_plan = inputs.peer_plan
+        if peer_plan is None:
+            return False
+        age_s = inputs.now_s - peer_plan.received_at_s
+        is_fresh = 0.0 <= age_s <= PEER_PLAN_TIMEOUT_S
+        return is_fresh and peer_plan.state in (
+            PlannerState.REQUEST_ZONE,
+            PlannerState.DELIVER,
+        )
+
     def _handle_traffic_interrupt(
         self,
         own_pose: Pose2D,
@@ -838,6 +904,13 @@ class CollectorStateMachine:
             PlannerState.RECOVER,
         )
         if is_zone_critical:
+            self._traffic_wait_since_s = None
+            if self._state == PlannerState.LEAVE and self._is_peer_zone_active(inputs):
+                if inputs.traffic_evasion_cmd is not None:
+                    self._record_override_path(own_pose, inputs.traffic_evasion_cmd, inputs.dt_s)
+                    return self._make_output(cmd=inputs.traffic_evasion_cmd, now_s=inputs.now_s)
+                return None
+
             if inputs.traffic_must_wait or inputs.traffic_evasion_cmd is not None:
                 if self._centered_delivery is not None:
                     self._centered_delivery.pause(inputs.dt_s)
@@ -848,16 +921,35 @@ class CollectorStateMachine:
                 return self._make_output(cmd=cmd, now_s=inputs.now_s)
             return None
 
-        if inputs.traffic_must_wait:
+        in_wait_cooldown = inputs.now_s < self._traffic_wait_cooldown_until_s
+        if inputs.traffic_must_wait and not in_wait_cooldown:
             if self._state != PlannerState.WAIT:
                 self._resume_state = self._state
                 self._state = PlannerState.WAIT
-            self._controller.reset()
-            self._record_override_path(own_pose, ZERO_VELOCITY_CMD, inputs.dt_s)
-            return self._make_output(
-                cmd=ZERO_VELOCITY_CMD,
-                now_s=inputs.now_s,
-            )
+                self._traffic_wait_since_s = inputs.now_s
+            elif self._traffic_wait_since_s is None:
+                self._traffic_wait_since_s = inputs.now_s
+
+            wait_elapsed_s = inputs.now_s - self._traffic_wait_since_s
+            if wait_elapsed_s >= TRAFFIC_WAIT_CAP_S:
+                self._traffic_wait_since_s = None
+                self._traffic_wait_cooldown_until_s = inputs.now_s + TRAFFIC_WAIT_COOLDOWN_S
+                self._state = self._resume_state
+                self._invalidate_query_authority()
+                _LOGGER.info(
+                    "traffic_wait_cap elapsed_s=%.2f cooldown_until_s=%.2f",
+                    wait_elapsed_s,
+                    self._traffic_wait_cooldown_until_s,
+                )
+            else:
+                self._controller.reset()
+                self._record_override_path(own_pose, ZERO_VELOCITY_CMD, inputs.dt_s)
+                return self._make_output(
+                    cmd=ZERO_VELOCITY_CMD,
+                    now_s=inputs.now_s,
+                )
+        else:
+            self._traffic_wait_since_s = None
 
         if self._state == PlannerState.WAIT:
             self._state = self._resume_state
@@ -1055,6 +1147,21 @@ class CollectorStateMachine:
         """Reports deferred planning lifecycle without implying motion permission."""
         return self._planning_status
 
+    def _refresh_excluded_cubes(self, world_model: WorldModel, now_s: float) -> None:
+        """Clears excluded cubes that shifted significantly so they can be re-evaluated."""
+        for cube_id in list(self._excluded_ids):
+            recorded_xy = self._excluded_cube_positions.get(cube_id)
+            if recorded_xy is None:
+                continue
+            cube = world_model.cube_by_id(cube_id, now_s)
+            if cube is None:
+                continue
+            if math.hypot(cube.x_m - recorded_xy[0], cube.y_m - recorded_xy[1]) >= (
+                EXCLUDED_CUBE_SHIFT_RECHECK_M
+            ):
+                self._excluded_ids.discard(cube_id)
+                self._excluded_cube_positions.pop(cube_id, None)
+
     def _select_mission(
         self,
         own_pose: Pose2D,
@@ -1063,6 +1170,7 @@ class CollectorStateMachine:
         *,
         current_target_id: int | None = None,
     ) -> MissionDecision:
+        self._refresh_excluded_cubes(world_model, inputs.now_s)
         cubes = world_model.all_cubes(inputs.now_s)
         if self._planning_gateway is None:
             return select_target_cube(
@@ -1543,6 +1651,10 @@ class CollectorStateMachine:
     ) -> CycleOutput:
         """Drives to the safe left parking corner and wakes if a new own cube appears."""
         decision = self._select_mission(own_pose, world_model, inputs)
+        if decision.should_park and self._excluded_ids:
+            self._excluded_ids.clear()
+            self._excluded_cube_positions.clear()
+            decision = self._select_mission(own_pose, world_model, inputs)
         if not decision.should_park and decision.target_cube is not None:
             self._state = PlannerState.IDLE
             return self._step_idle(
@@ -1983,13 +2095,31 @@ class CollectorStateMachine:
             self.reset_motion()
         return self._make_output(cmd=result.cmd, now_s=inputs.now_s)
 
+    def _slot_heading_error_rad(
+        self,
+        own_pose: Pose2D,
+        cube: CubeObservation,
+        *,
+        inputs: CycleInputs,
+    ) -> tuple[Point2D, float, float]:
+        """Returns (slot_xy, slot_heading_rad, wrapped_heading_error_rad)."""
+        slot_xy = self._resolve_delivery_slot(inputs)
+        slot_heading = wrap_angle(
+            math.atan2(
+                slot_xy[1] - cube.y_m,
+                slot_xy[0] - cube.x_m,
+            )
+        )
+        heading_err_rad = wrap_angle(slot_heading - own_pose.theta_rad)
+        return slot_xy, slot_heading, heading_err_rad
+
     def _step_request_zone(
         self,
         own_pose: Pose2D,
         world_model: WorldModel,
         inputs: CycleInputs,
     ) -> CycleOutput:
-        """Waits cleanly at the pre-zone line until Perry grants the delivery lease."""
+        """Aligns with the delivery slot, then waits cleanly until Perry grants the lease."""
         cube = self._current_cube(
             world_model,
             inputs.now_s,
@@ -2011,6 +2141,59 @@ class CollectorStateMachine:
                 world_model,
                 inputs,
             )
+
+        slot_xy, _, heading_err_rad = self._slot_heading_error_rad(
+            own_pose,
+            cube,
+            inputs=inputs,
+        )
+        if abs(heading_err_rad) > self._config.deliver_realign_rad:
+            in_scoop = is_cube_in_scoop(
+                own_pose,
+                cube,
+                config=self._config,
+                max_lateral_m=self._config.deliver_scoop_max_lateral_m,
+            )
+            if in_scoop:
+                self._scoop_lost_since_s = None
+                backoff_cmd = self._safe_reverse_cmd(
+                    own_pose,
+                    VelocityCmd(
+                        vx_mps=-self._config.leave_speed_mps,
+                        vy_mps=0.0,
+                        wz_radps=0.0,
+                    ),
+                )
+                return self._make_output(
+                    cmd=backoff_cmd,
+                    now_s=inputs.now_s,
+                    want_zone=False,
+                )
+
+            approach_pose = compute_approach_pose(
+                (cube.x_m, cube.y_m),
+                slot_xy,
+                offset_m=self._config.navigation.approach_offset_m,
+            )
+            try:
+                cmd = self._drive_transit(
+                    own_pose,
+                    approach_pose,
+                    world_model=world_model,
+                    inputs=inputs,
+                )
+            except _PlanningDeferredError as pending:
+                raise _PlanningDeferredError(
+                    want_zone=False,
+                    target_pose=pending.target_pose,
+                ) from pending
+            return self._make_output(
+                cmd=cmd,
+                now_s=inputs.now_s,
+                want_zone=False,
+            )
+
+        self._scoop_lost_since_s = None
 
         peer_plan = inputs.peer_plan
         should_clear_staging = (
@@ -2050,7 +2233,12 @@ class CollectorStateMachine:
         inputs: CycleInputs,
     ) -> None:
         """Enters DELIVER, scheduling cube-free realignment if misaligned with slot."""
-        slot_x, slot_y = self._resolve_delivery_slot(inputs)
+        slot_xy, _, raw_err_rad = self._slot_heading_error_rad(
+            own_pose,
+            cube,
+            inputs=inputs,
+        )
+        slot_x, slot_y = slot_xy
         self._centered_delivery = CenteredDelivery(
             own_pose,
             cube,
@@ -2059,13 +2247,7 @@ class CollectorStateMachine:
             delivery_y_m=slot_y,
             delivery_x_m=slot_x,
         )
-        slot_heading = wrap_angle(
-            math.atan2(
-                slot_y - cube.y_m,
-                slot_x - cube.x_m,
-            )
-        )
-        heading_err_rad = abs(wrap_angle(slot_heading - own_pose.theta_rad))
+        heading_err_rad = abs(raw_err_rad)
         self._scoop_lost_since_s = None
         self._controller.reset()
         self._last_cmd = ZERO_VELOCITY_CMD
@@ -2351,6 +2533,31 @@ class CollectorStateMachine:
         )
         if is_physically_clear:
             delivered_color = self._config.mission.target_color if self._delivered_ok else None
+            peer_pose = world_model.peer_pose(inputs.now_s)
+            peer_near = (
+                peer_pose is not None
+                and math.hypot(peer_pose.x_m - own_pose.x_m, peer_pose.y_m - own_pose.y_m)
+                <= PEER_COLLISION_ALERT_M
+            )
+            if self._is_peer_zone_active(inputs) and peer_near:
+                park_pose = self._courtesy_park_pose(own_pose, world_model, inputs)
+                if not is_at_pose(own_pose, park_pose, self._config.controller):
+                    release_now = self._zone_ownership_observed
+                    if release_now:
+                        self._delivered_ok = False
+                    cmd = self._drive_transit(
+                        own_pose,
+                        park_pose,
+                        world_model=world_model,
+                        inputs=inputs,
+                    )
+                    return self._make_output(
+                        cmd=cmd,
+                        now_s=inputs.now_s,
+                        release_zone=release_now,
+                        delivered_color=delivered_color if release_now else None,
+                    )
+
             self._target_cube_id = None
             self._last_cube_xy = None
             self._push_plan = None
@@ -2410,6 +2617,14 @@ class CollectorStateMachine:
             if self._recover_retries > self._config.max_recover_retries:
                 if self._target_cube_id is not None:
                     self._excluded_ids.add(self._target_cube_id)
+                    excluded_cube = world_model.cube_by_id(self._target_cube_id, inputs.now_s)
+                    if excluded_cube is not None:
+                        self._excluded_cube_positions[self._target_cube_id] = (
+                            excluded_cube.x_m,
+                            excluded_cube.y_m,
+                        )
+                    elif self._last_cube_xy is not None:
+                        self._excluded_cube_positions[self._target_cube_id] = self._last_cube_xy
                 return self._reset_to_idle(inputs.now_s)
 
             self._state = PlannerState.GO_TO_APPROACH
@@ -2418,10 +2633,13 @@ class CollectorStateMachine:
                 now_s=inputs.now_s,
             )
 
-        reverse_cmd = VelocityCmd(
-            vx_mps=-self._config.leave_speed_mps,
-            vy_mps=0.0,
-            wz_radps=0.0,
+        reverse_cmd = self._safe_reverse_cmd(
+            own_pose,
+            VelocityCmd(
+                vx_mps=-self._config.leave_speed_mps,
+                vy_mps=0.0,
+                wz_radps=0.0,
+            ),
         )
         # Publish only the current recovery leg; retain the accepted mission route separately.
         self._record_override_path(own_pose, reverse_cmd, inputs.dt_s)
@@ -2460,6 +2678,7 @@ class CollectorStateMachine:
         now_s: float,
     ) -> CycleOutput:
         """Starts a recovery backup after a cube slips off the scoop."""
+        release_held_zone = self._zone_ownership_observed
         self._controller.reset()
         self._deliver_phase = DeliverPhase.STRAIGHT_PUSH
         self._deliver_backoff_start = None
@@ -2470,10 +2689,12 @@ class CollectorStateMachine:
         return self._make_output(
             cmd=ZERO_VELOCITY_CMD,
             now_s=now_s,
+            release_zone=release_held_zone,
         )
 
     def _reset_to_idle(self, now_s: float) -> CycleOutput:
         """Clears ordinary mission intent without clearing any safety execution latch."""
+        release_held_zone = self._zone_ownership_observed
         self._invalidate_query_authority()
         self._target_cube_id = None
         self._last_cube_xy = None
@@ -2491,6 +2712,7 @@ class CollectorStateMachine:
         return self._make_output(
             cmd=ZERO_VELOCITY_CMD,
             now_s=now_s,
+            release_zone=release_held_zone,
         )
 
     def _current_cube(

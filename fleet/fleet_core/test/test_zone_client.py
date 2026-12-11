@@ -111,3 +111,17 @@ def test_should_reject_slot_whose_entry_lane_contains_delivered_cube() -> None:
     slot = select_free_delivery_slot((occupied_entry,))
     assert slot is not None
     assert abs(slot[1] - occupied_entry.y_m) >= CUBE_SIZE_M + SLOT_MIN_SEPARATION_M
+
+
+def test_should_throttle_denied_zone_request_for_1s() -> None:
+    client = ZoneClient(RobotName.PHINEAS.value, renew_period_s=20.0)
+    client.update(want=True)
+
+    first_req = client.should_request(now_s=10.0)
+    client.note_requested(now_s=10.0)
+    denied_after_half_sec = client.should_request(now_s=10.5)
+    allowed_after_one_sec = client.should_request(now_s=11.0)
+
+    assert first_req is True
+    assert denied_after_half_sec is False
+    assert allowed_after_one_sec is True

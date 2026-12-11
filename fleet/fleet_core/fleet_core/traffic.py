@@ -291,6 +291,14 @@ class TrafficCoordinator:
             peer_plan,
             now_s,
         )
+        if peer_state == PlannerState.STOPPED:
+            self.reset()
+            return TrafficDecision(
+                situation=TrafficSituation.CLEAR,
+                action=TrafficAction.HOLD_COURSE,
+                must_wait=False,
+                evasion_cmd=None,
+            )
         situation = classify_encounter(
             own_pose,
             peer_pose,

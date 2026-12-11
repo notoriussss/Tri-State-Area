@@ -4,6 +4,7 @@ import math
 
 from fleet_core.constants import (
     CUBE_SIZE_M,
+    DEFAULT_PARK_UPPER_XY,
     DEFAULT_POS_DEADBAND_M,
     ROBOT_CHASSIS_LENGTH_M,
     ROBOT_CHASSIS_WIDTH_M,
@@ -113,13 +114,18 @@ def test_should_not_revoke_mission_when_cleared_peer_briefly_advertises_wait() -
             (CubeObservation(1, CubeColor.YELLOW, 0.52, 0.22, 1.0),),
             (
                 RobotObservation(RobotName.FERB.value, 0.22, 0.2, 0.0, 1.0),
-                RobotObservation(RobotName.PHINEAS.value, 0.18, 0.52, 0.0, 1.0),
+                RobotObservation(RobotName.PHINEAS.value, *DEFAULT_PARK_UPPER_XY, 0.0, 1.0),
             ),
         )
     )
     fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
     peer = PlanSnapshot(
-        RobotName.PHINEAS.value, PlannerState.WAIT, 0, Pose2D(0.18, 0.52, 0.0), ((0.18, 0.52),), 1.0
+        RobotName.PHINEAS.value,
+        PlannerState.WAIT,
+        0,
+        Pose2D(*DEFAULT_PARK_UPPER_XY, 0.0),
+        (DEFAULT_PARK_UPPER_XY,),
+        1.0,
     )
     output = fsm.step(world, CycleInputs(1.0, 0.05, False, peer_plan=peer))
     assert output.state == PlannerState.GO_TO_APPROACH

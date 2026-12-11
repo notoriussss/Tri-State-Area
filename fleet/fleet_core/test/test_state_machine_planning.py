@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 import pytest
-from fleet_core.constants import CubeColor, PlannerState, PushMode
+from fleet_core.constants import CubeColor, DEFAULT_PARK_UPPER_XY, PlannerState, PushMode
 from fleet_core.navigation import NavigationConfig, PushPlan
 from fleet_core.planner_broker import (
     CooperativeHoldQuery,
@@ -564,7 +564,7 @@ def test_should_retry_expired_second_query_even_after_first_query_cache_hit() ->
     [
         ((0.8754937359543981, 0.35976576681158295), False),
         ((0.5484173494498695, 0.34440132268177515), False),
-        ((0.18, 0.52), True),
+        (DEFAULT_PARK_UPPER_XY, True),
         ((0.13550101625596433, 0.5644989837440356), True),
         ((0.13550101625596433, 0.13550101625596433), True),
     ],
