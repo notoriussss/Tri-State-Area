@@ -104,3 +104,10 @@ def test_should_return_none_when_all_delivery_slots_are_occupied() -> None:
 
     assert slot is None
     assert pytest.approx(ZONE_MAX_X_M) == 1.28
+
+
+def test_should_reject_slot_whose_entry_lane_contains_delivered_cube() -> None:
+    occupied_entry = CubeObservation(1, CubeColor.BLUE, 1.165, 0.355, 1.0)
+    slot = select_free_delivery_slot((occupied_entry,))
+    assert slot is not None
+    assert abs(slot[1] - occupied_entry.y_m) >= CUBE_SIZE_M + SLOT_MIN_SEPARATION_M

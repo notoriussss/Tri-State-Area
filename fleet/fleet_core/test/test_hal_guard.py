@@ -113,3 +113,16 @@ def test_should_close_both_backends_when_guard_closes() -> None:
 
     assert motors.closed is True
     assert sensor.closed is True
+
+
+def test_should_zero_at_exact_watchdog_deadline_before_reading_sensor() -> None:
+    guard, motors, sensor = _build_guard()
+    guard.drive(VelocityCmd(vx_mps=0.12, vy_mps=0.0, wz_radps=0.0), now_s=0.0)
+
+    def forbidden_read():
+        raise AssertionError("Expired watchdog must not wait for sensor I/O")
+
+    sensor.is_black = forbidden_read
+    status = guard.tick(now_s=HAL_WATCHDOG_TIMEOUT_S)
+    assert status.mode == RobotMode.STOPPED_WATCHDOG
+    assert all(duty == 0.0 for duty in motors.duties.values())

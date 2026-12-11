@@ -16,6 +16,7 @@ from fleet_core.constants import (
     PEER_PLAN_TIMEOUT_S,
     PRE_ZONE_X_M,
     ZONE_GREEN_LINE_X_M,
+    ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
     CubeColor,
@@ -28,6 +29,7 @@ from fleet_core.navigation import (
     PushPlan,
     distance_point_to_segment,
     plan_push,
+    plan_transit_waypoints,
 )
 from fleet_core.types import (
     CubeObservation,
@@ -102,6 +104,39 @@ class MissionDecision:
     should_park: bool
 
 
+class PushPlanCache:
+    """Caches only exact immutable geometry within one mission planner instance."""
+
+    def __init__(self) -> None:
+        """Starts without a scene or reusable plan."""
+        self._scene: tuple[object, ...] = ()
+        self._plans: dict[int, PushPlan] = {}
+
+    def prepare(self, cubes: tuple[CubeObservation, ...], config: MissionConfig) -> None:
+        """Invalidates every entry when geometry, identities, or planning config changes."""
+        scene = (cubes, config.navigation, config.pre_zone_goal_xy)
+        if scene != self._scene:
+            self._scene = scene
+            self._plans.clear()
+
+    def plan_for(
+        self,
+        cube: CubeObservation,
+        *,
+        obstacles: tuple[Point2D, ...],
+        config: MissionConfig,
+    ) -> PushPlan:
+        """Returns an exact-scene push plan, never caching transit or peer intent."""
+        if cube.cube_id not in self._plans:
+            self._plans[cube.cube_id] = plan_push(
+                (cube.x_m, cube.y_m),
+                config.pre_zone_goal_xy,
+                obstacles,
+                config=config.navigation,
+            )
+        return self._plans[cube.cube_id]
+
+
 def is_cube_in_delivery_zone(cube: CubeObservation) -> bool:
     """Returns True when a cube is already past the green line inside the delivery zone.
 
@@ -111,7 +146,7 @@ def is_cube_in_delivery_zone(cube: CubeObservation) -> bool:
     Returns:
         True if the cube center lies within the delivery zone opening.
     """
-    is_past_green = cube.x_m >= ZONE_GREEN_LINE_X_M
+    is_past_green = ZONE_GREEN_LINE_X_M <= cube.x_m <= ZONE_MAX_X_M
     is_within_y = ZONE_MIN_Y_M <= cube.y_m <= ZONE_MAX_Y_M
     return is_past_green and is_within_y
 
@@ -171,11 +206,13 @@ def select_target_cube(
     current_target_id: int | None = None,
     peer_plan: PlanSnapshot | None = None,
     excluded_ids: frozenset[int] = frozenset(),
+    push_plan_cache: PushPlanCache | None = None,
 ) -> MissionDecision:
     """Selects the lowest-cost reachable cube of own color with sticky hysteresis.
 
     Implements:
-        Cost = d(robot, A) + d(C, G) + Pen_cross + Pen_border + Pen_red - bonus_sticky
+        Cost = transit_length + push_length + cross_penalty + border_penalty
+               + red_penalty - sticky_bonus
 
     When no reachable cubes of own color remain outside the delivery zone,
     signals should_park=True so the robot moves to a safe left corner.
@@ -188,15 +225,13 @@ def select_target_cube(
         current_target_id: Cube ID currently pursued (receives hysteresis bonus).
         peer_plan: Latest peer plan snapshot for crossing penalty, or None.
         excluded_ids: Cube IDs temporarily skipped after failed recoveries.
+        push_plan_cache: Optional instance-local exact-scene geometry cache.
 
     Returns:
         MissionDecision with chosen cube and push plan, or should_park=True.
     """
-    red_positions = tuple(
-        (cube.x_m, cube.y_m)
-        for cube in cubes
-        if cube.color == CubeColor.RED
-    )
+    cache = push_plan_cache if push_plan_cache is not None else PushPlanCache()
+    cache.prepare(cubes, config)
     candidates = tuple(
         cube
         for cube in cubes
@@ -210,13 +245,20 @@ def select_target_cube(
     best_cost = math.inf
 
     for cube in candidates:
-        plan = plan_push(
-            (cube.x_m, cube.y_m),
-            config.pre_zone_goal_xy,
-            red_positions,
+        obstacle_positions = tuple(
+            (other.x_m, other.y_m) for other in cubes if other.cube_id != cube.cube_id
+        )
+        plan = cache.plan_for(cube, obstacles=obstacle_positions, config=config)
+        if plan.mode == PushMode.UNREACHABLE or plan.approach_pose is None:
+            continue
+
+        transit = plan_transit_waypoints(
+            (own_pose.x_m, own_pose.y_m),
+            (plan.approach_pose.x_m, plan.approach_pose.y_m),
+            tuple((x, y, config.navigation.red_transit_radius_m) for x, y in obstacle_positions),
             config=config.navigation,
         )
-        if plan.mode == PushMode.UNREACHABLE or plan.approach_pose is None:
+        if not transit:
             continue
 
         cost = _score_candidate(
@@ -227,6 +269,7 @@ def select_target_cube(
             config=config,
             current_target_id=current_target_id,
             peer_plan=peer_plan,
+            transit=transit,
         )
         if cost < best_cost:
             best_cost = cost
@@ -258,6 +301,7 @@ def _score_candidate(
     config: MissionConfig,
     current_target_id: int | None,
     peer_plan: PlanSnapshot | None,
+    transit: tuple[Point2D, ...] | None = None,
 ) -> float:
     """Computes total mission cost in meters for one reachable candidate cube."""
     assert plan.approach_pose is not None
@@ -269,19 +313,11 @@ def _score_candidate(
         cube.x_m,
         cube.y_m,
     )
-    dist_to_approach = math.hypot(
-        approach_xy[0] - own_pose.x_m,
-        approach_xy[1] - own_pose.y_m,
-    )
-    dist_push = math.hypot(
-        config.pre_zone_goal_xy[0] - cube_xy[0],
-        config.pre_zone_goal_xy[1] - cube_xy[1],
-    )
-    own_path = (
-        (own_pose.x_m, own_pose.y_m),
-        approach_xy,
-        *plan.waypoints,
-    )
+    transit_path = ((own_pose.x_m, own_pose.y_m), *(transit or (approach_xy,)))
+    push_path = (cube_xy, *plan.waypoints)
+    dist_to_approach = _path_length(transit_path)
+    dist_push = _path_length(push_path)
+    own_path = (*transit_path, *plan.waypoints)
     cross_pen = estimate_peer_cross_penalty(
         own_path,
         peer_plan,
@@ -293,6 +329,11 @@ def _score_candidate(
     sticky_bonus = config.hysteresis_bonus_m if cube.cube_id == current_target_id else 0.0
 
     return dist_to_approach + dist_push + cross_pen + border_pen + red_pen - sticky_bonus
+
+
+def _path_length(path: tuple[Point2D, ...]) -> float:
+    """Returns the full polyline length in meters."""
+    return sum(math.dist(start, end) for start, end in zip(path, path[1:], strict=False))
 
 
 def _segments_close_or_crossing(

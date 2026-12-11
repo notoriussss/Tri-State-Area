@@ -73,6 +73,15 @@ class WorldModel:
         self._world: WorldSnapshot | None = None
         self._sensors: VirtualSensorsSnapshot | None = None
 
+    @property
+    def config(self) -> WorldModelConfig:
+        """Returns the immutable identity and observation filtering configuration."""
+        return self._config
+
+    def fresh_snapshot(self, now_s: float) -> WorldSnapshot | None:
+        """Returns the original immutable locally received snapshot only while fresh."""
+        return self._world if self.is_world_fresh(now_s) else None
+
     def update_world(self, snapshot: WorldSnapshot) -> None:
         """Stores the latest WorldSnapshot tagged with local reception time."""
         self._world = snapshot
@@ -117,10 +126,7 @@ class WorldModel:
             return None
 
         for robot in self._world.robots:
-            is_valid_match = (
-                robot.name == name
-                and robot.confidence >= self._config.min_confidence
-            )
+            is_valid_match = robot.name == name and robot.confidence >= self._config.min_confidence
             if is_valid_match:
                 return robot
 
@@ -192,9 +198,7 @@ class WorldModel:
             return ()
 
         return tuple(
-            cube
-            for cube in self._world.cubes
-            if cube.confidence >= self._config.min_confidence
+            cube for cube in self._world.cubes if cube.confidence >= self._config.min_confidence
         )
 
     def cube_by_id(
@@ -215,9 +219,12 @@ class WorldModel:
         Uses overhead virtual sensors when fresh and valid, otherwise falls back
         to Euclidean distance computed directly from WorldState poses.
         """
-        if self.is_sensors_fresh(now_s) and self._sensors is not None:
-            if self._sensors.robot_distance_m >= 0.0:
-                return self._sensors.robot_distance_m
+        if (
+            self.is_sensors_fresh(now_s)
+            and self._sensors is not None
+            and self._sensors.robot_distance_m >= 0.0
+        ):
+            return self._sensors.robot_distance_m
 
         own = self.own_pose(now_s)
         peer = self.peer_pose(now_s)

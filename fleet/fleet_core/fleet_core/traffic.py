@@ -9,6 +9,7 @@ from fleet_core.constants import (
     DEFAULT_DEADLOCK_REVERSE_SPEED_MPS,
     DEFAULT_SIDESTEP_DISTANCE_M,
     DEFAULT_SIDESTEP_SPEED_MPS,
+    NOMINAL_RED_CHASSIS_CLEARANCE_M,
     PEER_COLLISION_ALERT_M,
     PEER_PLAN_TIMEOUT_S,
     RED_TRANSIT_RADIUS_M,
@@ -31,11 +32,16 @@ from fleet_core.navigation import (
     is_corridor_clear,
     is_inside_virtual_margin,
 )
+from fleet_core.peer_intent import HOLD_PEER_CLEARANCE_M, advertises_empty_hold
 from fleet_core.types import (
     PlanSnapshot,
     Pose2D,
     VelocityCmd,
 )
+
+RADIAL_RETREAT_DISTANCE_SCALES = (1.0, 0.5)
+TANGENTIAL_RETREAT_SIDES = (1, -1)
+TANGENTIAL_OUTWARD_ANGLE_RAD = math.pi / 8.0
 
 RESTRICTED_STATES: frozenset[PlannerState] = frozenset(
     (
@@ -61,6 +67,17 @@ class TrafficConfig:
     deadlock_reverse_distance_m: float = DEFAULT_DEADLOCK_REVERSE_DISTANCE_M
     deadlock_reverse_speed_mps: float = DEFAULT_DEADLOCK_REVERSE_SPEED_MPS
     peer_plan_timeout_s: float = PEER_PLAN_TIMEOUT_S
+
+    def __post_init__(self) -> None:
+        """Retains at least the nominal chassis/cube clearance during escape planning."""
+        object.__setattr__(
+            self,
+            "red_clearance_m",
+            max(
+                self.red_clearance_m,
+                NOMINAL_RED_CHASSIS_CLEARANCE_M,
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -139,8 +156,7 @@ def classify_encounter(
     opposite_diff = abs(wrap_angle(peer_pose.theta_rad - own_pose.theta_rad - math.pi))
 
     is_head_on = (
-        abs_bearing <= TRAFFIC_HEAD_ON_CONE_RAD
-        and opposite_diff <= TRAFFIC_HEAD_ON_HEADING_TOL_RAD
+        abs_bearing <= TRAFFIC_HEAD_ON_CONE_RAD and opposite_diff <= TRAFFIC_HEAD_ON_HEADING_TOL_RAD
     )
     if is_head_on:
         return TrafficSituation.HEAD_ON
@@ -152,10 +168,7 @@ def classify_encounter(
     if is_overtaking:
         return TrafficSituation.OVERTAKING
 
-    if bearing < 0.0:
-        return TrafficSituation.SEE_RED
-
-    return TrafficSituation.SEE_GREEN
+    return TrafficSituation.SEE_RED if bearing < 0.0 else TrafficSituation.SEE_GREEN
 
 
 def is_step_safe(
@@ -210,10 +223,14 @@ class TrafficCoordinator:
         """Initializes traffic coordinator with no active deadlock timer."""
         self._config = config
         self._blocked_since_s: float | None = None
+        self._priority_escape_active = False
+        self._tangent_side: int | None = None
 
     def reset(self) -> None:
         """Clears any active deadlock timer."""
         self._blocked_since_s = None
+        self._priority_escape_active = False
+        self._tangent_side: int | None = None
 
     def evaluate(
         self,
@@ -251,7 +268,12 @@ class TrafficCoordinator:
                 evasion_cmd=None,
             )
 
-        if not self._is_conflict_active(
+        peer_holds_clear = (
+            advertises_empty_hold(peer_pose, peer_plan, now_s, own_name=self._config.robot_name)
+            and math.hypot(own_pose.x_m - peer_pose.x_m, own_pose.y_m - peer_pose.y_m)
+            > HOLD_PEER_CLEARANCE_M
+        )
+        if peer_holds_clear or not self._is_conflict_active(
             own_pose,
             peer_pose,
             own_cmd=own_cmd,
@@ -276,6 +298,21 @@ class TrafficCoordinator:
             peer_state=peer_state,
         )
         if situation in (TrafficSituation.HOLD_PRIORITY, TrafficSituation.SEE_GREEN):
+            separation_m = math.hypot(
+                peer_pose.x_m - own_pose.x_m,
+                peer_pose.y_m - own_pose.y_m,
+            )
+            is_urgent = separation_m < self._config.alert_distance_m * TRAFFIC_URGENT_CLEAR_RATIO
+            if is_urgent or self._priority_escape_active or self._tangent_side is not None:
+                decision = self._resolve_evasion(
+                    own_pose,
+                    peer_pose,
+                    situation,
+                    red_positions=red_positions,
+                    now_s=now_s,
+                )
+                self._priority_escape_active = True
+                return decision
             self.reset()
             return TrafficDecision(
                 situation=situation,
@@ -350,6 +387,11 @@ class TrafficCoordinator:
         now_s: float,
     ) -> TrafficDecision:
         """Resolves evasion: starboard sidestep when safe & moving away, else WAIT/reverse."""
+        if self._tangent_side is not None:
+            retreat = self._bounded_retreat_decision(
+                own_pose, peer_pose, situation, red_positions=red_positions
+            )
+            return retreat or TrafficDecision(situation, TrafficAction.WAIT, True, None)
         starboard_offset = (
             0.0,
             -self._config.sidestep_distance_m,
@@ -435,7 +477,7 @@ class TrafficCoordinator:
                 -self._config.deadlock_reverse_distance_m,
                 0.0,
             )
-            if is_step_safe(
+            if _step_increases_peer_distance(own_pose, peer_pose, reverse_offset) and is_step_safe(
                 own_pose,
                 reverse_offset,
                 red_positions,
@@ -453,12 +495,113 @@ class TrafficCoordinator:
                     ),
                 )
 
+        if blocked_duration_s >= effective_timeout_s:
+            retreat = self._bounded_retreat_decision(
+                own_pose, peer_pose, situation, red_positions=red_positions
+            )
+            if retreat is not None:
+                return retreat
+
         return TrafficDecision(
             situation=situation,
             action=TrafficAction.WAIT,
             must_wait=True,
             evasion_cmd=None,
         )
+
+    def _bounded_retreat_decision(
+        self,
+        own_pose: Pose2D,
+        peer_pose: Pose2D,
+        situation: TrafficSituation,
+        *,
+        red_positions: tuple[Point2D, ...],
+    ) -> TrafficDecision | None:
+        """Prefers an outward retreat, then a deterministic latched peer tangent."""
+        radial = self._radial_retreat_cmd(own_pose, peer_pose, red_positions=red_positions)
+        if radial is not None:
+            return TrafficDecision(situation, TrafficAction.RADIAL_RETREAT, False, radial)
+        tangent = self._tangential_retreat_cmd(own_pose, peer_pose, red_positions=red_positions)
+        if tangent is not None:
+            return TrafficDecision(situation, TrafficAction.TANGENTIAL_RETREAT, False, tangent)
+        return None
+
+    def _radial_retreat_cmd(
+        self, own_pose: Pose2D, peer_pose: Pose2D, *, red_positions: tuple[Point2D, ...]
+    ) -> VelocityCmd | None:
+        """Tests full then half retreat without shortening the validated motion horizon."""
+        separation = math.hypot(own_pose.x_m - peer_pose.x_m, own_pose.y_m - peer_pose.y_m)
+        speed = self._config.deadlock_reverse_speed_mps
+        if separation <= 0.0 or speed <= 0.0:
+            return None
+        away_x = (own_pose.x_m - peer_pose.x_m) / separation
+        away_y = (own_pose.y_m - peer_pose.y_m) / separation
+        cosine, sine = math.cos(own_pose.theta_rad), math.sin(own_pose.theta_rad)
+        body_x = cosine * away_x + sine * away_y
+        body_y = -sine * away_x + cosine * away_y
+        return self._retreat_in_direction(
+            own_pose, peer_pose, body_direction=(body_x, body_y), red_positions=red_positions
+        )
+
+    def _tangential_retreat_cmd(
+        self, own_pose: Pose2D, peer_pose: Pose2D, *, red_positions: tuple[Point2D, ...]
+    ) -> VelocityCmd | None:
+        """Keeps an orbit side with positive radial velocity, not Euler-only separation."""
+        separation = math.hypot(own_pose.x_m - peer_pose.x_m, own_pose.y_m - peer_pose.y_m)
+        if separation <= 0.0:
+            return None
+        cosine, sine = math.cos(own_pose.theta_rad), math.sin(own_pose.theta_rad)
+        away_x = (own_pose.x_m - peer_pose.x_m) / separation
+        away_y = (own_pose.y_m - peer_pose.y_m) / separation
+        body_x = cosine * away_x + sine * away_y
+        body_y = -sine * away_x + cosine * away_y
+        sides = TANGENTIAL_RETREAT_SIDES if self._tangent_side is None else (self._tangent_side,)
+        radial_weight = math.sin(TANGENTIAL_OUTWARD_ANGLE_RAD)
+        tangent_weight = math.cos(TANGENTIAL_OUTWARD_ANGLE_RAD)
+        for side in sides:
+            direction = (
+                radial_weight * body_x - tangent_weight * side * body_y,
+                radial_weight * body_y + tangent_weight * side * body_x,
+            )
+            command = self._retreat_in_direction(
+                own_pose,
+                peer_pose,
+                body_direction=direction,
+                red_positions=red_positions,
+            )
+            if command is not None:
+                self._tangent_side = side
+                return command
+        return None
+
+    def _retreat_in_direction(
+        self,
+        own_pose: Pose2D,
+        peer_pose: Pose2D,
+        *,
+        body_direction: Point2D,
+        red_positions: tuple[Point2D, ...],
+    ) -> VelocityCmd | None:
+        """Validates the entire full/half segment without shortening the motion horizon."""
+        body_x, body_y = body_direction
+        speed = self._config.deadlock_reverse_speed_mps
+        if speed <= 0.0:
+            return None
+        minimum_distance = speed * self._config.projection_horizon_s
+        for scale in RADIAL_RETREAT_DISTANCE_SCALES:
+            distance = self._config.deadlock_reverse_distance_m * scale
+            if distance < minimum_distance:
+                continue
+            retreat = (body_x * distance, body_y * distance)
+            if _step_increases_peer_distance(own_pose, peer_pose, retreat) and is_step_safe(
+                own_pose,
+                retreat,
+                red_positions,
+                border_margin_m=self._config.border_margin_m,
+                red_clearance_m=self._config.red_clearance_m,
+            ):
+                return VelocityCmd(body_x * speed, body_y * speed, 0.0)
+        return None
 
 
 def _step_increases_peer_distance(
@@ -480,4 +623,7 @@ def _step_increases_peer_distance(
         peer_pose.x_m - target_x,
         peer_pose.y_m - target_y,
     )
-    return dist_after > dist_now
+    initial_separation_dot = (own_pose.x_m - peer_pose.x_m) * (target_x - own_pose.x_m) + (
+        own_pose.y_m - peer_pose.y_m
+    ) * (target_y - own_pose.y_m)
+    return initial_separation_dot >= 0.0 and dist_after > dist_now

@@ -1,7 +1,7 @@
 """Pure 2D holonomic arena physics, virtual sensors, and mock Perry zone arbiter."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from fleet_core.constants import (
     ARENA_HEIGHT_M,
@@ -28,13 +28,21 @@ from fleet_core.types import (
     WorldSnapshot,
 )
 
+from sim_core.contact_model import (
+    DEFAULT_BUMPER_RADIUS_M,
+    DEFAULT_SCOOP_CONTACT_DIST_M,
+    DEFAULT_SCOOP_HALF_WIDTH_M,
+    DEFAULT_SCOOP_HOLD_AHEAD_M,
+    ContactModel,
+    ContactModelViolation,
+    ContactResolver,
+    CubeMotion,
+)
+
 DEFAULT_LEASE_DURATION_S: float = 60.0
 DEFAULT_LINE_SENSOR_AHEAD_M: float = 0.08
-DEFAULT_SCOOP_CONTACT_DIST_M: float = 0.10
-DEFAULT_SCOOP_HALF_WIDTH_M: float = 0.07
-DEFAULT_SCOOP_HOLD_AHEAD_M: float = 0.11
-DEFAULT_BUMPER_RADIUS_M: float = 0.095
 SIM_CONFIDENCE: float = 1.0
+MIN_ROBOTS_FOR_DISTANCE: int = 2
 
 
 @dataclass
@@ -56,10 +64,7 @@ class MockPerryArbiter:
         self._holder: str = ""
         self._expires_at_s: float = 0.0
         self.gate_closed: bool = False
-        self.delivered_counts: dict[str, int] = {
-            color.value: 0
-            for color in CubeColor
-        }
+        self.delivered_counts: dict[str, int] = {color.value: 0 for color in CubeColor}
         self.delivered_total: int = 0
 
     def occupant(self, now_s: float) -> str:
@@ -113,12 +118,19 @@ class ArenaSimulator:
         self,
         robots: dict[str, Pose2D],
         cubes: list[SimCube],
+        *,
+        contact_model: ContactModel = ContactModel.BASELINE,
     ) -> None:
         """Initializes arena entities and collision telemetry."""
         self.robots: dict[str, Pose2D] = dict(robots)
-        self.cubes: list[SimCube] = list(cubes)
+        self.cubes: list[SimCube] = [replace(cube) for cube in cubes]
+        self.contact_model = ContactModel(contact_model)
+        self._contact_resolver = ContactResolver(self.contact_model)
+        self.cube_motion_events: list[CubeMotion] = []
+        self.contact_model_violations: list[ContactModelViolation] = []
         self._prev_in_zone: set[str] = set()
         self.min_robot_distance_m: float = math.inf
+        self._update_min_robot_distance(dict(self.robots))
 
     def step(
         self,
@@ -126,6 +138,9 @@ class ArenaSimulator:
         dt_s: float,
     ) -> None:
         """Integrates robot poses and cube push contacts forward by dt_s seconds."""
+        self.cube_motion_events = []
+        self.contact_model_violations = []
+        previous_poses = dict(self.robots)
         for name, cmd in commands.items():
             if name not in self.robots:
                 continue
@@ -141,13 +156,37 @@ class ArenaSimulator:
                 theta_rad=wrap_angle(pose.theta_rad + cmd.wz_radps * dt_s),
             )
             self.robots[name] = new_pose
-            self._resolve_cube_pushes(
-                new_pose,
-                dx_world,
-                dy_world,
-            )
+            previous_cubes = {cube.cube_id: (cube.x_m, cube.y_m) for cube in self.cubes}
+            if self.contact_model == ContactModel.BASELINE:
+                self._resolve_cube_pushes(new_pose, dx_world, dy_world)
+            else:
+                self._contact_resolver.resolve(
+                    name, new_pose, cmd, cubes=self.cubes, previous_pose=pose
+                )
+                self.contact_model_violations.extend(self._contact_resolver.pop_violations())
+            self._record_cube_motion(name, previous_cubes)
 
-        self._update_min_robot_distance()
+        self._update_min_robot_distance(previous_poses)
+
+    @property
+    def held_cube_ids(self) -> dict[str, int]:
+        """Returns retained-cube ownership for the selected contact hypothesis."""
+        return self._contact_resolver.held_cube_ids
+
+    def release_cube(self, robot_name: str) -> None:
+        """Explicitly releases a retained cube without moving it."""
+        self._contact_resolver.release(robot_name)
+
+    def _record_cube_motion(
+        self, robot_name: str, previous_cubes: dict[int, tuple[float, float]]
+    ) -> None:
+        for cube in self.cubes:
+            old_x, old_y = previous_cubes[cube.cube_id]
+            dx_m, dy_m = cube.x_m - old_x, cube.y_m - old_y
+            if math.hypot(dx_m, dy_m) > POINT_EPSILON_M:
+                self.cube_motion_events.append(
+                    CubeMotion(robot_name=robot_name, cube_id=cube.cube_id, dx_m=dx_m, dy_m=dy_m)
+                )
 
     def is_on_black_line(self, robot_name: str) -> bool:
         """Returns True when the front-bottom line sensor crosses the black border tape.
@@ -231,27 +270,34 @@ class ArenaSimulator:
                 cube.x_m += (rel_x / dist) * push + dx_world * 0.5
                 cube.y_m += (rel_y / dist) * push + dy_world * 0.5
 
-    def _update_min_robot_distance(self) -> None:
-        """Tracks closest approach between Phineas and Ferb across the simulation."""
+    def _update_min_robot_distance(self, previous_poses: dict[str, Pose2D]) -> None:
+        """Tracks continuous relative separation during the linear integration step."""
         if RobotName.PHINEAS.value not in self.robots or RobotName.FERB.value not in self.robots:
             return
 
         p1 = self.robots[RobotName.PHINEAS.value]
         p2 = self.robots[RobotName.FERB.value]
-        dist = math.hypot(
-            p1.x_m - p2.x_m,
-            p1.y_m - p2.y_m,
+        old1 = previous_poses[RobotName.PHINEAS.value]
+        old2 = previous_poses[RobotName.FERB.value]
+        start_x = old1.x_m - old2.x_m
+        start_y = old1.y_m - old2.y_m
+        delta_x = p1.x_m - p2.x_m - start_x
+        delta_y = p1.y_m - p2.y_m - start_y
+        length_sq = delta_x * delta_x + delta_y * delta_y
+        fraction = 0.0
+        if length_sq > POINT_EPSILON_M * POINT_EPSILON_M:
+            fraction = max(0.0, min(1.0, -(start_x * delta_x + start_y * delta_y) / length_sq))
+        distance_m = math.hypot(
+            start_x + fraction * delta_x,
+            start_y + fraction * delta_y,
         )
-        self.min_robot_distance_m = min(
-            self.min_robot_distance_m,
-            dist,
-        )
+        self.min_robot_distance_m = min(self.min_robot_distance_m, distance_m)
 
     def _compute_virtual_sensors(self, now_s: float) -> VirtualSensorsSnapshot:
         """Computes robot_distance, zone containment, and near:red / near:robot events."""
         robot_dist = -1.0
         names = sorted(self.robots.keys())
-        if len(names) >= 2:
+        if len(names) >= MIN_ROBOTS_FOR_DISTANCE:
             p0 = self.robots[names[0]]
             p1 = self.robots[names[1]]
             robot_dist = math.hypot(

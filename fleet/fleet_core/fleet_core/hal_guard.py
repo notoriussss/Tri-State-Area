@@ -117,7 +117,6 @@ class HalGuard:
         Returns:
             Current RobotStatusSnapshot after safety enforcement.
         """
-        self._line_detected = self._line_sensor.is_black()
         is_stale = self._is_watchdog_expired(now_s)
 
         if is_stale:
@@ -126,6 +125,7 @@ class HalGuard:
             self._motors.stop()
             return self.status(now_s)
 
+        self._line_detected = self._line_sensor.is_black()
         if self._line_detected and not self._escaping_line:
             self._mode = RobotMode.STOPPED_LINE
             self._motors.stop()
@@ -193,7 +193,7 @@ class HalGuard:
             return True
 
         elapsed_s = now_s - self._last_cmd_s
-        return elapsed_s > self._config.watchdog_timeout_s
+        return elapsed_s >= self._config.watchdog_timeout_s
 
     def _compute_cmd_age_ms(self, now_s: float | None) -> int:
         """Returns milliseconds since the last local command, or 0 when unknown."""

@@ -3,6 +3,7 @@
 import pytest
 from fleet_core.constants import (
     CONTROL_RATE_HZ,
+    ZONE_GREEN_LINE_X_M,
     CubeColor,
     PlannerState,
     RobotName,
@@ -38,6 +39,10 @@ from sim_core.arena_sim import (
     MockPerryArbiter,
     SimCube,
 )
+from sim_core.audit_geometry import chassis_corners, inside_delivery_zone
+from sim_core.audit_incidents import audit_step
+from sim_core.audit_parking import is_physically_parked
+from sim_core.contact_model import ContactModel
 
 
 def _build_agent(
@@ -97,16 +102,20 @@ def test_should_detect_black_tape_on_borders_but_not_in_delivery_notch() -> None
     assert ferb_on_left_tape is True
 
 
-def test_should_deliver_blue_and_yellow_cubes_without_collision_or_red_delivery() -> None:
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_should_deliver_blue_and_yellow_cubes_without_collision_or_red_delivery(  # noqa: PLR0915
+    reverse_order: bool,
+) -> None:
     sim = ArenaSimulator(
         robots={
             RobotName.PHINEAS.value: Pose2D(x_m=0.22, y_m=0.50, theta_rad=0.0),
             RobotName.FERB.value: Pose2D(x_m=0.22, y_m=0.20, theta_rad=0.0),
         },
+        contact_model=ContactModel.RELEASE_PUSH,
         cubes=[
             SimCube(1, CubeColor.BLUE, 0.52, 0.48),
             SimCube(2, CubeColor.YELLOW, 0.52, 0.22),
-            SimCube(3, CubeColor.RED, 0.45, 0.35),
+            SimCube(3, CubeColor.RED, 0.95, 0.10),
         ],
     )
     arbiter = MockPerryArbiter()
@@ -124,19 +133,22 @@ def test_should_deliver_blue_and_yellow_cubes_without_collision_or_red_delivery(
     }
 
     dt_s = 1.0 / CONTROL_RATE_HZ
-    max_steps = 900
+    # Explicit cube-free staging/reapproach trades time for notch clearance.
+    mission_timeout_s = 70.0
+    max_steps = int(mission_timeout_s / dt_s)
 
+    verified_ids: set[int] = set()
     for step_idx in range(max_steps):
         now_s = step_idx * dt_s
         world, sensors = sim.snapshot(now_s)
         occupant = arbiter.occupant(now_s)
         next_cmds: dict[str, VelocityCmd] = {}
 
-        for name, (wm, traffic, hb, zc, fsm) in agents.items():
+        previous_plans = dict(plans)
+        for name in reversed(agents) if reverse_order else agents:
+            wm, traffic, hb, zc, fsm = agents[name]
             peer_name = (
-                RobotName.FERB.value
-                if name == RobotName.PHINEAS.value
-                else RobotName.PHINEAS.value
+                RobotName.FERB.value if name == RobotName.PHINEAS.value else RobotName.PHINEAS.value
             )
             wm.update_world(world)
             wm.update_sensors(sensors)
@@ -145,8 +157,7 @@ def test_should_deliver_blue_and_yellow_cubes_without_collision_or_red_delivery(
 
             own_pose = wm.own_pose(now_s)
             red_positions = tuple(
-                (cube.x_m, cube.y_m)
-                for cube in wm.cubes_by_color(CubeColor.RED, now_s)
+                (cube.x_m, cube.y_m) for cube in wm.cubes_by_color(CubeColor.RED, now_s)
             )
             assert own_pose is not None
             decision = traffic.evaluate(
@@ -156,7 +167,7 @@ def test_should_deliver_blue_and_yellow_cubes_without_collision_or_red_delivery(
                 red_positions=red_positions,
                 now_s=now_s,
                 own_cmd=last_cmds[name],
-                peer_plan=plans[peer_name],
+                peer_plan=previous_plans[peer_name],
                 overhead_alert=wm.has_virtual_event(VirtualSensorEvent.NEAR_ROBOT.value, now_s),
             )
             out = fsm.step(
@@ -165,7 +176,7 @@ def test_should_deliver_blue_and_yellow_cubes_without_collision_or_red_delivery(
                     now_s=now_s,
                     dt_s=dt_s,
                     line_detected=sim.is_on_black_line(name),
-                    peer_plan=plans[peer_name],
+                    peer_plan=previous_plans[peer_name],
                     zone_granted=zc.is_granted(hb, now_s),
                     zone_ready=zc.is_ready_to_enter(hb, now_s),
                     delivery_slot_xy=select_free_delivery_slot(wm.all_cubes(now_s)),
@@ -184,27 +195,92 @@ def test_should_deliver_blue_and_yellow_cubes_without_collision_or_red_delivery(
 
             if zc.should_release():
                 delivered, color = zc.pop_release()
-                arbiter.release_zone(name, delivered=delivered, color=color)
+                accepted, _ = arbiter.release_zone(name, delivered=delivered, color=color)
+                if delivered:
+                    assert accepted
+                    previous = previous_plans[name]
+                    assert previous is not None
+                    target_id = previous.target_cube_id
+                    cube = next(c for c in sim.cubes if c.cube_id == target_id)
+                    assert inside_delivery_zone((cube.x_m, cube.y_m))
+                    assert all(
+                        x < ZONE_GREEN_LINE_X_M for x, _ in chassis_corners(sim.robots[name])
+                    )
+                    assert target_id not in verified_ids
+                    verified_ids.add(target_id)
             elif zc.should_request(now_s):
                 zc.note_requested(now_s)
                 granted, holder, _ = arbiter.request_zone(name, now_s)
                 zc.update(occupant=name if granted else holder)
 
+        previous_cubes = {c.cube_id: (c.x_m, c.y_m) for c in sim.cubes}
         sim.step(next_cmds, dt_s)
+        target_ids = {
+            name: plan.target_cube_id if plan is not None else 0 for name, plan in plans.items()
+        }
+        assert not audit_step(sim, target_ids=target_ids, previous_cube_positions=previous_cubes)
 
         both_parked = (
             agents[RobotName.PHINEAS.value][4].state == PlannerState.PARKED
             and agents[RobotName.FERB.value][4].state == PlannerState.PARKED
         )
-        if both_parked and arbiter.delivered_total >= 2:
+        physical_parking = all(
+            is_physically_parked(
+                sim.robots[name],
+                default_state_machine_config(name).mission.park_pose,
+                last_cmds[name],
+            )
+            for name in agents
+        )
+        if both_parked and physical_parking and arbiter.delivered_total >= 2:
             break
 
     final_world, _ = sim.snapshot(max_steps * dt_s)
     red_cube = next(cube for cube in final_world.cubes if cube.color == CubeColor.RED)
 
+    assert verified_ids == {1, 2}
+    assert both_parked
+    assert all(
+        is_physically_parked(
+            sim.robots[name], default_state_machine_config(name).mission.park_pose, last_cmds[name]
+        )
+        for name in agents
+    )
     assert arbiter.delivered_counts[CubeColor.BLUE.value] == 1
     assert arbiter.delivered_counts[CubeColor.YELLOW.value] == 1
     assert arbiter.delivered_counts[CubeColor.RED.value] == 0
     assert is_cube_in_delivery_zone(red_cube) is False
     assert sim.min_robot_distance_m > 0.16
     assert pytest.approx(arbiter.delivered_total) == 2
+
+
+def test_should_measure_swept_robot_separation_when_robots_cross_between_ticks() -> None:
+    sim = ArenaSimulator(
+        robots={
+            RobotName.PHINEAS.value: Pose2D(0.2, 0.35, 0.0),
+            RobotName.FERB.value: Pose2D(0.8, 0.35, 0.0),
+        },
+        cubes=[],
+    )
+
+    sim.step(
+        {
+            RobotName.PHINEAS.value: VelocityCmd(0.6, 0.0, 0.0),
+            RobotName.FERB.value: VelocityCmd(-0.6, 0.0, 0.0),
+        },
+        dt_s=1.0,
+    )
+
+    assert sim.min_robot_distance_m == pytest.approx(0.0)
+
+
+def test_should_measure_initial_separation_before_any_simulation_tick() -> None:
+    sim = ArenaSimulator(
+        robots={
+            RobotName.PHINEAS.value: Pose2D(0.2, 0.35, 0.0),
+            RobotName.FERB.value: Pose2D(0.3, 0.35, 0.0),
+        },
+        cubes=[],
+    )
+
+    assert sim.min_robot_distance_m == pytest.approx(0.1)

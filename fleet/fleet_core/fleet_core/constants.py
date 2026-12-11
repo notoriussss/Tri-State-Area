@@ -164,6 +164,7 @@ DEFAULT_BREAK_FRACTIONS: tuple[float, ...] = (
 DEFAULT_BORDER_SWEEP_INWARD_M: float = 0.14
 DEFAULT_TRANSIT_DETOUR_MARGIN_M: float = 0.03
 MAX_TRANSIT_SEGMENTS: int = 3
+TRANSIT_GRID_STEP_M: float = 0.025
 POINT_EPSILON_M: float = 1e-6
 
 # Distributed mission cost, lane, and parking constants
@@ -220,6 +221,9 @@ DEFAULT_DEADLOCK_REVERSE_SPEED_MPS: float = 0.10
 # Perry delivery zone protocol and slot-selection constants
 ZONE_CALL_TIMEOUT_S: float = 3.0
 CUBE_SIZE_M: float = 0.025
+NOMINAL_RED_CHASSIS_CLEARANCE_M: float = (
+    math.hypot(ROBOT_CHASSIS_LENGTH_M, ROBOT_CHASSIS_WIDTH_M) + math.sqrt(2.0) * CUBE_SIZE_M
+) / 2.0
 ZONE_SLOT_X_CANDIDATES_M: tuple[float, ...] = (
     1.205,
     1.245,
@@ -249,6 +253,8 @@ class TrafficAction(StrEnum):
     SIDESTEP_STARBOARD = "sidestep_starboard"
     WAIT = "wait"
     DEADLOCK_REVERSE = "deadlock_reverse"
+    RADIAL_RETREAT = "radial_retreat"
+    TANGENTIAL_RETREAT = "tangential_retreat"
 
 
 class PushMode(StrEnum):
@@ -362,3 +368,6 @@ class SafetyStopReason(StrEnum):
     OPERATOR = "OPERATOR"
     POSE_LOST = "POSE_LOST"
     HARDWARE_ERROR = "HARDWARE_ERROR"
+    CONTROL_DEADLINE = "CONTROL_DEADLINE"
+    PLANNER_UNAVAILABLE = "PLANNER_UNAVAILABLE"
+    WATCHDOG = "WATCHDOG"

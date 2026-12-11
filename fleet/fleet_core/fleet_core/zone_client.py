@@ -1,6 +1,5 @@
 """Perry delivery-zone heartbeat, lease protocol, and free delivery slot selection."""
 
-import math
 from dataclasses import dataclass
 
 from fleet_core.constants import (
@@ -18,7 +17,7 @@ from fleet_core.constants import (
     ZONE_SLOT_Y_CANDIDATES_M,
     CubeColor,
 )
-from fleet_core.navigation import Point2D
+from fleet_core.navigation import Point2D, distance_point_to_segment
 from fleet_core.types import CubeObservation
 
 
@@ -75,8 +74,7 @@ def select_free_delivery_slot(
         (slot_x, slot_y)
         for slot_x in cfg.slot_x_candidates_m
         for slot_y in cfg.slot_y_candidates_m
-        if cfg.green_line_x_m < slot_x <= cfg.max_x_m
-        and cfg.min_y_m <= slot_y <= cfg.max_y_m
+        if cfg.green_line_x_m < slot_x <= cfg.max_x_m and cfg.min_y_m <= slot_y <= cfg.max_y_m
     ]
     candidates.sort(
         key=lambda pt: (
@@ -87,7 +85,12 @@ def select_free_delivery_slot(
 
     for slot_x, slot_y in candidates:
         is_clear = all(
-            math.hypot(slot_x - cube.x_m, slot_y - cube.y_m) >= min_center_dist_m
+            distance_point_to_segment(
+                (cube.x_m, cube.y_m),
+                (cfg.green_line_x_m, slot_y),
+                (slot_x, slot_y),
+            )
+            >= min_center_dist_m
             for cube in zone_cubes
         )
         if is_clear:

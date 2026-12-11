@@ -10,18 +10,34 @@ from types import SimpleNamespace
 import pytest
 from fleet_core import stop_gate as mod
 from fleet_core.constants import ERR_FRESH_POSE_REQUIRED, ERR_SAFETY_TRIP_PENDING, SafetyStopReason
+from fleet_core.execution_rearm import RearmStatus
+from fleet_core.hal_guard import HalGuard, HalGuardConfig
+from fleet_core.hal_line import FakeLineSensor, LineSensorConfig
+from fleet_core.hal_motors import FakeMotors, MotorHardwareConfig
+from fleet_core.planner_broker import PlanningStatus
+from fleet_core.state_machine import CycleInputs
+from fleet_core.types import VelocityCmd
+from fleet_core.watchdog_worker import WatchdogWorker
 
 ROOT = Path(__file__).resolve().parents[1] / "fleet_ros"
-ZERO = SimpleNamespace(vx_mps=0.0, vy_mps=0.0, wz_rps=0.0)
-MOVE = SimpleNamespace(vx_mps=0.1, vy_mps=0.0, wz_rps=0.0)
+ZERO = VelocityCmd(vx_mps=0.0, vy_mps=0.0, wz_radps=0.0)
+MOVE = VelocityCmd(vx_mps=0.1, vy_mps=0.0, wz_radps=0.0)
 POSE = SimpleNamespace(x_m=0.3, y_m=0.2, theta_rad=0.0)
 
 
-def make_node(auto=True, pose=None):
+def make_node(auto=True, pose=None):  # noqa: PLR0915
     tree = ast.parse((ROOT / "collector_node.py").read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CollectorNode")
     names = {
         "_on_control_tick",
+        "_process_control_intents",
+        "_apply_pending_mode",
+        "_control_intents_ready",
+        "_drive_planned_output",
+        "_intent_inputs",
+        "_commit_mode_intent",
+        "_start_planner",
+
         "_drive_if_current",
         "_on_web_stop",
         "_on_web_mode",
@@ -30,6 +46,7 @@ def make_node(auto=True, pose=None):
         "_valid_camera_pose",
         "_try_stop",
         "_mark_safety_stop",
+        "shutdown_hal",
     }
     body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
     ns = dict(
@@ -37,13 +54,16 @@ def make_node(auto=True, pose=None):
         ERR_FRESH_POSE_REQUIRED=ERR_FRESH_POSE_REQUIRED,
         ERR_SAFETY_TRIP_PENDING=ERR_SAFETY_TRIP_PENDING,
         time=time,
+        WATCHDOG_JOIN_TIMEOUT_S=0.1,
         math=math,
         ZERO_VELOCITY_CMD=ZERO,
         StallReason=SimpleNamespace(NONE="none"),
         PlannerLogEventKind=SimpleNamespace(MODE="mode", POSE_LOST="pose_lost"),
         CubeColor=SimpleNamespace(RED="red"),
         VirtualSensorEvent=SimpleNamespace(NEAR_ROBOT=SimpleNamespace(value="near")),
-        CycleInputs=SimpleNamespace,
+        CycleInputs=CycleInputs,
+        RearmStatus=RearmStatus,
+        PlanningStatus=PlanningStatus,
         select_free_delivery_slot=lambda _: None,
     )
     exec(
@@ -57,12 +77,24 @@ def make_node(auto=True, pose=None):
     calls = []
     node._control_lock = threading.RLock()
     node._control_epoch = 0
+    node._motion_reset_pending = False
+    node._planning_invalidation_pending = False
+    node._pending_mode = None
+    node._next_mode_request_id = 0
+    node._mode_result = "idle"
+    node._planning_executor = SimpleNamespace(is_alive=True, close=lambda **kw: True)
+
     node._stop_requested = threading.Event()
     node._safety_trip_pending = threading.Event()
     node.get_logger = lambda: SimpleNamespace(error=lambda _: None)
     node._stop_reason = None
     node._web_server = None
-    node._last_tick_s = time.monotonic()
+    node._control_period_s = 0.05
+    node._hal_closed = False
+    node._shutting_down = threading.Event()
+    node._watchdog_timeout_s = 0.3
+    node._watchdog_deadline_s = time.monotonic() + 0.3
+    node._last_tick_s = time.monotonic() - node._control_period_s
     node._latest_plan = "old"
     node._last_cmd = MOVE
     node._manual = SimpleNamespace(auto_enabled=auto, current_cmd=lambda _: MOVE)
@@ -105,7 +137,11 @@ def make_node(auto=True, pose=None):
             delivered_color=None,
         )
 
-    node._fsm = SimpleNamespace(state="STOPPED", step=step)
+    node._fsm = SimpleNamespace(
+        state="STOPPED", step=step, reset_motion=lambda: None,
+        invalidate_planning=lambda: None, execution_revoked=False, planning_status=None,
+        rearm_execution=lambda *a, **k: SimpleNamespace(status=RearmStatus.NOT_REVOKED),
+    )
     node._sync_zone_protocol = lambda *a, **kw: None
     return node, calls
 
@@ -157,8 +193,10 @@ def test_should_not_drive_during_rearm_when_pose_is_valid():
     node, calls = make_node(pose=POSE)
     node._on_web_stop()
     node._on_web_mode(False)
+    assert node._stop_requested.is_set()
+    node._on_control_tick()
     assert not node._stop_requested.is_set()
-    assert calls == ["stop", "stop"]
+    assert calls == ["stop", "stop", "stop"]
 
 
 def test_should_retry_zero_when_latched():
@@ -178,7 +216,10 @@ def test_should_invalidate_http_generation_when_pose_is_lost():
     )
     gate.mode(True, gate.status()["control_token"])
     old = gate.status()["control_token"]
-    node._web_server = SimpleNamespace(latch_stop=gate.stop)
+    node._web_server = SimpleNamespace(
+        latch_stop=gate.stop, complete_mode=gate.complete_mode
+    )
+    node._on_control_tick()
     node._world_model.own_pose = lambda _: None
     node._on_control_tick()
     assert gate.status()["stop_latched"]
@@ -293,7 +334,10 @@ def test_should_latch_and_retry_when_active_watchdog_fails(error_type):
         on_cmd=lambda *values: None,
     )
     token = gate.mode(True, gate.status()["control_token"])["control_token"]
-    node._web_server = SimpleNamespace(latch_stop=gate.stop)
+    node._web_server = SimpleNamespace(
+        latch_stop=gate.stop, complete_mode=gate.complete_mode
+    )
+    node._on_control_tick()
 
     def fail(_):
         raise error_type("Injected watchdog read failure")
@@ -305,7 +349,283 @@ def test_should_latch_and_retry_when_active_watchdog_fails(error_type):
 
     assert node._stop_requested.is_set()
     assert not node._manual.auto_enabled
-    assert calls == ["stop", "stop", "stop"]
+    assert calls == ["stop", "stop", "stop", "stop"]
     assert gate.status()["stop_latched"]
     with pytest.raises(PermissionError):
         gate.mode(True, token)
+
+
+def test_should_restart_cycle_clock_and_ramp_after_long_stop(monkeypatch):
+    node, calls = make_node(pose=POSE)
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    node._last_tick_s = 40.0
+    resets = []
+    node._fsm.reset_motion = lambda: resets.append(True)
+    node._on_web_stop()
+    node._on_web_mode(True)
+    node._on_control_tick()
+    old_step = node._fsm.step
+    elapsed = []
+
+    def step(world, inputs):
+        elapsed.append(inputs.dt_s)
+        return old_step(world, inputs)
+
+    node._fsm.step = step
+    clock[0] += 0.05
+    node._on_control_tick()
+    assert elapsed == pytest.approx([0.05])
+    assert resets
+    assert calls[-1] == "drive"
+
+@pytest.mark.parametrize("elapsed_s,previous_dt_s", [(0.104, 0.05), (0.03, 0.02)])
+def test_should_latch_when_planning_exceeds_validated_control_horizon(
+    monkeypatch, elapsed_s, previous_dt_s
+):
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    node, calls = make_node(pose=POSE)
+    node._control_period_s = 0.05
+    node._last_tick_s = clock[0] - previous_dt_s
+    old_step = node._fsm.step
+
+    def delayed_step(*args):
+        clock[0] += elapsed_s
+        return old_step(*args)
+
+    node._fsm.step = delayed_step
+    node._on_control_tick()
+    assert "drive" not in calls
+    assert node._stop_requested.is_set()
+    assert node._stop_reason.value == "CONTROL_DEADLINE"
+    assert node._motion_reset_pending
+    node._on_control_tick()
+    assert "drive" not in calls
+
+
+def test_should_stamp_accepted_drive_at_actuation_not_planning_start(monkeypatch):
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    node, _ = make_node(pose=POSE)
+    node._control_period_s = 0.05
+    node._last_tick_s = 0.95
+    old_step = node._fsm.step
+    stamps = []
+    node._hal.drive = lambda cmd, stamp, **kwargs: stamps.append(stamp)
+
+    def delayed_step(*args):
+        clock[0] += 0.01
+        return old_step(*args)
+
+    node._fsm.step = delayed_step
+    node._on_control_tick()
+    assert stamps == [1.01]
+    assert not node._stop_requested.is_set()
+
+
+def test_should_preserve_operator_stop_reason_when_delayed_planner_returns(monkeypatch):
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    node, calls = make_node(pose=POSE)
+    node._control_period_s = 0.05
+    node._last_tick_s = 0.95
+    old_step = node._fsm.step
+
+    def delayed_step(*args):
+        node._on_web_stop()
+        clock[0] += 0.104
+        return old_step(*args)
+
+    node._fsm.step = delayed_step
+    node._on_control_tick()
+    assert "drive" not in calls
+    assert node._stop_reason is SafetyStopReason.OPERATOR
+
+@pytest.mark.parametrize("deadline", [float("nan"), float("inf"), 0.5])
+def test_should_fail_closed_for_invalid_or_expired_nonzero_deadline(monkeypatch, deadline):
+    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+    node, calls = make_node(pose=POSE)
+    assert not node._drive_if_current(MOVE, 1.0, epoch=0, valid_until_s=deadline)
+    assert "drive" not in calls
+    assert node._stop_reason is SafetyStopReason.CONTROL_DEADLINE
+
+
+def test_should_allow_zero_even_after_calculation_deadline(monkeypatch):
+    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+    node, calls = make_node(pose=POSE)
+    assert node._drive_if_current(ZERO, 0.5, epoch=0, valid_until_s=0.55)
+    assert calls == ["drive"]
+    assert not node._stop_requested.is_set()
+
+
+def test_should_apply_stop_while_planner_is_blocked_and_reject_its_late_output():
+    node, calls = make_node(pose=POSE)
+    entered = threading.Event()
+    release = threading.Event()
+    old_step = node._fsm.step
+
+    def blocked_step(*args):
+        entered.set()
+        assert release.wait(2.0)
+        return old_step(*args)
+
+    node._fsm.step = blocked_step
+    worker = threading.Thread(target=node._on_control_tick)
+    worker.start()
+    try:
+        assert entered.wait(2.0)
+        node._on_web_stop()
+        assert calls == ["stop"]
+    finally:
+        release.set()
+        worker.join(2.0)
+    assert not worker.is_alive()
+    assert "drive" not in calls
+    assert node._stop_reason is SafetyStopReason.OPERATOR
+
+
+def test_should_latch_watchdog_and_zero_before_reading_line_at_deadline(monkeypatch):
+    monkeypatch.setattr(time, "monotonic", lambda: 1.3)
+    node, calls = make_node(pose=POSE)
+    node._watchdog_deadline_s = 1.3
+    node._hal.tick = lambda _: pytest.fail("Expiry must precede sensor tick")
+    node._on_watchdog_tick()
+    assert node._stop_requested.is_set()
+    assert node._stop_reason.value == "WATCHDOG"
+    assert calls == ["stop"]
+
+
+def test_should_not_close_hal_when_watchdog_cannot_join():
+    node, calls = make_node(pose=POSE)
+    node._watchdog_worker = SimpleNamespace(close=lambda **kwargs: False)
+    node._hal.close = lambda: calls.append("close")
+    with pytest.raises(RuntimeError, match="refusing concurrent close"):
+        node.shutdown_hal()
+    assert node._shutting_down.is_set()
+    assert node._stop_requested.is_set()
+    assert "close" not in calls
+
+
+def test_should_not_touch_closed_hal_from_stop_rearm_or_late_planner():
+    node, calls = make_node(pose=POSE)
+    node._watchdog_worker = SimpleNamespace(close=lambda **kwargs: True)
+    node._hal.close = lambda: calls.append("close")
+    node.shutdown_hal()
+    node._on_web_stop()
+    assert not node._drive_if_current(MOVE, time.monotonic(), epoch=0)
+    with pytest.raises(PermissionError, match="shutting down"):
+        node._on_web_mode(True)
+    assert calls == ["close"]
+
+
+def test_should_zero_real_hal_while_planner_is_blocked_then_reject_late_result(monkeypatch):
+
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    node, calls = make_node(pose=POSE)
+    node._last_tick_s = 0.95
+    motors, stopped = install_real_hal(node, clock)
+    cmd = VelocityCmd(vx_mps=0.1, vy_mps=0.0, wz_radps=0.0)
+    assert node._drive_if_current(cmd, 1.0, epoch=0)
+    assert any(duty != 0.0 for duty in motors.duties.values())
+    entered = threading.Event()
+    release = threading.Event()
+    old_step = node._fsm.step
+
+    def blocked_step(*args):
+        entered.set()
+        assert release.wait(2.0)
+        return old_step(*args)
+
+    node._fsm.step = blocked_step
+    planner = threading.Thread(target=node._on_control_tick)
+    worker = WatchdogWorker(node._on_watchdog_tick, on_error=lambda error: None)
+    planner.start()
+    worker.start()
+    try:
+        assert entered.wait(1.0)
+        clock[0] = 1.3
+        assert stopped.wait(1.0)
+        assert all(duty == 0.0 for duty in motors.duties.values())
+        assert node._stop_requested.is_set()
+        assert node._stop_reason is SafetyStopReason.WATCHDOG
+        assert planner.is_alive()
+    finally:
+        release.set()
+        planner.join(1.0)
+        assert worker.close(timeout_s=1.0)
+    assert all(duty == 0.0 for duty in motors.duties.values())
+    assert not node._manual.auto_enabled
+    assert "drive" not in calls
+
+
+def install_real_hal(node, clock):
+    motors = FakeMotors(MotorHardwareConfig())
+    node._hal = HalGuard(motors, FakeLineSensor(LineSensorConfig()), HalGuardConfig())
+    stopped = threading.Event()
+    original_stop = motors.stop
+
+    def stop():
+        original_stop()
+        if clock[0] >= 1.3:
+            stopped.set()
+
+    motors.stop = stop
+    return motors, stopped
+
+
+def test_should_recompute_watchdog_wait_after_sensor_io(monkeypatch):
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    node, _ = make_node(pose=POSE)
+    node._watchdog_deadline_s = 1.3
+    node._hal.tick = lambda _: clock.__setitem__(0, 1.29)
+    assert node._on_watchdog_tick() == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize("cmd", [MOVE, VelocityCmd(0.0, 0.0, 0.1)])
+def test_should_accept_real_linear_and_angular_commands(monkeypatch, cmd):
+    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+    node, calls = make_node(pose=POSE)
+    assert node._drive_if_current(cmd, 1.0, epoch=0)
+    assert calls == ["drive"]
+
+
+def test_should_reject_rearm_after_watchdog_without_fresh_token(monkeypatch):
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    node, calls = make_node(pose=POSE)
+    gate = mod.StopGate(
+        on_stop=node._on_web_stop,
+        on_mode=node._on_web_mode,
+        on_cmd=lambda *args: None,
+    )
+    token = gate.mode(True, gate.status()["control_token"])["control_token"]
+    node._web_server = SimpleNamespace(
+        latch_stop=gate.stop, complete_mode=gate.complete_mode
+    )
+    node._on_control_tick()
+    clock[0] = 1.3
+    assert node._on_watchdog_tick() > 0.0
+    assert node._watchdog_deadline_s is None
+    assert node._stop_reason is SafetyStopReason.WATCHDOG
+    with pytest.raises(PermissionError):
+        gate.mode(True, token)
+    node._on_control_tick()
+    assert "drive" not in calls
+
+
+def test_should_reject_motion_when_shutdown_races_with_rearm(monkeypatch):
+    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+    node, calls = make_node(pose=POSE)
+
+    def pose(_):
+        node._shutting_down.set()
+        return POSE
+
+    node._world_model.own_pose = pose
+    with pytest.raises(PermissionError, match="shutting down"):
+        node._on_web_mode(True)
+    assert not node._drive_if_current(MOVE, 1.0, epoch=node._control_epoch)
+    assert "drive" not in calls

@@ -55,6 +55,7 @@ from fleet_core.constants import (
     SafetyStopReason,
     VirtualSensorEvent,
 )
+from fleet_core.execution_rearm import RearmStatus
 from fleet_core.hal_guard import (
     HalGuard,
     HalGuardConfig,
@@ -75,9 +76,14 @@ from fleet_core.manual_control import (
 )
 from fleet_core.mission import MissionConfig
 from fleet_core.navigation import NavigationConfig
+from fleet_core.perception_envelope import PerceptionEnvelopeConfig
+from fleet_core.planner_broker import PlanningStatus
+from fleet_core.planner_gateway import PlanningGateway
+from fleet_core.planner_process import ProcessPlanningExecutor
 from fleet_core.state_machine import (
     CollectorStateMachine,
     CycleInputs,
+    CycleOutput,
     StateMachineConfig,
 )
 from fleet_core.traffic import (
@@ -91,6 +97,7 @@ from fleet_core.types import (
     Pose2D,
     VelocityCmd,
 )
+from fleet_core.watchdog_worker import WATCHDOG_JOIN_TIMEOUT_S, WatchdogWorker
 from fleet_core.world_model import (
     WorldModel,
     WorldModelConfig,
@@ -154,13 +161,7 @@ class CollectorNode(Node):
     def __init__(self) -> None:
         """Declares parameters, initializes fleet_core and HAL, and wires ROS interfaces."""
         super().__init__(NODE_NAME)
-        self._control_lock = threading.RLock()
-        self._control_epoch = 0
-        self._stop_requested = threading.Event()
-        self._stop_requested.set()
-        self._safety_trip_pending = threading.Event()
-        self._stop_reason = SafetyStopReason.STARTUP
-        self._web_server = None
+        self._initialize_control_state()
         self._declare_all_parameters()
 
         self._robot_name = str(self.get_parameter("robot_name").value)
@@ -183,7 +184,10 @@ class CollectorNode(Node):
             self._robot_name,
             renew_period_s=float(self.get_parameter("zone_lease_renew_s").value),
         )
-        self._fsm = CollectorStateMachine(self._build_fsm_config())
+        self._planning_executor = ProcessPlanningExecutor()
+        self._fsm = CollectorStateMachine(
+            self._build_fsm_config(), planning_gateway=PlanningGateway(self._planning_executor)
+        )
         self._hal = self._build_hal_guard()
         self._manual = ManualControlState(
             ManualControlConfig(
@@ -202,12 +206,63 @@ class CollectorNode(Node):
         self._rel_sent_s: float | None = None
         self._rel_sent: tuple[bool, str] = (False, "")
 
-        self._web_server = self._build_web_server()
-        self._create_ros_interfaces()
-        self._create_timers()
+        self._hal_closed = False
+        self._shutting_down = threading.Event()
+        self._watchdog_timeout_s = float(self.get_parameter("watchdog_timeout_s").value)
+        self._watchdog_deadline_s: float | None = None
+        self._watchdog_worker: WatchdogWorker | None = None
+        self._start_runtime()
         self.get_logger().info(
             f"CollectorNode started for {self._robot_name} (peer={self._peer_name})."
         )
+
+    def _initialize_control_state(self) -> None:
+        """Initializes inhibited control and bounded owner-intent state before interfaces."""
+        self._control_lock = threading.RLock()
+        self._control_epoch = 0
+        self._motion_reset_pending = False
+        self._planning_invalidation_pending = False
+        self._pending_mode: tuple[int, int, bool] | None = None
+        self._next_mode_request_id = 0
+        self._mode_result = "idle"
+        self._stop_requested = threading.Event()
+        self._stop_requested.set()
+        self._safety_trip_pending = threading.Event()
+        self._stop_reason = SafetyStopReason.STARTUP
+        self._web_server = None
+
+    def _start_runtime(self) -> None:
+        """Starts isolated search before interfaces and cleans partial startup on failure."""
+        try:
+            self._start_planner()
+            self._web_server = self._build_web_server()
+            self._create_ros_interfaces()
+            self._create_timers()
+            self._start_watchdog()
+        except Exception:
+            self._stop_requested.set()
+            self._try_stop()
+            try:
+                if not self._planning_executor.close():
+                    self.get_logger().error("Planning process cleanup remains incomplete")
+            except Exception as cleanup_error:
+                self.get_logger().error(f"Planning process cleanup failed: {cleanup_error}")
+            if self._web_server is not None:
+                self._web_server.close()
+            self._hal.close()
+            self._hal_closed = True
+            raise
+
+    def _start_planner(self) -> None:
+        """Starts pure spawn planning before callbacks; failure never selects inline search."""
+        self._planning_executor.start()
+
+    def _start_watchdog(self) -> None:
+        """Starts supervision independently of ROS callbacks after initialization."""
+        self._watchdog_worker = WatchdogWorker(
+            self._on_watchdog_tick, on_error=self._on_watchdog_failure
+        )
+        self._watchdog_worker.start()
 
     def _declare_all_parameters(self) -> None:
         """Declares all node parameters with defaults imported from fleet_core.constants."""
@@ -219,6 +274,12 @@ class CollectorNode(Node):
         self.declare_parameter("park_x_m", DEFAULT_PARK_UPPER_XY[0])
         self.declare_parameter("park_y_m", DEFAULT_PARK_UPPER_XY[1])
         self.declare_parameter("red_transit_radius_m", RED_TRANSIT_RADIUS_M)
+        perception_defaults = PerceptionEnvelopeConfig()
+        self.declare_parameter("source_latency_bound_s", perception_defaults.source_latency_bound_s)
+        self.declare_parameter("position_error_bound_m", perception_defaults.position_error_bound_m)
+        self.declare_parameter(
+            "heading_error_bound_rad", perception_defaults.heading_error_bound_rad
+        )
         self.declare_parameter("control_rate_hz", CONTROL_RATE_HZ)
         self.declare_parameter("plan_rate_hz", PLAN_RATE_HZ)
         self.declare_parameter("status_rate_hz", STATUS_RATE_HZ)
@@ -279,9 +340,15 @@ class CollectorNode(Node):
             ),
             navigation=nav_cfg,
         )
+        self._perception_config = PerceptionEnvelopeConfig(
+            source_latency_bound_s=float(self.get_parameter("source_latency_bound_s").value),
+            position_error_bound_m=float(self.get_parameter("position_error_bound_m").value),
+            heading_error_bound_rad=float(self.get_parameter("heading_error_bound_rad").value),
+        )
         return StateMachineConfig(
             mission=mission_cfg,
             navigation=nav_cfg,
+            perception=self._perception_config,
         )
 
     def _build_hal_guard(self) -> HalGuard:
@@ -404,8 +471,8 @@ class CollectorNode(Node):
         control_hz = float(self.get_parameter("control_rate_hz").value)
         plan_hz = float(self.get_parameter("plan_rate_hz").value)
         status_hz = float(self.get_parameter("status_rate_hz").value)
-        self.create_timer(1.0 / control_hz, self._on_control_tick)
-        self.create_timer(1.0 / control_hz, self._on_watchdog_tick)
+        self._control_period_s = 1.0 / control_hz
+        self.create_timer(self._control_period_s, self._on_control_tick)
         self.create_timer(1.0 / plan_hz, self._on_publish_plan)
         self.create_timer(1.0 / status_hz, self._on_publish_status)
 
@@ -443,18 +510,115 @@ class CollectorNode(Node):
         """Tracks Perry's gate_closed flag."""
         self._zone_client.update(gate_closed=bool(msg.gate_closed))
 
+    def _intent_inputs(self, now_s: float) -> CycleInputs:
+        """Captures current rearm/lease inputs on the sole FSM owner."""
+        with self._control_lock:
+            line = self._hal.line()
+        return CycleInputs(
+            now_s=now_s, dt_s=0.0, line_detected=line, peer_plan=self._peer_plan,
+            zone_granted=self._zone_client.is_granted(self._heartbeat, now_s),
+            zone_ready=self._zone_client.is_ready_to_enter(self._heartbeat, now_s),
+            delivery_slot_xy=select_free_delivery_slot(self._world_model.all_cubes(now_s)),
+        )
+
+    def _process_control_intents(self) -> bool:
+        """Drains Stop before explicit owner-only rearm, including inhibited ticks."""
+        with self._control_lock:
+            if self._shutting_down.is_set():
+                return False
+            invalidate = self._planning_invalidation_pending
+            self._planning_invalidation_pending = False
+            pending = self._pending_mode
+            self._pending_mode = None
+        if invalidate:
+            self._fsm.invalidate_planning()
+        if pending is not None:
+            return self._apply_pending_mode(pending)
+        if self._stop_requested.is_set():
+            if self._fsm.execution_revoked:
+                now_s = time.monotonic()
+                output = self._fsm.step(self._world_model, self._intent_inputs(now_s))
+                self._latest_plan = output.plan
+                self._sync_zone_protocol(output.want_zone, False, None, now_s=now_s)
+            return False
+        if not self._planning_executor.is_alive:
+            self._trip_safety_stop(SafetyStopReason.PLANNER_UNAVAILABLE)
+            return False
+        return True
+
+    def _apply_pending_mode(self, pending: tuple[int, int, bool]) -> bool:
+        """Prepares one consumed operator event outside gate/control locks."""
+        request_id, epoch, auto = pending
+        now_s = time.monotonic()
+        accepted = False
+        if (self._planning_executor.is_alive
+                and self._valid_camera_pose(self._world_model.own_pose(now_s))):
+            result = self._fsm.rearm_execution(
+                self._world_model, self._intent_inputs(now_s),
+                operator_request_id=request_id,
+            ) if auto else None
+            accepted = result is None or result.status in (
+                RearmStatus.READY, RearmStatus.NOT_REVOKED
+            )
+            self._mode_result = "ready" if result is None else result.status.value
+        else:
+            self._mode_result = "unavailable"
+        def commit() -> bool:
+            return self._commit_mode_intent(epoch, auto, accepted)
+
+        if self._web_server is not None:
+            committed = self._web_server.complete_mode(request_id, commit)
+        else:
+            committed = commit()
+        if accepted and not committed:
+            self._mode_result = "superseded"
+        return False
+
+    def _commit_mode_intent(self, epoch: int, auto: bool, accepted: bool) -> bool:
+        """Atomically enables only a still-current owner-validated request after zero."""
+        with self._control_lock:
+            if (not accepted or epoch != self._control_epoch
+                    or self._shutting_down.is_set() or self._safety_trip_pending.is_set()
+                    or not self._planning_executor.is_alive
+                    or not self._valid_camera_pose(
+                        self._world_model.own_pose(time.monotonic())
+                    )):
+                return False
+            self._hal.stop(time.monotonic())
+            self._traffic.reset()
+            self._fsm.reset_motion()
+            self._last_tick_s = time.monotonic()
+            self._watchdog_deadline_s = self._last_tick_s + self._watchdog_timeout_s
+            self._manual.set_auto(auto)
+            self._stop_reason = None
+            self._stop_requested.clear()
+            return True
+
+    def _control_intents_ready(self) -> bool:
+        """Contains owner intent failures without enabling or losing the stop latch."""
+        try:
+            return self._process_control_intents()
+        except Exception as error:
+            self._mode_result = "failed"
+            self.get_logger().error(f"Control intent failed closed: {error}")
+            self._trip_safety_stop(SafetyStopReason.HARDWARE_ERROR)
+            return False
+
     def _on_control_tick(self) -> None:
         """Runs one 20 Hz decision cycle and drives the onboard HAL."""
+        if not self._control_intents_ready():
+            return
         with self._control_lock:
-            if self._stop_requested.is_set():
+            if self._stop_requested.is_set() or self._shutting_down.is_set():
                 return
             control_epoch = self._control_epoch
-        now_s = time.monotonic()
-        dt_s = max(
-            0.0,
-            now_s - self._last_tick_s,
-        )
-        self._last_tick_s = now_s
+            now_s = time.monotonic()
+            dt_s = max(0.0, now_s - self._last_tick_s)
+            valid_until_s = now_s + min(dt_s, self._control_period_s)
+            self._last_tick_s = now_s
+            if self._motion_reset_pending:
+                self._fsm.reset_motion()
+                self._motion_reset_pending = False
         own_pose = self._world_model.own_pose(now_s)
         if not self._valid_camera_pose(own_pose):
             self._trip_safety_stop(SafetyStopReason.POSE_LOST)
@@ -467,6 +631,7 @@ class CollectorNode(Node):
                 cmd,
                 now_s,
                 epoch=control_epoch,
+                valid_until_s=valid_until_s,
                 allow_line_escape=cmd.vx_mps < 0.0,
             )
             return
@@ -495,10 +660,14 @@ class CollectorNode(Node):
             traffic_evasion_cmd = decision.evasion_cmd
 
         slot_xy = select_free_delivery_slot(self._world_model.all_cubes(now_s))
+        with self._control_lock:
+            if self._stop_requested.is_set() or self._shutting_down.is_set():
+                return
+            line_detected = self._hal.line()
         inputs = CycleInputs(
             now_s=now_s,
             dt_s=dt_s,
-            line_detected=self._hal.line(),
+            line_detected=line_detected,
             peer_plan=self._peer_plan,
             zone_granted=self._zone_client.is_granted(self._heartbeat, now_s),
             zone_ready=self._zone_client.is_ready_to_enter(self._heartbeat, now_s),
@@ -510,13 +679,8 @@ class CollectorNode(Node):
             self._world_model,
             inputs,
         )
-        self._latest_plan = output.plan
-        self._last_cmd = output.cmd
-        if not self._drive_if_current(
-            output.cmd,
-            now_s,
-            epoch=control_epoch,
-            allow_line_escape=output.allow_line_escape,
+        if not self._drive_planned_output(
+            output, now_s, epoch=control_epoch, valid_until_s=valid_until_s
         ):
             return
         self._sync_zone_protocol(
@@ -526,18 +690,52 @@ class CollectorNode(Node):
             now_s=now_s,
         )
 
-    def _on_watchdog_tick(self) -> None:
-        """Enforces the local 300 ms HAL watchdog and black-line stop."""
+    def _drive_planned_output(
+        self, output: CycleOutput, now_s: float, *, epoch: int, valid_until_s: float
+    ) -> bool:
+        """Rejects planner failures before the ordinary final actuation guard."""
+        if self._fsm.planning_status == PlanningStatus.FAILED:
+            self._trip_safety_stop(SafetyStopReason.PLANNER_UNAVAILABLE)
+            return False
+        self._latest_plan = output.plan
+        self._last_cmd = output.cmd
+        return self._drive_if_current(
+            output.cmd, now_s, epoch=epoch, valid_until_s=valid_until_s,
+            allow_line_escape=output.allow_line_escape,
+        )
+
+    def _on_watchdog_tick(self) -> float:
+        """Enforces expiry outside ROS planning and returns the next bounded wait."""
+        reason: SafetyStopReason | None = None
         with self._control_lock:
-            if self._stop_requested.is_set():
+            if self._stop_requested.is_set() or self._shutting_down.is_set():
                 self._try_stop()
-                return
-            try:
-                self._hal.tick(time.monotonic())
-                return
-            except Exception as error:
-                self._mark_safety_stop(SafetyStopReason.HARDWARE_ERROR)
-                self.get_logger().error(f"HAL watchdog failed; motion inhibited: {error}")
+                return self._control_period_s
+            now_s = time.monotonic()
+            if self._watchdog_deadline_s is None or now_s >= self._watchdog_deadline_s:
+                reason = SafetyStopReason.WATCHDOG
+                self._motion_reset_pending = True
+                self._mark_safety_stop(reason)
+            else:
+                try:
+                    self._hal.tick(now_s)
+                    remaining_s = self._watchdog_deadline_s - time.monotonic()
+                    if remaining_s > 0.0:
+                        return min(self._control_period_s, remaining_s)
+                    reason = SafetyStopReason.WATCHDOG
+                    self._motion_reset_pending = True
+                    self._mark_safety_stop(reason)
+                except Exception as error:
+                    reason = SafetyStopReason.HARDWARE_ERROR
+                    self._mark_safety_stop(reason)
+                    self.get_logger().error(f"HAL watchdog failed; motion inhibited: {error}")
+        self._trip_safety_stop(reason)
+        return self._control_period_s
+
+    def _on_watchdog_failure(self, error: Exception) -> None:
+        """Contains unexpected supervisor failures without dropping the stop latch."""
+        self._stop_requested.set()
+        self.get_logger().error(f"Watchdog supervisor failed: {error}")
         self._trip_safety_stop(SafetyStopReason.HARDWARE_ERROR)
 
     def _on_publish_plan(self) -> None:
@@ -549,7 +747,8 @@ class CollectorNode(Node):
 
     def _on_publish_status(self) -> None:
         """Publishes onboard HAL telemetry on /<robot>/status."""
-        status = self._hal.status(time.monotonic())
+        with self._control_lock:
+            status = self._hal.status(time.monotonic())
         self._pub_status.publish(to_robot_status_msg(status))
 
     def _sync_zone_protocol(
@@ -711,6 +910,8 @@ class CollectorNode(Node):
 
     def _try_stop(self) -> None:
         """Contains recoverable zero-write errors so the next watchdog can retry."""
+        if self._hal_closed:
+            return
         try:
             self._hal.stop(time.monotonic())
         except Exception as error:
@@ -722,20 +923,40 @@ class CollectorNode(Node):
         now_s: float,
         *,
         epoch: int,
+        valid_until_s: float | None = None,
         allow_line_escape: bool = False,
     ) -> bool:
-        """Rechecks observation after lock contention before any nonzero hardware write."""
+        """Rejects stale epochs, observations and expired nonzero control calculations."""
         with self._control_lock:
-            if self._stop_requested.is_set() or epoch != self._control_epoch:
+            if (
+                self._stop_requested.is_set()
+                or self._shutting_down.is_set()
+                or epoch != self._control_epoch
+            ):
                 self._last_cmd = ZERO_VELOCITY_CMD
                 self._latest_plan = None
                 self._try_stop()
                 return False
-            if self._valid_camera_pose(self._world_model.own_pose(time.monotonic())):
-                self._hal.drive(cmd, now_s, allow_line_escape=allow_line_escape)
+            actuation_s = time.monotonic()
+            deadline_s = (
+                now_s + self._control_period_s if valid_until_s is None else valid_until_s
+            )
+            nonzero = any(value != 0.0 for value in (cmd.vx_mps, cmd.vy_mps, cmd.wz_radps))
+            if not self._valid_camera_pose(self._world_model.own_pose(actuation_s)):
+                reason = SafetyStopReason.POSE_LOST
+            elif nonzero and (
+                not math.isfinite(deadline_s)
+                or not math.isfinite(actuation_s)
+                or actuation_s > deadline_s
+            ):
+                reason = SafetyStopReason.CONTROL_DEADLINE
+                self._motion_reset_pending = True
+            else:
+                self._hal.drive(cmd, actuation_s, allow_line_escape=allow_line_escape)
+                self._watchdog_deadline_s = actuation_s + self._watchdog_timeout_s
                 return True
-            self._mark_safety_stop(SafetyStopReason.POSE_LOST)
-        self._trip_safety_stop(SafetyStopReason.POSE_LOST)
+            self._mark_safety_stop(reason)
+        self._trip_safety_stop(reason)
         return False
 
     def _on_web_stop(self) -> None:
@@ -743,36 +964,69 @@ class CollectorNode(Node):
         self._stop_requested.set()
         with self._control_lock:
             self._control_epoch += 1
+            self._planning_invalidation_pending = True
+            self._pending_mode = None
             self._manual.set_auto(False)
             self._last_cmd = ZERO_VELOCITY_CMD
             self._latest_plan = None
             if not self._safety_trip_pending.is_set():
                 self._stop_reason = SafetyStopReason.OPERATOR
-            self._hal.stop(time.monotonic())
+            self._watchdog_deadline_s = None
+            if not self._hal_closed:
+                self._hal.stop(time.monotonic())
 
-    def _on_web_mode(self, auto_enabled: bool) -> None:
-        """Rearms only after a fresh explicit request, valid pose and successful zero write."""
+    def _on_web_mode(self, auto_enabled: bool) -> int:
+        """Queues explicit mode intent after zero; only the FSM owner may acknowledge it."""
         self._stop_requested.set()
         with self._control_lock:
             self._control_epoch += 1
+            self._planning_invalidation_pending = True
+            self._pending_mode = None
             self._manual.set_auto(False)
             self._last_cmd = ZERO_VELOCITY_CMD
             self._latest_plan = None
+            if self._shutting_down.is_set():
+                raise PermissionError("Collector is shutting down")
             self._hal.stop(time.monotonic())
             if self._safety_trip_pending.is_set():
                 raise PermissionError(ERR_SAFETY_TRIP_PENDING)
             if not self._valid_camera_pose(self._world_model.own_pose(time.monotonic())):
                 self._stop_reason = SafetyStopReason.POSE_LOST
                 raise PermissionError(ERR_FRESH_POSE_REQUIRED)
-            self._traffic.reset()
-            self._manual.set_auto(auto_enabled)
-            self._stop_reason = None
-            self._stop_requested.clear()
+            if self._shutting_down.is_set():
+                raise PermissionError("Collector is shutting down")
+            self._next_mode_request_id += 1
+            request_id = self._next_mode_request_id
+            self._pending_mode = (request_id, self._control_epoch, auto_enabled)
+            self._mode_result = "pending"
+            return request_id
+
+    def _perception_status_payload(self) -> dict[str, object]:
+        """Labels applied bounds as assumptions, never as verified calibration.
+
+        Zero defaults describe an ideal model, not measured perfect perception.
+        Report the immutable configuration actually used by the FSM, not later
+        parameter edits that have not been applied to the controller.
+        """
+        config = self._perception_config
+        bounds = {
+            "source_latency_bound_s": config.source_latency_bound_s,
+            "position_error_bound_m": config.position_error_bound_m,
+            "heading_error_bound_rad": config.heading_error_bound_rad,
+        }
+        return {
+            "mode": (
+                "CONFIGURED_BOUNDS_UNVERIFIED" if any(bounds.values()) else "IDEAL_UNMEASURED"
+            ),
+            "calibration_verified": False,
+            **bounds,
+        }
 
     def _web_status_payload(self) -> dict[str, object]:
         """Builds JSON status, pose/angle, path, and cube coordinates for the web UI."""
         now_s = time.monotonic()
-        status = self._hal.status(now_s)
+        with self._control_lock:
+            status = self._hal.status(now_s)
         pose = self._world_model.own_pose(now_s)
         peer = self._world_model.peer_pose(now_s)
         age_s = self._world_model.world_age_s(now_s)
@@ -825,10 +1079,18 @@ class CollectorNode(Node):
         return {
             "robot_name": self._robot_name,
             "safety_stop_reason": self._stop_reason,
+            "perception_assumptions": self._perception_status_payload(),
             "position_valid": self._valid_camera_pose(pose),
             "auto_enabled": self._manual.auto_enabled,
             "hal_mode": status.mode.value,
             "fsm_state": self._fsm.state.value,
+            "planning_backend": "spawn_process",
+            "planning_worker_alive": self._planning_executor.is_alive,
+            "planning_status": (
+                self._fsm.planning_status.value if self._fsm.planning_status else None
+            ),
+            "execution_revoked": self._fsm.execution_revoked,
+            "mode_result": self._mode_result,
             "line_detected": status.line_detected,
             "pose_text": pose_text,
             "angle_text": angle_text,
@@ -858,9 +1120,27 @@ class CollectorNode(Node):
 
     def shutdown_hal(self) -> None:
         """Brakes motors and closes GPIO/I2C and web server handles on teardown."""
+        self._shutting_down.set()
+        self._stop_requested.set()
+        if self._watchdog_worker is not None and not self._watchdog_worker.close(
+            timeout_s=WATCHDOG_JOIN_TIMEOUT_S
+        ):
+            raise RuntimeError("Watchdog still using HAL; refusing concurrent close")
+        if not self._control_lock.acquire(timeout=WATCHDOG_JOIN_TIMEOUT_S):
+            raise RuntimeError("HAL still in use; refusing concurrent close")
+        try:
+            self._control_epoch += 1
+            self._manual.set_auto(False)
+            self._last_cmd = ZERO_VELOCITY_CMD
+            self._latest_plan = None
+            self._hal.close()
+            self._hal_closed = True
+        finally:
+            self._control_lock.release()
+        if not self._planning_executor.close():
+            raise RuntimeError("Planning process did not stop within shutdown budget")
         if self._web_server is not None:
             self._web_server.close()
-        self._hal.close()
 
 
 def main(args: list[str] | None = None) -> None:

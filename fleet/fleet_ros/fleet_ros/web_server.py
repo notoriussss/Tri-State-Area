@@ -121,8 +121,13 @@ let autoEnabled = false;
 let controlToken = null;
 let stopLatched = true;
 let stopPending = false;
+let modePending = false;
+let modePostPending = false;
+let modeAwaitingConfirmation = false;
 let localStop = true;
 let uiGeneration = 0;
+let statusPollSequence = 0;
+let lastAppliedStatusSequence = 0;
 const keys = new Set();
 const keyMap = { w:[1,0,0], s:[-1,0,0], a:[0,1,0], d:[0,-1,0], q:[0,0,1], e:[0,0,-1] };
 const canvas = document.getElementById('arenaCanvas');
@@ -151,6 +156,8 @@ async function sendStop() {
   localStop = true;
   stopLatched = true;
   stopPending = true;
+  modePending = false;
+  modeAwaitingConfirmation = false;
   feedback.textContent = 'STOP requested; awaiting controller acknowledgement';
   try {
     const data = await postJson('/api/stop', {});
@@ -171,22 +178,33 @@ async function sendStop() {
 }
 async function enableMode(auto) {
   clearInput();
-  if (stopPending) return;
+  if (stopPending || modePending || modePostPending) return;
   const generation = ++uiGeneration;
   localStop = true;
+  autoEnabled = false;
+  modePostPending = true;
+  modeAwaitingConfirmation = true;
   try {
     const data = await postJson('/api/mode', {auto});
     if (generation !== uiGeneration) return;
     controlToken = data.control_token;
     stopLatched = !!data.stop_latched;
-    localStop = stopLatched;
-    autoEnabled = auto;
-    feedback.textContent = 'Mode enabled explicitly';
+    modePending = !!data.mode_pending;
+    localStop = stopLatched || modePending;
+    autoEnabled = !localStop && auto;
+    feedback.textContent = modePending
+      ? 'Mode pending; awaiting controller validation. Motion remains inhibited.'
+      : (stopLatched ? 'Mode not enabled' : 'Mode enabled explicitly');
+    modeAwaitingConfirmation = modePending;
   } catch (e) {
     if (generation !== uiGeneration) return;
     stopLatched = true;
     localStop = true;
+    modePending = false;
+    modeAwaitingConfirmation = false;
     feedback.textContent = 'Mode not enabled: ' + e.message;
+  } finally {
+    modePostPending = false;
   }
 }
 function releaseInput() {
@@ -373,22 +391,40 @@ function renderCubesList(cubes, targetId) {
 
 setInterval(async () => {
   const generation = uiGeneration;
+  const pollSequence = ++statusPollSequence;
+  const tokenAtRequest = controlToken;
   try {
     const r = await fetch('/api/status');
     const s = await r.json();
-    if (generation !== uiGeneration) return;
-    if (!stopPending) {
-      controlToken = s.control_token;
-      stopLatched = !!s.stop_latched;
-      autoEnabled = !!s.auto_enabled;
-      if (stopLatched) localStop = true;
+    if (generation !== uiGeneration || tokenAtRequest !== controlToken
+        || pollSequence <= lastAppliedStatusSequence) return;
+    if (stopPending || modePostPending) return;
+    lastAppliedStatusSequence = pollSequence;
+    controlToken = s.control_token;
+    stopLatched = !!s.stop_latched;
+    modePending = !!s.mode_pending;
+    autoEnabled = !!s.auto_enabled && !stopLatched && !modePending;
+    if (stopLatched || modePending) localStop = true;
+    if (modeAwaitingConfirmation) {
+      if (modePending) {
+        feedback.textContent = 'Mode pending; awaiting controller validation.';
+      } else {
+        modeAwaitingConfirmation = false;
+        localStop = stopLatched;
+        feedback.textContent = stopLatched
+          ? 'Mode not enabled: ' + (s.mode_result || s.safety_stop_reason || 'rejected')
+          : 'Mode enabled explicitly by controller';
+      }
     }
     document.getElementById('safetyStopVal').textContent = s.safety_stop_reason || '';
     document.getElementById('robot').textContent = s.robot_name.toUpperCase();
     const badge = document.getElementById('modeBadge');
-    badge.textContent = autoEnabled ? 'AUTO' : 'MANUAL';
+    badge.textContent = modePending ? 'PENDING'
+      : (stopLatched ? 'STOPPED' : (autoEnabled ? 'AUTO' : 'MANUAL'));
     badge.className = 'badge ' + (autoEnabled ? 'auto' : '');
     const btn = document.getElementById('toggleAuto');
+    btn.disabled = modePending || modePostPending;
+    document.getElementById('resumeManual').disabled = modePending || modePostPending;
     btn.textContent = autoEnabled ? 'Pause AUTO (Switch to MANUAL)' : 'Start AUTO';
     btn.className = 'mode ' + (autoEnabled ? 'auto' : '');
     document.getElementById('halMode').textContent = s.hal_mode;
@@ -425,7 +461,7 @@ class CollectorWebServer:
         port: int = DEFAULT_WEB_PORT,
         get_status: Callable[[], dict[str, Any]],
         on_cmd: Callable[[float, float, float], None],
-        on_mode: Callable[[bool], None],
+        on_mode: Callable[[bool], int | None],
         on_stop: Callable[[], None],
     ) -> None:
         """Binds the HTTP server and starts a daemon thread to serve requests."""
@@ -445,6 +481,10 @@ class CollectorWebServer:
     def latch_stop(self) -> ControlStatus:
         """Shares the HTTP latch with onboard safety trips and invalidates queued requests."""
         return self._stop_gate.stop()
+
+    def complete_mode(self, request_id: int, commit: Callable[[], bool]) -> bool:
+        """Acknowledges a queued mode only after control-owner validation."""
+        return self._stop_gate.complete_mode(request_id, commit)
 
     def close(self) -> None:
         """Stops the HTTP server cleanly."""
