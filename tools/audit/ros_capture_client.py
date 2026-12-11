@@ -21,12 +21,20 @@ from .constants import (
 )
 
 
-def sources_ready(batch: dict, robot: str) -> bool:
-    """Requires recent world and selected-robot plan receipts on the bridge clock."""
-    return all(
-        0 <= batch.get("topics", {}).get(topic, {}).get("age_s", float("inf")) < SOURCE_MAX_AGE_S
-        for topic in (WORLD_TOPIC, plan_topic(robot))
+def sources_ready(batch: dict, robot: str, *, stopped_status: dict | None = None) -> bool:
+    """Requires fresh world plus plan, or a freshly fetched selected-controller stop latch."""
+    topics = batch.get("topics", {})
+
+    def recent(topic: str) -> bool:
+        return 0 <= topics.get(topic, {}).get("age_s", float("inf")) < SOURCE_MAX_AGE_S
+
+    status = stopped_status or {}
+    stopped = (
+        status.get("robot_name") == robot
+        and status.get("stop_latched") is True
+        and status.get("auto_enabled") is False
     )
+    return recent(WORLD_TOPIC) and (recent(plan_topic(robot)) or stopped)
 
 
 def align_event(
@@ -116,7 +124,12 @@ class _Drain:
             if event["kind"] == EventKind.MESSAGE:
                 topic = event["topic"]
                 self.totals[topic] = self.totals.get(topic, 0) + 1
-        if sources_ready(batch, self.recording.robot) and self.cursor.complete:
+        check_sources = getattr(
+            self.recording,
+            "ros_sources_ready",
+            lambda data: sources_ready(data, self.recording.robot),
+        )
+        if check_sources(batch) and self.cursor.complete:
             self.recording.good(ROS_SOURCE)
         else:
             self.recording.error(ROS_SOURCE, "ROS incomplete or world/plan stale")

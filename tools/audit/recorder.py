@@ -26,8 +26,9 @@ class Recording:
         self.ros_url = config.ros_url
         with upstream(config.ros_url + "/health") as response:
             self.ros_baseline = json.load(response)
-        if not sources_ready(self.ros_baseline, self.robot):
-            raise OSError("ROS world or selected plan is missing or stale")
+        self.ros_readiness = "not_ready"
+        if not self.ros_sources_ready(self.ros_baseline):
+            raise OSError("ROS world/plan stale and selected controller stop is unconfirmed")
         config.output_dir.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(config.output_dir).free < MIN_FREE_BYTES:
             raise OSError("Insufficient free space for capture")
@@ -45,9 +46,41 @@ class Recording:
         self._write_manifest()
         self._start_workers()
 
+    def ros_sources_ready(self, batch: dict) -> bool:
+        """Checks fresh receipts; absent plans require a new read-only controller latch check."""
+        self.ros_readiness = "not_ready"
+        if sources_ready(batch, self.robot):
+            self.ros_readiness = "world_and_plan"
+            return True
+        source = self.config.sources.get(self.robot, {})
+        if not source or source.get("video", False):
+            return False
+        before = time.monotonic()
+        try:
+            with upstream(source["url"]) as response:
+                status = json.load(response)
+        except (OSError, ValueError):
+            return False
+        elapsed = time.monotonic() - before
+        # Account for time spent fetching HTTP status on this same local clock.
+        current = dict(
+            batch,
+            topics={
+                topic: dict(info, age_s=info.get("age_s", float("inf")) + elapsed)
+                for topic, info in batch.get("topics", {}).items()
+            },
+        )
+        if not isinstance(status, dict) or not sources_ready(
+            current, self.robot, stopped_status=status
+        ):
+            return False
+        self.ros_readiness = "stopped_without_fresh_plan"
+        return True
+
     def _write_manifest(self) -> None:
         manifest = dict(
             schema_version=2,
+            initial_ros_readiness=self.ros_readiness,
             robot=self.robot,
             required_sources=self.config.required_sources,
             sources=self.config.sources,
@@ -105,7 +138,13 @@ class Recording:
                 for name, health in self.health.items()
             }
         ready = self.alive() and all(sources[name]["ok"] for name in self.config.required_sources)
-        return dict(active=self.alive(), ready=ready, sources=sources, folder=str(self.folder))
+        return dict(
+            active=self.alive(),
+            ready=ready,
+            sources=sources,
+            ros_readiness=self.ros_readiness,
+            folder=str(self.folder),
+        )
 
     @staticmethod
     def _source_ready(health: dict, now: float) -> bool:

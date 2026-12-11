@@ -68,8 +68,13 @@ controls:
 python -m tools.audit.recorder tools/audit/config.local.json
 ```
 
-The recorder checks recent world/selected-plan receipts and disk space before opening a
-capture. It writes health to the terminal. Start recording **before** an independently
+The recorder checks recent world receipts and disk space before opening a capture.
+Normally it also requires a recent selected-robot plan. A missing/stale plan is accepted
+only after a fresh GET to the configured source named exactly `ferb` or `phineas` confirms
+that robot's `stop_latched=true` and `auto_enabled=false`. This check is repeated while
+plans are absent; failure or rearming without a fresh plan makes readiness false.
+The manifest and health label this state `stopped_without_fresh_plan`; it is not proof
+of physical braking or a complete plan stream. No control request is sent. It writes health to the terminal. Start recording **before** an independently
 authorized run and check coverage; `ready` describes capture inputs, not motor safety.
 Ctrl+C or the configured duration closes the camera files and drains the ROS stop barrier.
 The maximum capture duration is 420 seconds; each camera is limited to 550 MB.

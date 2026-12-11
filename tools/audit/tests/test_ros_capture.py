@@ -313,3 +313,33 @@ def test_should_end_write_failure_invalidates_summary(tmp_path: Path) -> None:
     batch = {"epoch": "one", "head": 0, "now_ns": 100, "topics": {}, "events": []}
     client.record_ros(Recording(), lambda *a: io.StringIO(json.dumps(batch)))
     assert json.loads((tmp_path / "ros-summary.json").read_text())["complete"] is False
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        {"robot_name": "ferb", "stop_latched": True, "auto_enabled": False},
+    ],
+)
+def test_should_allow_missing_plan_only_with_explicit_stopped_status(status: dict) -> None:
+    """Allows passive pre-run capture using a fresh selected-controller latch receipt."""
+    batch = {"topics": {"/world/state": {"age_s": 0.1}}}
+    assert client.sources_ready(batch, "ferb", stopped_status=status)
+    batch["topics"]["/world/state"]["age_s"] = 5
+    assert not client.sources_ready(batch, "ferb", stopped_status=status)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        {},
+        {"robot_name": "phineas", "stop_latched": True, "auto_enabled": False},
+        {"robot_name": "ferb", "stop_latched": False, "auto_enabled": False},
+        {"robot_name": "ferb", "stop_latched": True, "auto_enabled": True},
+        {"robot_name": "ferb", "stop_latched": "true", "auto_enabled": False},
+    ],
+)
+def test_should_reject_unproven_stopped_state(status: dict) -> None:
+    """Does not treat silence, another robot or an unlatched mode as stopped."""
+    batch = {"topics": {"/world/state": {"age_s": 0.1}}}
+    assert not client.sources_ready(batch, "ferb", stopped_status=status)
