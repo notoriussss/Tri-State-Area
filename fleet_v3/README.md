@@ -117,6 +117,21 @@ robots would wait at the pre-zone forever.
   `Origin` equal to the panel `Host` (or no `Origin`, as with `curl`) and finite numbers; this
   blocks cross-site requests from other pages open in the operator's browser. Mode changes are
   queued and applied by the control loop.
+- **Overhead radar:** `CUBE` hazards (blue/yellow) are ignored by the obstacle guard, because the
+  robot pushes those cubes on purpose and the overhead radar reports the carried cube as an
+  obstacle in front of the scoop; red cubes are still checked from their positions.
+- **Peer robot:** the obstacle guard also stops motion toward the peer when the centers are closer
+  than `0.30 m` (scoop tip measured `0.145 m` ahead of the pose by the overhead team), in every
+  state except `LEAVE` and line escapes. The coordinator lets a higher-priority robot hold its
+  course, so without this check a pusher could drive into a peer with no room to step aside.
+- **Zone exclusion:** `0.65 m` from the notch (was `0.55 m`), so a robot waiting with a cube stays
+  clear of the peer reversing out to `x = 0.80 m`; the two pre-zone lanes are only `0.09 m`
+  apart. An empty robot that must clear the notch may use any of the four single-axis steps
+  that does not bring it closer to the notch (it used to try only a sidestep or a reverse).
+- **Perry heartbeat echo:** after Perry answers `/zone/release`, `/zone/occupant` messages that
+  still name this robot are ignored until the occupant changes or a new request is granted.
+  Perry's bridge publishes from a status snapshot polled every `0.4 s`, and the stale echo used
+  to trigger a burst of rejected releases.
 - There is no documented hardware watchdog on the Fusion HAT+: keep a physical power switch on
   the motor battery for the two-robot trials.
 
