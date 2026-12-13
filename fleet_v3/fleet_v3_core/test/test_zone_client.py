@@ -41,3 +41,38 @@ def test_should_manage_lease_grant_renewal_and_release_cleanly() -> None:
     assert delivered is True
     assert color == "yellow"
     assert is_call_expired(1.0, 4.1, timeout_s=3.0) is True
+
+
+def test_should_ignore_stale_own_occupant_echo_after_release_is_acknowledged() -> None:
+    zc = ZoneClient("ferb")
+    zc.update(want=True)
+    zc.accept_grant()
+    zc.request_release(CubeColor.YELLOW)
+    zc.pop_release()
+
+    zc.acknowledge_release()
+    zc.update(occupant="ferb")
+
+    assert zc.holds_zone is False
+    assert zc.should_release() is False
+
+
+def test_should_trust_own_occupant_again_after_occupant_changes() -> None:
+    zc = ZoneClient("ferb")
+    zc.accept_grant()
+    zc.acknowledge_release()
+
+    zc.update(occupant="perry")
+    zc.update(occupant="ferb")
+
+    assert zc.holds_zone is True
+
+
+def test_should_hold_zone_when_new_request_is_granted_after_release() -> None:
+    zc = ZoneClient("ferb")
+    zc.accept_grant()
+    zc.acknowledge_release()
+
+    zc.accept_grant()
+
+    assert zc.holds_zone is True

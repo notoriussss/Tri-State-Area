@@ -123,9 +123,9 @@ def test_should_execute_safe_deadlock_reverse_after_waiting_beyond_timeout() -> 
     assert after.evasion_cmd is not None and after.evasion_cmd.vx_mps < 0.0
 
 
-def test_should_enforce_055m_zone_exclusion_when_peer_holds_delivery_zone() -> None:
+def test_should_enforce_065m_zone_exclusion_when_peer_holds_delivery_zone() -> None:
     coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.FERB.value))
-    near_notch = Pose2D(0.75, 0.31, 0.0)
+    near_notch = Pose2D(0.56, 0.31, 0.0)
 
     dec = coord.evaluate(
         near_notch,
@@ -138,3 +138,43 @@ def test_should_enforce_055m_zone_exclusion_when_peer_holds_delivery_zone() -> N
     assert dec.situation == TrafficSituation.ZONE_EXCLUSION
     assert dec.action == TrafficAction.WAIT
     assert dec.must_wait is True
+
+
+def test_should_clear_zone_with_any_safe_step_when_sidestep_and_reverse_are_blocked() -> None:
+    coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.PHINEAS.value))
+    # Empty robot facing west near the notch: a red cube blocks the strafe away from the peer
+    # and reversing would drive it east into the notch; only stepping forward (west) clears.
+    own = Pose2D(0.95, 0.39, math.pi)
+    peer = Pose2D(0.72, 0.20, 0.0)
+    peer_plan = PlanSnapshot("ferb", PlannerState.DELIVER, 4, None, (), 2.0)
+
+    dec = coord.evaluate(
+        own,
+        peer,
+        own_state=PlannerState.IDLE,
+        now_s=2.0,
+        red_cubes_xy=((0.95, 0.53),),
+        peer_plan=peer_plan,
+    )
+
+    assert dec.situation == TrafficSituation.ZONE_EXCLUSION
+    assert dec.action == TrafficAction.CLEAR_ZONE
+    assert dec.must_wait is False
+    assert dec.evasion_cmd is not None
+    assert dec.evasion_cmd.vx_mps > 0.0
+
+
+def test_should_wait_in_zone_exclusion_when_carrying_a_cube() -> None:
+    coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.PHINEAS.value))
+    peer_plan = PlanSnapshot("ferb", PlannerState.LEAVE, 4, None, (), 2.0)
+
+    dec = coord.evaluate(
+        Pose2D(0.70, 0.40, 0.0),
+        Pose2D(0.95, 0.31, math.pi),
+        own_state=PlannerState.PUSH,
+        now_s=2.0,
+        peer_plan=peer_plan,
+    )
+
+    assert dec.action == TrafficAction.WAIT
+    assert dec.evasion_cmd is None

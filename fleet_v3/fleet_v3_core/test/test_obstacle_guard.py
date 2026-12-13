@@ -112,3 +112,80 @@ def test_should_use_overhead_radar_hazard_when_more_severe_than_red_cubes() -> N
     assert decision.level == ObstacleLevel.STOP
     assert decision.nearest_kind == ObstacleKind.ROBOT.value
     assert decision.cmd == ZERO_VELOCITY_CMD
+
+
+def test_should_keep_pushing_when_radar_stop_comes_from_a_pushable_cube() -> None:
+    guard = ObstacleGuard()
+    push_cmd = VelocityCmd(0.12, 0.0, 0.05)
+    radar = RobotObstacles(
+        name="ferb",
+        sectors_m=(0.05,) * 8,
+        level=ObstacleLevel.STOP,
+        nearest_kind=ObstacleKind.CUBE.value,
+        nearest_dist_m=0.05,
+        nearest_bearing_rad=0.0,
+    )
+
+    decision = guard.filter(
+        push_cmd,
+        now_s=5.0,
+        own_pose=Pose2D(0.50, 0.30, 0.0),
+        radar=radar,
+    )
+
+    assert decision.level == ObstacleLevel.CLEAR
+    assert decision.cmd == push_cmd
+
+
+def test_should_stop_forward_push_into_close_peer_robot() -> None:
+    guard = ObstacleGuard()
+
+    decision = guard.filter(
+        VelocityCmd(0.12, 0.0, 0.0),
+        now_s=1.0,
+        own_pose=Pose2D(0.60, 0.30, 0.0),
+        peer_pose=Pose2D(0.80, 0.30, 0.0),
+    )
+
+    assert decision.level == ObstacleLevel.STOP
+    assert decision.nearest_kind == ObstacleKind.ROBOT.value
+    assert decision.cmd == ZERO_VELOCITY_CMD
+
+
+def test_should_allow_motion_away_from_or_beside_close_peer_robot() -> None:
+    guard = ObstacleGuard()
+    own = Pose2D(0.60, 0.30, 0.0)
+    peer_ahead = Pose2D(0.80, 0.30, 0.0)
+    peer_abeam = Pose2D(0.60, 0.48, 0.0)
+    reverse_cmd = VelocityCmd(-0.10, 0.0, 0.0)
+    forward_cmd = VelocityCmd(0.12, 0.0, 0.0)
+
+    away = guard.filter(reverse_cmd, now_s=1.0, own_pose=own, peer_pose=peer_ahead)
+    beside = guard.filter(forward_cmd, now_s=1.1, own_pose=own, peer_pose=peer_abeam)
+
+    assert away.cmd == reverse_cmd
+    assert beside.cmd == forward_cmd
+
+
+def test_should_still_stop_for_red_cube_when_radar_reports_only_a_pushable_cube() -> None:
+    guard = ObstacleGuard(ObstacleGuardConfig(stop_radius_m=0.12))
+    radar = RobotObstacles(
+        name="ferb",
+        sectors_m=(0.05,) * 8,
+        level=ObstacleLevel.STOP,
+        nearest_kind=ObstacleKind.CUBE.value,
+        nearest_dist_m=0.05,
+        nearest_bearing_rad=0.0,
+    )
+
+    decision = guard.filter(
+        VelocityCmd(0.12, 0.0, 0.0),
+        now_s=5.0,
+        own_pose=Pose2D(0.40, 0.35, 0.0),
+        radar=radar,
+        red_cubes_xy=((0.48, 0.35),),
+    )
+
+    assert decision.level == ObstacleLevel.STOP
+    assert decision.nearest_kind == ObstacleKind.RED_CUBE.value
+    assert decision.cmd == ZERO_VELOCITY_CMD
