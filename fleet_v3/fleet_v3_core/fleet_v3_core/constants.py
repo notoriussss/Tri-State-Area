@@ -50,9 +50,17 @@ DEFAULT_MAX_WHEEL_SPEED_MPS: float = 0.24
 # Safety, timing, and loop rates
 ROBOT_SAFETY_RADIUS_M: float = 0.17
 PEER_COLLISION_ALERT_M: float = 0.34
-ZONE_EXCLUSION_RADIUS_M: float = 0.55
+# Keeps a waiting robot's scoop and cube (front at x ~0.64 m) clear of the peer reversing out of
+# the notch to leave_clear_x 0.80 m (rear at ~0.71 m): the two pre-zone lanes are only 0.09 m
+# apart and each chassis is 0.161 m wide. 0.55 m let them overlap by 2-3 cm in simulation.
+ZONE_EXCLUSION_RADIUS_M: float = 0.65
 RED_STOP_RADIUS_M: float = 0.12
 RED_SLOW_RADIUS_M: float = 0.17
+# Center-to-center distances to the peer robot. The overhead team measured the scoop tip 0.145 m
+# ahead of the robot center (overhead_core ROBOT_SCOOP_REACH_M, 2026-12-10), so two scoops facing
+# each other touch at ~0.29 m.
+PEER_GUARD_STOP_RADIUS_M: float = 0.30
+PEER_GUARD_SLOW_RADIUS_M: float = 0.38
 HAL_WATCHDOG_TIMEOUT_S: float = 0.30
 HAL_WATCHDOG_PERIOD_S: float = 0.05
 HAL_WATCHDOG_JOIN_TIMEOUT_S: float = 0.50
@@ -334,3 +342,4 @@ class TrafficAction(StrEnum):
     SIDESTEP_STARBOARD = "sidestep_starboard"
     WAIT = "wait"
     DEADLOCK_REVERSE = "deadlock_reverse"
+    CLEAR_ZONE = "clear_zone"

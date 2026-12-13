@@ -131,7 +131,7 @@ class ZoneServiceBridge:
             self._node.get_logger().warning(f"Zone request error: {exc}")
             return
         if response.granted:
-            self.client.update(occupant=self._robot_name)
+            self.client.accept_grant()
         elif response.holder:
             self.client.update(occupant=str(response.holder))
 
@@ -145,8 +145,9 @@ class ZoneServiceBridge:
         except Exception as exc:
             self._node.get_logger().warning(f"Zone release error: {exc}")
             return
-        if response.ok and self.client.holds_zone:
-            self.client.update(occupant="")
-            self._node.get_logger().info(
-                f"Zone released at {time.monotonic():.1f}s delivered={self._rel_sent[0]}"
-            )
+        # ok=False means Perry no longer lists us as holder: either way we do not hold it.
+        self.client.acknowledge_release()
+        self._node.get_logger().info(
+            f"Zone released at {time.monotonic():.1f}s ok={response.ok} "
+            f"delivered={self._rel_sent[0]}"
+        )

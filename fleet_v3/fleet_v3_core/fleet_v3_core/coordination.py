@@ -215,39 +215,25 @@ class PeerCoordinator:
     ) -> CoordinationDecision:
         dist_m = _peer_dist(own_pose, peer_pose)
         is_carrying = own_state in (PlannerState.PUSH, PlannerState.REQUEST_ZONE)
-        if not is_carrying and peer_pose is not None and dist_m < self._cfg.alert_distance_m:
-            dx = peer_pose.x_m - own_pose.x_m
-            dy = peer_pose.y_m - own_pose.y_m
-            peer_lat_m = -math.sin(own_pose.theta_rad) * dx + math.cos(own_pose.theta_rad) * dy
-            strafe_sign = -1.0 if peer_lat_m >= 0.0 else 1.0
-            if _is_body_step_safe(
-                own_pose,
-                (0.0, strafe_sign * ZONE_CLEAR_STEP_M),
-                red_cubes_xy=red_cubes_xy,
-                arena=self._cfg.arena,
-                peer_pose=peer_pose,
-            ):
-                return CoordinationDecision(
-                    situation=TrafficSituation.ZONE_EXCLUSION,
-                    action=TrafficAction.SIDESTEP_STARBOARD,
-                    must_wait=False,
-                    evasion_cmd=pure_strafe(strafe_sign, self._cfg.sidestep_speed_mps),
-                    peer_distance_m=dist_m,
-                )
-
+        is_peer_close = peer_pose is not None and dist_m < self._cfg.alert_distance_m
         is_blocking_notch = own_pose.x_m > ZONE_NOTCH_CLEAR_X_M
-        if not is_carrying and is_blocking_notch and _is_body_step_safe(
-            own_pose,
-            (-ZONE_CLEAR_STEP_M, 0.0),
-            red_cubes_xy=red_cubes_xy,
-            arena=self._cfg.arena,
-            peer_pose=peer_pose,
-        ):
+        should_clear = not is_carrying and (is_peer_close or is_blocking_notch)
+        clear_step = (
+            _pick_zone_clear_step(
+                own_pose,
+                peer_pose,
+                red_cubes_xy=red_cubes_xy,
+                cfg=self._cfg,
+            )
+            if should_clear
+            else None
+        )
+        if clear_step is not None:
             return CoordinationDecision(
                 situation=TrafficSituation.ZONE_EXCLUSION,
-                action=TrafficAction.DEADLOCK_REVERSE,
+                action=TrafficAction.CLEAR_ZONE,
                 must_wait=False,
-                evasion_cmd=pure_straight(-self._cfg.deadlock_reverse_speed_mps),
+                evasion_cmd=clear_step,
                 peer_distance_m=dist_m,
             )
 
@@ -503,6 +489,57 @@ def _pick_deadlock_escape(
         )
         if peer_d > best_dist:
             best_dist = peer_d
+            best_cmd = cmd
+    return best_cmd
+
+
+def _notch_dist(xy: Point2D) -> float:
+    return math.hypot(ZONE_GREEN_LINE_X_M - xy[0], DEFAULT_DELIVER_SLOT_Y_M - xy[1])
+
+
+def _pick_zone_clear_step(
+    own_pose: Pose2D,
+    peer_pose: Pose2D | None,
+    *,
+    red_cubes_xy: tuple[Point2D, ...],
+    cfg: CoordinationConfig,
+) -> VelocityCmd | None:
+    """Picks the safe single-axis step that best clears the notch and the peer.
+
+    Only sidestep and reverse used to be tried, so an empty robot boxed in by a red cube
+    and the peer waited in the delivering robot's path. Any of the four body steps may be
+    used now, as long as it does not bring the robot closer to the notch.
+    """
+    step = ZONE_CLEAR_STEP_M
+    speed = cfg.sidestep_speed_mps
+    candidates = (
+        ((-step, 0.0), pure_straight(-speed)),
+        ((0.0, -step), pure_strafe(-1.0, speed)),
+        ((0.0, step), pure_strafe(1.0, speed)),
+        ((step, 0.0), pure_straight(speed)),
+    )
+    start_notch_m = _notch_dist((own_pose.x_m, own_pose.y_m))
+    best_cmd: VelocityCmd | None = None
+    best_score = -math.inf
+    for delta_xy, cmd in candidates:
+        end_xy = _project_body_step(own_pose, delta_xy)
+        is_moving_away = _notch_dist(end_xy) >= start_notch_m
+        is_safe = is_moving_away and _is_body_step_safe(
+            own_pose,
+            delta_xy,
+            red_cubes_xy=red_cubes_xy,
+            arena=cfg.arena,
+            peer_pose=peer_pose,
+        )
+        if not is_safe:
+            continue
+        peer_m = 0.0 if peer_pose is None else math.hypot(
+            peer_pose.x_m - end_xy[0],
+            peer_pose.y_m - end_xy[1],
+        )
+        score = _notch_dist(end_xy) + peer_m
+        if score > best_score:
+            best_score = score
             best_cmd = cmd
     return best_cmd
 

@@ -132,6 +132,7 @@ class ZoneClient:
         self._pending_release: bool = False
         self._last_request_s: float | None = None
         self._prev_occupant: str = ""
+        self._is_ignoring_own_echo: bool = False
 
     @property
     def holds_zone(self) -> bool:
@@ -157,7 +158,10 @@ class ZoneClient:
         gate_closed: bool | None = None,
     ) -> None:
         """Updates client state from FSM wishes, /zone/occupant, or /perry/state."""
-        if occupant is not None:
+        is_stale_own_echo = self._is_ignoring_own_echo and occupant == self.robot_name
+        if occupant is not None and not is_stale_own_echo:
+            if occupant != self.robot_name:
+                self._is_ignoring_own_echo = False
             if self._prev_occupant and not occupant:
                 self._last_request_s = None
             self.occupant = occupant
@@ -213,6 +217,24 @@ class ZoneClient:
         self.delivered = False
         self.delivered_color = ""
         return delivered, color
+
+    def acknowledge_release(self) -> None:
+        """Records Perry's answer to /zone/release: this robot no longer holds the zone.
+
+        Perry's bridge publishes /zone/occupant from a status snapshot polled every 0.4 s,
+        so heartbeats naming this robot can still arrive after the release. They are
+        ignored until the occupant changes or a new request is granted; otherwise the
+        robot would believe it holds the zone again and send a burst of extra releases.
+        """
+        self._is_ignoring_own_echo = True
+        if self.holds_zone:
+            self.occupant = ""
+            self._prev_occupant = ""
+
+    def accept_grant(self) -> None:
+        """Records a granted /zone/request: this robot holds the zone lease."""
+        self._is_ignoring_own_echo = False
+        self.update(occupant=self.robot_name)
 
     def restore_release(self, *, delivered: bool, color: str) -> None:
         """Re-queues a release after an unanswered /zone/release timeout."""

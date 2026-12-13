@@ -273,6 +273,7 @@ class CollectorNode(Node):
                 own_pose=own_pose,
                 radar=self._world_model.own_obstacles(now_s),
                 red_cubes_xy=red_xy,
+                peer_pose=self._world_model.peer_pose(now_s),
             )
             self._last_guard = decision
             cmd = decision.cmd
