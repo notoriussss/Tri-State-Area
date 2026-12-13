@@ -43,3 +43,34 @@ def test_should_return_zero_when_manual_command_expires_or_auto_toggles() -> Non
     assert stale == ZERO_VELOCITY_CMD
     assert ctrl.auto_enabled is True
     assert ctrl.current_cmd(now_s=6.05) == ZERO_VELOCITY_CMD
+
+
+def test_should_queue_mode_request_until_control_loop_consumes_it() -> None:
+    ctrl = ManualControlState(auto_enabled=False)
+
+    ctrl.request_auto(True)
+    still_manual = ctrl.auto_enabled
+    first = ctrl.consume_mode_request()
+    second = ctrl.consume_mode_request()
+
+    assert still_manual is False
+    assert first is True
+    assert second is None
+
+
+def test_should_keep_latest_mode_request_when_several_arrive() -> None:
+    ctrl = ManualControlState(auto_enabled=False)
+
+    ctrl.request_auto(True)
+    ctrl.request_auto(False)
+
+    assert ctrl.consume_mode_request() is False
+
+
+def test_should_zero_manual_command_at_once_when_manual_is_requested() -> None:
+    ctrl = ManualControlState(ManualControlConfig(cmd_timeout_s=0.30))
+    ctrl.set_normalized_cmd(1.0, 0.0, 0.0, now_s=1.0)
+
+    ctrl.request_auto(False)
+
+    assert ctrl.current_cmd(now_s=1.05) == ZERO_VELOCITY_CMD

@@ -17,6 +17,7 @@ from fleet_v3_core.types import (
     Pose2D,
     RobotObservation,
     RobotSensors,
+    VelocityCmd,
     VirtualSensorsSnapshot,
     WorldSnapshot,
 )
@@ -197,6 +198,27 @@ def test_should_execute_3step_line_escape_when_black_line_is_detected() -> None:
     assert out_back.allow_line_escape is True and out_back.cmd.vx_mps < 0.0
     assert out_turn.allow_line_escape is True and out_turn.cmd.wz_radps != 0.0
     assert out_done.state == PlannerState.IDLE
+
+
+def test_should_escape_forward_when_hal_applied_reverse_before_the_line() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    cubes = (CubeObservation(5, CubeColor.YELLOW, 0.50, 0.31, 0.95),)
+    pose = Pose2D(0.20, 0.31, 0.0)
+    guard_retreat = VelocityCmd(-0.09, 0.0, 0.0)
+    _set_scene(world, now_s=1.0, robot=pose, cubes=cubes)
+    fsm.step(world, CycleInputs(1.0, 0.05, False))
+
+    _set_scene(world, now_s=1.10, robot=pose, cubes=cubes)
+    fsm.step(
+        world,
+        CycleInputs(1.10, 0.05, line_detected=True, last_applied_cmd=guard_retreat),
+    )
+    _set_scene(world, now_s=1.35, robot=pose, cubes=cubes)
+    out_back = fsm.step(world, CycleInputs(1.35, 0.05, line_detected=False))
+
+    assert out_back.allow_line_escape is True
+    assert out_back.cmd.vx_mps > 0.0
 
 
 def test_should_stop_on_pose_loss_and_resume_cleanly_when_camera_returns() -> None:
