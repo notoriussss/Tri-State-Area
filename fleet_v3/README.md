@@ -23,6 +23,11 @@ Legacy `fleet/` and `fleetV2/` are untouched.
   - `hal_motors.py`, `hal_line.py`, `hal_guard.py`, `kinematics.py`, `manual_control.py`:
     Fusion HAT+ (I2C) / Cokoino GPIO driver, TCRT5000 black-line safety stop, `300 ms`
     watchdog, and `:8081` manual teleop controller.
+  - `hal_watchdog.py`: Runs the `300 ms` watchdog on its own thread, so a hung control loop
+    (slow A*, blocked I2C) still brakes the motors. The ROS executor runs every timer on one
+    thread, so a watchdog timer would hang with the loop it supervises.
+  - `web_guard.py`: Validates panel requests that move the robot (JSON media type, same
+    Origin as the panel host, finite numbers only).
 - **`fleet_v3_ros/`** — Thin ROS 2 Lyrical adapters:
   - `collector_node.py`: Wires `/world/state`, `/world/sensors`, `/zone/*`, `/perry/state`,
     `/<robot>/plan`, `/<robot>/status`, and `/<robot>/pose_lost` at 20 Hz.
@@ -34,10 +39,26 @@ Legacy `fleet/` and `fleetV2/` are untouched.
 
 | Panel | URL | Role |
 |---|---|---|
-| Phineas onboard UI | `http://192.168.1.100:8081/` | Phineas (blue) live map, telemetry, MANUAL/AUTO, teleop |
-| Ferb onboard UI | `http://192.168.1.109:8081/` | Ferb (yellow) live map, telemetry, MANUAL/AUTO, teleop |
-| Overhead viewer | `http://192.168.1.107:8082/` | Overhead camera homography, cube & robot detections |
-| Perry arbiter panel | `http://localhost:8083/` | Delivery zone lease, Perry arm state, delivery counter |
+| Phineas onboard UI | `http://phineas.local:8081/` | Phineas (blue) live map, telemetry, MANUAL/AUTO, teleop |
+| Ferb onboard UI | `http://ferb.local:8081/` | Ferb (yellow) live map, telemetry, MANUAL/AUTO, teleop |
+| Overhead viewer | `http://localhost:8082/` (overhead PC) | Overhead camera homography, cube & robot detections |
+| Perry arbiter panel | `http://localhost:8083/` (overhead PC) | Delivery zone lease, Perry arm state, delivery counter |
+
+## Networking (no fixed IPs)
+
+The robots move between Wi-Fi networks and always get their address by DHCP, so this stack
+never pins an IP:
+
+- **Add each network once** with `bash fleet_v3/scripts/add_wifi.sh "SSID" "PASSWORD"`; the Pi
+  joins whichever is in range.
+- **Reach the robots by name** through mDNS (avahi): `phineas.local`, `ferb.local`. The name is
+  the Pi hostname; `setup_pi.sh` warns if it does not match the robot.
+- **ROS 2 discovery** needs no address either (`ROS_DOMAIN_ID=0`, multicast on the same subnet).
+  Only when a network blocks multicast does the overhead PC need the robots' current IPs in
+  `overhead/wsl/robots.env` (`ROS_STATIC_PEERS`) and `overhead/overhead_ros/config/robots.yaml`.
+  `setup_pi.sh` and `run_collector.sh` print the current DHCP address for that case.
+- The panel accepts commands from any of those names or addresses: it only checks that the
+  browser `Origin` equals the `Host` the page was loaded from.
 
 ## Build & Test
 
@@ -54,18 +75,50 @@ colcon build --base-paths interfaces fleet_v3
 source install/setup.bash
 ```
 
-## Launching on Raspberry Pi 5
+## Setting up and launching on Raspberry Pi 5
+
+One-time setup on each Pi (installs `lgpio`, `smbus2`, `gpiozero`, avahi/mDNS, enables I2C and
+builds `interfaces` + `fleet_v3`), then reboot:
 
 ```bash
-# On Ferb (192.168.1.109)
-ROS_DOMAIN_ID=0 ros2 launch fleet_v3_ros collector.launch.py robot:=ferb
+bash ~/Tri-State-Area/fleet_v3/scripts/setup_pi.sh ferb      # or phineas
+```
 
-# On Phineas (192.168.1.100)
-ROS_DOMAIN_ID=0 ros2 launch fleet_v3_ros collector.launch.py robot:=phineas
+Start the collector. The script first stops any `collector_node` still running from `fleet`,
+`fleetV2` or a previous `fleet_v3` (they share port `8081` and the `/<robot>/plan` topic):
+
+```bash
+bash ~/Tri-State-Area/fleet_v3/scripts/run_collector.sh ferb
+bash ~/Tri-State-Area/fleet_v3/scripts/run_collector.sh phineas
+```
+
+From a laptop (Windows PowerShell or Linux), in the background with a log:
+
+```bash
+ssh ferb@ferb.local "setsid -f bash ~/Tri-State-Area/fleet_v3/scripts/run_collector.sh ferb > /tmp/collector_ferb.log 2>&1 < /dev/null"
+ssh ferb@ferb.local "pkill -f '[c]ollector_node'"     # stop
+ssh ferb@ferb.local "cat /tmp/collector_ferb.log"     # log
 ```
 
 Both robots boot in `MANUAL` (`auto_enabled: false`) for safety. Verify the overhead map
-and manual teleop on `:8081`, then switch to `AUTO` from the dashboard.
+and manual teleop on `:8081`, then switch to `AUTO` from the dashboard. With the real Perry,
+press `Habilitar zona (FREE)` on its panel first: it boots in `STOP` with the gate closed and the
+robots would wait at the pre-zone forever.
+
+## Safety behavior
+
+- **Watchdog:** a dedicated thread brakes the motors if no command reaches the HAL for
+  `watchdog_timeout_s` (`0.30 s`), even if the ROS control callback is stuck.
+- **Black line:** the sensor is read once per control cycle, so `line_confirm_reads: 2` means two
+  consecutive cycles (~50 ms). On the line the HAL only applies pure rotations or motion opposite
+  to the last command it actually applied (after obstacle and traffic filters), in AUTO and in
+  MANUAL alike; a strafe or reverse that keeps crossing the line is blocked.
+- **Web panel:** `POST /api/cmd` and `/api/mode` require `Content-Type: application/json`, an
+  `Origin` equal to the panel `Host` (or no `Origin`, as with `curl`) and finite numbers; this
+  blocks cross-site requests from other pages open in the operator's browser. Mode changes are
+  queued and applied by the control loop.
+- There is no documented hardware watchdog on the Fusion HAT+: keep a physical power switch on
+  the motor battery for the two-robot trials.
 
 ## ROS Parameters (`config/ferb.yaml`, `config/phineas.yaml`)
 
@@ -87,7 +140,9 @@ and manual teleop on `:8081`, then switch to `AUTO` from the dashboard.
 ## Real-Arena Acceptance Checklist
 
 1. **Manual sanity:** Drive with WASD/QE on `:8081`, confirm smooth motion, TCRT5000 line
-   stop (`stopped_line`), and `300 ms` watchdog brake on key release.
+   stop (`stopped_line`), and `300 ms` watchdog brake on key release. With the wheels off the
+   floor, drive forward and run `pkill -9 -f '[c]ollector_node'`: confirm what the motors do
+   (no hardware watchdog is documented, so this decides whether the power switch is mandatory).
 2. **Live map check:** With `overhead_node` (`:8082`) and `perry_sim_node` (`:8083`) running,
    confirm blue/yellow/red cubes, both robots, and preview A* paths appear on `:8081`.
 3. **Single-robot trial:** Run Ferb alone with 3 yellow + 2 red cubes; confirm 3/3
