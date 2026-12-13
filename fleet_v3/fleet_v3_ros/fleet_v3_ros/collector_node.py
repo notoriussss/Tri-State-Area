@@ -17,6 +17,7 @@ from fleet_v3_core.coordination import (
     PeerCoordinator,
 )
 from fleet_v3_core.hal_line import adc_counts_to_mv
+from fleet_v3_core.hal_watchdog import HalWatchdog
 from fleet_v3_core.manual_control import ManualControlConfig, ManualControlState
 from fleet_v3_core.mission import MissionConfig
 from fleet_v3_core.obstacle_guard import GuardDecision, ObstacleGuard, ObstacleGuardConfig
@@ -96,6 +97,7 @@ class CollectorNode(Node):
             ObstacleGuardConfig(stop_radius_m=self._red_radius_m)
         )
         self._hal, self._line_sensor = build_node_hal(self)
+        self._watchdog = HalWatchdog(self._hal)
         self._manual = ManualControlState(
             ManualControlConfig(
                 cmd_timeout_s=float(self.get_parameter("watchdog_timeout_s").value)
@@ -111,6 +113,7 @@ class CollectorNode(Node):
         self._web_server = self._build_web_server()
         self._create_ros_interfaces()
         self._create_timers()
+        self._watchdog.start()
         self.get_logger().info(f"fleet_v3 CollectorNode up for {self._robot_name}.")
 
     def _build_fsm(self) -> CollectorStateMachine:
@@ -161,7 +164,6 @@ class CollectorNode(Node):
         plan_hz = float(self.get_parameter("plan_rate_hz").value)
         stat_hz = float(self.get_parameter("status_rate_hz").value)
         self.create_timer(1.0 / ctrl_hz, self._on_control_tick)
-        self.create_timer(1.0 / ctrl_hz, self._on_watchdog_tick)
         self.create_timer(1.0 / plan_hz, self._on_publish_plan)
         self.create_timer(1.0 / stat_hz, self._on_publish_status)
 
@@ -180,66 +182,86 @@ class CollectorNode(Node):
     def _on_perry(self, msg: RobotState) -> None:
         self._zone_bridge.on_perry_gate(bool(msg.gate_closed))
 
-    def _track_pose_lost(self, own_pose: Pose2D | None, now_s: float) -> tuple[bool, float]:
+    def _update_pose_lost(self, own_pose: Pose2D | None, now_s: float) -> None:
+        # Only the control loop writes this timer; other threads read it.
         if own_pose is not None:
             self._pose_lost_since_s = None
-            return False, 0.0
+            return
         if self._pose_lost_since_s is None:
             self._pose_lost_since_s = now_s
-        lost_s = max(0.0, now_s - self._pose_lost_since_s)
+
+    def _pose_lost_state(self, now_s: float) -> tuple[bool, float]:
+        since_s = self._pose_lost_since_s
+        if since_s is None:
+            return False, 0.0
+        lost_s = max(0.0, now_s - since_s)
         return lost_s >= POSE_LOST_REPORT_S, lost_s
+
+    def _apply_mode_request(self, now_s: float) -> None:
+        auto_request = self._manual.consume_mode_request()
+        if auto_request is None:
+            return
+        self._manual.set_auto(auto_request)
+        if not auto_request:
+            self._fsm.reset()
+        self._hal.stop(now_s)
 
     def _on_control_tick(self) -> None:
         now_s = time.monotonic()
         dt_s = max(0.0, now_s - self._last_tick_s)
         self._last_tick_s = now_s
+        self._apply_mode_request(now_s)
+        line_detected = self._hal.sample_line()
         own_pose = self._world_model.own_pose(now_s)
-        self._track_pose_lost(own_pose, now_s)
+        self._update_pose_lost(own_pose, now_s)
 
         if not self._manual.auto_enabled:
-            self._active_plan = None
-            self._coordinator.reset()
-            self._obstacle_guard.reset()
-            self._last_guard = None
-            self._last_coord = None
-            cmd = self._manual.current_cmd(now_s)
-            self._hal.drive(cmd, now_s, allow_line_escape=cmd.vx_mps <= 0.0)
+            self._run_manual_cycle(now_s)
             return
 
+        self._run_auto_cycle(
+            now_s,
+            dt_s=dt_s,
+            own_pose=own_pose,
+            line_detected=line_detected,
+        )
+
+    def _run_manual_cycle(self, now_s: float) -> None:
+        self._active_plan = None
+        self._coordinator.reset()
+        self._obstacle_guard.reset()
+        self._last_guard = None
+        self._last_coord = None
+        # The HAL accepts only motion opposite to the one that reached the line.
+        self._hal.drive(
+            self._manual.current_cmd(now_s),
+            now_s,
+            allow_line_escape=True,
+        )
+
+    def _run_auto_cycle(
+        self,
+        now_s: float,
+        *,
+        dt_s: float,
+        own_pose: Pose2D | None,
+        line_detected: bool,
+    ) -> None:
         cubes = self._world_model.all_cubes(now_s)
         red_xy = tuple((c.x_m, c.y_m) for c in cubes if c.color == CubeColor.RED)
-        traffic_must_wait = False
-        traffic_evasion_cmd = None
-        if own_pose is not None:
-            coord = self._coordinator.evaluate(
-                own_pose,
-                self._world_model.peer_pose(now_s),
-                own_state=self._fsm.state,
-                now_s=now_s,
-                red_cubes_xy=red_xy,
-                peer_plan=self._peer_plan,
-                zone_occupant=self._zone_bridge.client.occupant,
-                overhead_alert=self._world_model.has_virtual_event(
-                    VirtualSensorEvent.NEAR_ROBOT.value,
-                    now_s,
-                ),
-            )
-            self._last_coord = coord
-            traffic_must_wait = coord.must_wait
-            traffic_evasion_cmd = coord.evasion_cmd
-        else:
-            self._last_coord = None
-
+        coord = self._evaluate_traffic(own_pose, now_s, red_xy)
+        self._last_coord = coord
         inputs = CycleInputs(
             now_s=now_s,
             dt_s=dt_s,
-            line_detected=self._hal.line(),
+            line_detected=line_detected,
             peer_plan=self._peer_plan,
             zone_granted=self._zone_bridge.is_granted(now_s),
             zone_ready=self._zone_bridge.is_ready_to_enter(now_s),
             delivery_slot_xy=select_free_delivery_slot(cubes),
-            traffic_must_wait=traffic_must_wait,
-            traffic_evasion_cmd=traffic_evasion_cmd,
+            traffic_must_wait=coord is not None and coord.must_wait,
+            traffic_evasion_cmd=coord.evasion_cmd if coord is not None else None,
+            last_applied_cmd=self._hal.last_motion_cmd,
         )
         out = self._fsm.step(self._world_model, inputs)
         self._active_plan = out.plan
@@ -266,8 +288,27 @@ class CollectorNode(Node):
             now_s=now_s,
         )
 
-    def _on_watchdog_tick(self) -> None:
-        self._hal.tick(time.monotonic())
+    def _evaluate_traffic(
+        self,
+        own_pose: Pose2D | None,
+        now_s: float,
+        red_xy: tuple[tuple[float, float], ...],
+    ) -> CoordinationDecision | None:
+        if own_pose is None:
+            return None
+        return self._coordinator.evaluate(
+            own_pose,
+            self._world_model.peer_pose(now_s),
+            own_state=self._fsm.state,
+            now_s=now_s,
+            red_cubes_xy=red_xy,
+            peer_plan=self._peer_plan,
+            zone_occupant=self._zone_bridge.client.occupant,
+            overhead_alert=self._world_model.has_virtual_event(
+                VirtualSensorEvent.NEAR_ROBOT.value,
+                now_s,
+            ),
+        )
 
     def _on_publish_plan(self) -> None:
         if self._manual.auto_enabled and self._active_plan is not None:
@@ -279,7 +320,7 @@ class CollectorNode(Node):
     def _on_publish_status(self) -> None:
         now_s = time.monotonic()
         status = self._hal.status(now_s)
-        is_lost, _ = self._track_pose_lost(self._world_model.own_pose(now_s), now_s)
+        is_lost, _ = self._pose_lost_state(now_s)
         if is_lost and status.mode != RobotMode.STOPPED_LINE:
             status = RobotStatusSnapshot(
                 status.line_detected,
@@ -319,17 +360,16 @@ class CollectorNode(Node):
         )
 
     def _on_web_mode(self, auto_enabled: bool) -> None:
-        self._manual.set_auto(auto_enabled)
-        if not auto_enabled:
-            self._fsm.reset()
-        self._hal.stop(time.monotonic())
+        # Runs on an HTTP thread: queue the change for the control loop, which owns the
+        # state machine and the HAL.
+        self._manual.request_auto(auto_enabled)
 
     def _web_status_payload(self) -> dict[str, object]:
         now_s = time.monotonic()
         status = self._hal.status(now_s)
         pose = self._world_model.own_pose(now_s)
-        is_lost, lost_s = self._track_pose_lost(pose, now_s)
-        ao_counts = self._line_sensor.analog_counts()
+        is_lost, lost_s = self._pose_lost_state(now_s)
+        ao_counts = self._line_sensor.last_analog_counts()
         line_label = "BLACK" if status.line_detected else "white"
         if ao_counts is not None:
             line_label = f"{line_label} ({adc_counts_to_mv(ao_counts)} mV)"
@@ -365,6 +405,7 @@ class CollectorNode(Node):
         """Brakes motors and closes GPIO/I2C and web server handles on teardown."""
         if self._web_server is not None:
             self._web_server.close()
+        self._watchdog.stop()
         self._hal.close()
 
 

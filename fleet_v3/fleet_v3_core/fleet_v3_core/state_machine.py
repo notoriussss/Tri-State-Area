@@ -29,7 +29,6 @@ from fleet_v3_core.constants import (
     DEFAULT_LINE_STOP_S,
     DEFAULT_LINE_TURN_S,
     DEFAULT_MAX_RECOVER_RETRIES,
-    DEFAULT_POS_TOLERANCE_M,
     DEFAULT_PRE_ZONE_ARRIVAL_M,
     DEFAULT_RECOVER_BACKUP_M,
     DEFAULT_RECOVER_SPEED_MPS,
@@ -108,6 +107,8 @@ class CycleInputs:
     delivery_slot_xy: Point2D | None = None
     traffic_must_wait: bool = False
     traffic_evasion_cmd: VelocityCmd | None = None
+    last_applied_cmd: VelocityCmd | None = None
+    """Last moving command the HAL actually applied, after guard and traffic filters."""
 
 
 @dataclass(frozen=True)
@@ -494,7 +495,11 @@ class CollectorStateMachine:
     def _step_line_escape(self, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
         if self._line_started_s is None:
             self._line_started_s = inputs.now_s
-            self._line_escape_cmd = self._opposite_escape_cmd()
+            reference_cmd = self._last_drive_cmd
+            if inputs.last_applied_cmd is not None:
+                # Filters may have reversed the planner command; trust what the HAL applied.
+                reference_cmd = inputs.last_applied_cmd
+            self._line_escape_cmd = self._opposite_escape_cmd(reference_cmd)
             to_center = math.atan2(ARENA_CENTER_Y_M - own.y_m, ARENA_CENTER_X_M - own.x_m)
             self._line_turn_dir = 1.0 if wrap_angle(to_center - own.theta_rad) >= 0.0 else -1.0
             self._motion.reset()
@@ -526,11 +531,12 @@ class CollectorStateMachine:
             self.reset()
         return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
 
-    def _opposite_escape_cmd(self) -> VelocityCmd:
+    def _opposite_escape_cmd(self, reference_cmd: VelocityCmd) -> VelocityCmd:
+        """Returns a single-axis command opposite to the motion that reached the line."""
         spd = self._cfg.line_escape_speed_mps
-        if abs(self._last_drive_cmd.vy_mps) > abs(self._last_drive_cmd.vx_mps):
-            return VelocityCmd(0.0, -math.copysign(spd, self._last_drive_cmd.vy_mps), 0.0)
-        if self._last_drive_cmd.vx_mps < 0.0:
+        if abs(reference_cmd.vy_mps) > abs(reference_cmd.vx_mps):
+            return VelocityCmd(0.0, -math.copysign(spd, reference_cmd.vy_mps), 0.0)
+        if reference_cmd.vx_mps < 0.0:
             return pure_straight(spd)
         return pure_straight(-spd)
 

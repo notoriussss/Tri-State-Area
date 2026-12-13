@@ -94,6 +94,8 @@ class BlackConfirm:
 class LineSensorBackend:
     """Abstract interface for the onboard bottom line sensor."""
 
+    _last_ao_counts: int | None = None
+
     def is_black(self) -> bool:
         """Returns True when black tape is confirmed under the sensor."""
         raise NotImplementedError
@@ -105,6 +107,14 @@ class LineSensorBackend:
     def analog_counts(self) -> int | None:
         """Returns raw 12-bit ADC counts, or None when ADC is unavailable."""
         raise NotImplementedError
+
+    def last_analog_counts(self) -> int | None:
+        """Returns the ADC counts cached by the latest is_black() sample without I/O.
+
+        Other threads (the web panel) read this cache so they never touch the shared
+        I2C bus while the control loop is driving the motors.
+        """
+        return self._last_ao_counts
 
     def close(self) -> None:
         """Releases GPIO and I2C resources."""
@@ -128,6 +138,7 @@ class FakeLineSensor(LineSensorBackend):
 
     def is_black(self) -> bool:
         """Evaluates the injected reading through the shared confirmation filter."""
+        self._last_ao_counts = self._ao_counts
         ao_mv = adc_counts_to_mv(self._ao_counts) if self._ao_counts is not None else None
         raw_black = is_raw_black(
             self._do_value,
@@ -206,10 +217,10 @@ class Tcrt5000LineSensor(LineSensorBackend):
     def is_black(self) -> bool:
         """Samples DO and optional AO, updating the consecutive-read debounce filter."""
         ao_mv: int | None = None
-        if self._config.black_mv is not None:
-            counts = self.analog_counts()
-            if counts is not None:
-                ao_mv = adc_counts_to_mv(counts)
+        counts = self.analog_counts()
+        self._last_ao_counts = counts
+        if self._config.black_mv is not None and counts is not None:
+            ao_mv = adc_counts_to_mv(counts)
 
         raw_black = is_raw_black(
             self.raw_value(),

@@ -11,10 +11,29 @@ from http.server import (
 from pathlib import Path
 from typing import Any
 
+from fleet_v3_core.web_guard import (
+    WebRequestError,
+    is_json_content_type,
+    is_same_origin,
+    parse_mode_body,
+    parse_teleop_body,
+)
+
 DEFAULT_WEB_HOST: str = "0.0.0.0"
 DEFAULT_WEB_PORT: int = 8081
 STATIC_INDEX_PATH: Path = Path(__file__).with_name("static") / "index.html"
 MAX_BODY_BYTES: int = 4096
+CMD_PATH: str = "/api/cmd"
+MODE_PATH: str = "/api/mode"
+STATUS_PATH: str = "/api/status"
+INDEX_PATH: str = "/"
+HEADER_CONTENT_TYPE: str = "Content-Type"
+HEADER_CONTENT_LENGTH: str = "Content-Length"
+HEADER_ORIGIN: str = "Origin"
+HEADER_HOST: str = "Host"
+HTML_CONTENT_TYPE: str = "text/html; charset=utf-8"
+JSON_CONTENT_TYPE: str = "application/json"
+OK_BODY: bytes = b'{"ok":true}'
 
 
 def load_index_html() -> bytes:
@@ -66,53 +85,69 @@ class CollectorWebServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 """Serves the HTML dashboard and JSON status payload."""
-                if self.path == "/":
-                    self._send_bytes(index_bytes, "text/html; charset=utf-8")
+                if self.path == INDEX_PATH:
+                    self._send_bytes(index_bytes, HTML_CONTENT_TYPE)
                     return
 
-                if self.path == "/api/status":
+                if self.path == STATUS_PATH:
                     payload = json.dumps(get_status()).encode("utf-8")
-                    self._send_bytes(payload, "application/json")
+                    self._send_bytes(payload, JSON_CONTENT_TYPE)
                     return
 
                 self.send_error(HTTPStatus.NOT_FOUND)
 
             def do_POST(self) -> None:  # noqa: N802
                 """Handles manual teleop velocity and AUTO/MANUAL mode requests."""
-                length = min(
-                    MAX_BODY_BYTES,
-                    max(0, int(self.headers.get("Content-Length", "0"))),
+                if self.path not in (CMD_PATH, MODE_PATH):
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+
+                if not is_json_content_type(self.headers.get(HEADER_CONTENT_TYPE)):
+                    self.send_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                    return
+
+                is_allowed_origin = is_same_origin(
+                    self.headers.get(HEADER_ORIGIN),
+                    self.headers.get(HEADER_HOST),
                 )
-                raw = self.rfile.read(length) if length > 0 else b"{}"
+                if not is_allowed_origin:
+                    self.send_error(HTTPStatus.FORBIDDEN)
+                    return
+
                 try:
-                    data = json.loads(raw.decode("utf-8"))
-                except ValueError:
+                    self._dispatch_post(self._read_json_body())
+                except WebRequestError:
                     self.send_error(HTTPStatus.BAD_REQUEST)
                     return
 
-                if self.path == "/api/cmd":
-                    raw_speed = data.get("speed")
-                    speed_ratio = float(raw_speed) if raw_speed is not None else None
+                self._send_bytes(OK_BODY, JSON_CONTENT_TYPE)
+
+            def _read_json_body(self) -> object:
+                try:
+                    declared = int(self.headers.get(HEADER_CONTENT_LENGTH, "0"))
+                    length = min(MAX_BODY_BYTES, max(0, declared))
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    return json.loads(raw.decode("utf-8"))
+                except ValueError as exc:
+                    raise WebRequestError(str(exc)) from exc
+
+            def _dispatch_post(self, data: object) -> None:
+                if self.path == CMD_PATH:
+                    req = parse_teleop_body(data)
                     on_cmd(
-                        float(data.get("vx", 0.0)),
-                        float(data.get("vy", 0.0)),
-                        float(data.get("wz", 0.0)),
-                        speed_ratio=speed_ratio,
+                        req.vx_ratio,
+                        req.vy_ratio,
+                        req.wz_ratio,
+                        speed_ratio=req.speed_ratio,
                     )
-                    self._send_bytes(b'{"ok":true}', "application/json")
                     return
 
-                if self.path == "/api/mode":
-                    on_mode(bool(data.get("auto", False)))
-                    self._send_bytes(b'{"ok":true}', "application/json")
-                    return
-
-                self.send_error(HTTPStatus.NOT_FOUND)
+                on_mode(parse_mode_body(data))
 
             def _send_bytes(self, payload: bytes, content_type: str) -> None:
                 self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(payload)))
+                self.send_header(HEADER_CONTENT_TYPE, content_type)
+                self.send_header(HEADER_CONTENT_LENGTH, str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
 
