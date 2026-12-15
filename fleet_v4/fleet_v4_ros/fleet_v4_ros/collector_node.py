@@ -1,9 +1,11 @@
 """Clean ROS 2 collector node onboard Phineas and Ferb (fleet_v4)."""
 
+import logging
 import time
 
 import rclpy
 from fleet_v4_core.arena_map import ArenaMapConfig, default_pre_zone_xy
+from fleet_v4_core.border_guard import limit_reverse_near_border
 from fleet_v4_core.constants import (
     PEER_PLAN_TIMEOUT_S,
     POSE_LOST_REPORT_S,
@@ -93,6 +95,8 @@ class CollectorNode(Node):
             enabled=bool(self.get_parameter("front_camera_enabled").value),
             device_index=int(self.get_parameter("front_camera_device").value),
             target_color=self._target_color,
+            vflip=bool(self.get_parameter("front_camera_vflip").value),
+            hflip=bool(self.get_parameter("front_camera_hflip").value),
         )
         self._coordinator = PeerCoordinator(
             CoordinationConfig(
@@ -290,6 +294,9 @@ class CollectorNode(Node):
             self._obstacle_guard.reset()
             self._last_guard = None
 
+        if not out.allow_line_escape:
+            cmd = limit_reverse_near_border(cmd, own_pose)
+
         self._hal.drive(cmd, now_s, allow_line_escape=out.allow_line_escape)
         self._zone_bridge.sync(
             want_zone=out.want_zone,
@@ -357,6 +364,7 @@ class CollectorNode(Node):
             get_status=self._web_status_payload,
             on_cmd=self._on_web_cmd,
             on_mode=self._on_web_mode,
+            get_front_camera_jpeg=self._front_camera.latest_jpeg,
         )
 
     def _on_web_cmd(
@@ -414,6 +422,8 @@ class CollectorNode(Node):
                 last_coord=self._last_coord,
                 red_radius_m=self._red_radius_m,
                 delivered_count=self._fsm.delivered_count,
+                front_camera_active=self._front_camera.is_active(now_s),
+                front_camera_text=self._front_camera.status_text(now_s),
             )
         )
 
@@ -428,6 +438,10 @@ class CollectorNode(Node):
 
 def main(args: list[str] | None = None) -> None:
     """Entry point for fleet_v4_ros collector_node."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(name)s] %(levelname)s: %(message)s",
+    )
     rclpy.init(args=args)
     node = CollectorNode()
     try:

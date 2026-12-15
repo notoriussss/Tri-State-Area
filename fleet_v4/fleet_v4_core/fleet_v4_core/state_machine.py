@@ -29,7 +29,9 @@ from fleet_v4_core.constants import (
     DEFAULT_DELIVER_TURN_RADPS,
     DEFAULT_EXCLUSION_TTL_S,
     DEFAULT_LEAVE_CLEAR_X_M,
+    DEFAULT_LEAVE_SETTLE_S,
     DEFAULT_LEAVE_SPEED_MPS,
+    DEFAULT_LINE_BACKUP_MAX_S,
     DEFAULT_LINE_BACKUP_S,
     DEFAULT_LINE_ESCAPE_SPEED_MPS,
     DEFAULT_LINE_STOP_S,
@@ -92,6 +94,7 @@ class StateMachineConfig:
     pre_zone_arrival_m: float = DEFAULT_PRE_ZONE_ARRIVAL_M
     deliver_align_tol_rad: float = DEFAULT_DELIVER_ALIGN_TOL_RAD
     deliver_max_robot_x_m: float = DEFAULT_DELIVER_MAX_ROBOT_X_M
+    leave_settle_s: float = DEFAULT_LEAVE_SETTLE_S
     leave_speed_mps: float = DEFAULT_LEAVE_SPEED_MPS
     leave_clear_x_m: float = DEFAULT_LEAVE_CLEAR_X_M
     recover_backup_m: float = DEFAULT_RECOVER_BACKUP_M
@@ -100,6 +103,7 @@ class StateMachineConfig:
     exclusion_ttl_s: float = DEFAULT_EXCLUSION_TTL_S
     line_stop_s: float = DEFAULT_LINE_STOP_S
     line_backup_s: float = DEFAULT_LINE_BACKUP_S
+    line_backup_max_s: float = DEFAULT_LINE_BACKUP_MAX_S
     line_turn_s: float = DEFAULT_LINE_TURN_S
     line_escape_speed_mps: float = DEFAULT_LINE_ESCAPE_SPEED_MPS
     default_delivery_slot: Point2D = (DEFAULT_DELIVER_SLOT_X_M, DEFAULT_DELIVER_SLOT_Y_M)
@@ -167,7 +171,11 @@ class CollectorStateMachine:
         self._recover_start_xy: Point2D | None = None
         self._recover_retries: dict[int, int] = {}
         self._excluded_until_s: dict[int, float] = {}
+        self._leave_started_s: float | None = None
         self._line_started_s: float | None = None
+        self._line_backup_started_s: float | None = None
+        self._line_white_since_s: float | None = None
+        self._line_turn_started_s: float | None = None
         self._line_escape_cmd: VelocityCmd = ZERO_VELOCITY_CMD
         self._line_turn_dir: float = 1.0
         self._last_drive_cmd: VelocityCmd = ZERO_VELOCITY_CMD
@@ -189,22 +197,27 @@ class CollectorStateMachine:
         self._approach_no_progress_s = 0.0
         self._last_approach_tick_s = None
         self._recover_start_xy = None
+        self._leave_started_s = None
         self._line_started_s = None
+        self._line_backup_started_s = None
+        self._line_white_since_s = None
+        self._line_turn_started_s = None
         self._motion.reset()
 
     def step(self, world: WorldModel, inputs: CycleInputs) -> CycleOutput:
         """Executes one deterministic control cycle and returns CycleOutput."""
         self._prune_exclusions(inputs.now_s)
         own_pose = world.own_pose(inputs.now_s)
+        # Escape the physical border even if the camera lost the robot at the image edge.
+        if self._line_started_s is not None or inputs.line_detected:
+            self._last_approach_tick_s = None
+            return self._step_line_escape(own_pose, inputs)
+
         if own_pose is None:
             self._last_approach_tick_s = None
             self.state = PlannerState.STOPPED
             self._motion.reset()
             return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
-
-        if self._line_started_s is not None or inputs.line_detected:
-            self._last_approach_tick_s = None
-            return self._step_line_escape(own_pose, inputs)
 
         if inputs.traffic_evasion_cmd is not None:
             self._last_approach_tick_s = None
@@ -517,17 +530,23 @@ class CollectorStateMachine:
             target_color=self._cfg.mission.target_color,
             last_xy=self._last_cube_xy,
         )
+        commit_x_m = max(ZONE_GREEN_LINE_X_M + DELIVER_ZONE_COMMIT_DEPTH_M, slot[0])
         if cube is not None:
             self._cube_occluded_since_s = None
             self.target_cube_id = cube.cube_id
             self._last_cube_xy = (cube.x_m, cube.y_m)
             if (
                 is_cube_in_delivery_zone((cube.x_m, cube.y_m))
-                and cube.x_m >= ZONE_GREEN_LINE_X_M + DELIVER_ZONE_COMMIT_DEPTH_M
+                and cube.x_m >= commit_x_m
             ):
                 self._deliver_cube_confirmed = True
-                self.state = PlannerState.LEAVE
-                return self._step_leave(world, own, inputs)
+                return self._enter_leave(
+                    own,
+                    inputs,
+                    world=world,
+                    cube=cube,
+                    reason="cube_committed",
+                )
             if not is_cube_in_scoop(own, (cube.x_m, cube.y_m)):
                 # Never keep a sticky scoop flag after a visible slip (handoff 3 §2.3).
                 self._deliver_cube_confirmed = False
@@ -553,8 +572,13 @@ class CollectorStateMachine:
 
         if own.x_m >= self._cfg.deliver_max_robot_x_m:
             self._deliver_cube_confirmed = self._deliver_saw_cube_in_scoop
-            self.state = PlannerState.LEAVE
-            return self._step_leave(world, own, inputs)
+            return self._enter_leave(
+                own,
+                inputs,
+                world=world,
+                cube=cube,
+                reason="robot_max_x",
+            )
 
         desired_rad = math.atan2(slot[1] - own.y_m, slot[0] - own.x_m)
         err_rad = wrap_angle(desired_rad - own.theta_rad)
@@ -582,6 +606,26 @@ class CollectorStateMachine:
             want_zone=True,
         )
 
+    def _enter_leave(
+        self,
+        own: Pose2D,
+        inputs: CycleInputs,
+        *,
+        world: WorldModel,
+        cube: CubeObservation | None,
+        reason: str,
+    ) -> CycleOutput:
+        cube_label = f"{cube.x_m:.3f}m" if cube is not None else "none"
+        LOGGER.info(
+            "DELIVER -> LEAVE (%s): own_x=%.3fm cube_x=%s",
+            reason,
+            own.x_m,
+            cube_label,
+        )
+        self.state = PlannerState.LEAVE
+        self._leave_started_s = inputs.now_s
+        return self._step_leave(world, own, inputs)
+
     def _step_leave(self, world: WorldModel, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
         is_left_event = world.has_virtual_event(VirtualSensorEvent.LEFT_ZONE.value, inputs.now_s)
         is_clear = own.x_m <= self._cfg.leave_clear_x_m and not world.is_own_in_zone(inputs.now_s)
@@ -597,6 +641,11 @@ class CollectorStateMachine:
                 release_zone=True,
                 delivered_color=color,
             )
+
+        if self._leave_started_s is None:
+            self._leave_started_s = inputs.now_s
+        if inputs.now_s - self._leave_started_s < self._cfg.leave_settle_s:
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, want_zone=True)
 
         return self._emit(pure_straight(-self._cfg.leave_speed_mps), inputs.now_s, want_zone=True)
 
@@ -623,33 +672,72 @@ class CollectorStateMachine:
 
         return self._emit(pure_straight(-self._cfg.recover_speed_mps), inputs.now_s)
 
-    def _step_line_escape(self, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
-        if self._line_started_s is None:
-            self._line_started_s = inputs.now_s
-            reference_cmd = self._last_drive_cmd
-            if inputs.last_applied_cmd is not None:
-                # Filters may have reversed the planner command; trust what the HAL applied.
-                reference_cmd = inputs.last_applied_cmd
-            self._line_escape_cmd = self._opposite_escape_cmd(reference_cmd)
-            to_center = math.atan2(ARENA_CENTER_Y_M - own.y_m, ARENA_CENTER_X_M - own.x_m)
+    def _start_line_escape(self, own: Pose2D | None, inputs: CycleInputs) -> None:
+        self._line_started_s = inputs.now_s
+        self._line_backup_started_s = None
+        self._line_white_since_s = None
+        self._line_turn_started_s = None
+        reference_cmd = self._last_drive_cmd
+        if inputs.last_applied_cmd is not None:
+            # Filters may have reversed the planner command; trust what the HAL applied.
+            reference_cmd = inputs.last_applied_cmd
+        self._line_escape_cmd = self._opposite_escape_cmd(reference_cmd)
+        if own is not None:
+            to_center = math.atan2(
+                ARENA_CENTER_Y_M - own.y_m,
+                ARENA_CENTER_X_M - own.x_m,
+            )
             self._line_turn_dir = 1.0 if wrap_angle(to_center - own.theta_rad) >= 0.0 else -1.0
-            self._motion.reset()
+        self._motion.reset()
 
-        elapsed_s = inputs.now_s - self._line_started_s
-        stop_end = self._cfg.line_stop_s
-        backup_end = stop_end + self._cfg.line_backup_s
-        turn_end = backup_end + self._cfg.line_turn_s
+    def _finish_line_escape(self, own: Pose2D | None, inputs: CycleInputs) -> CycleOutput:
+        self._line_started_s = None
+        self._line_backup_started_s = None
+        self._line_white_since_s = None
+        self._line_turn_started_s = None
+        if self.state != PlannerState.LEAVE:
+            self.reset()
+        if own is None:
+            self.state = PlannerState.STOPPED
+        return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
 
-        if elapsed_s < stop_end:
-            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, override_state=PlannerState.RECOVER)
-        if elapsed_s < backup_end:
+    def _step_line_escape(self, own: Pose2D | None, inputs: CycleInputs) -> CycleOutput:
+        if self._line_started_s is None:
+            self._start_line_escape(own, inputs)
+
+        stop_elapsed_s = inputs.now_s - self._line_started_s
+        if stop_elapsed_s < self._cfg.line_stop_s:
             return self._emit(
-                self._line_escape_cmd,
+                ZERO_VELOCITY_CMD,
                 inputs.now_s,
                 override_state=PlannerState.RECOVER,
-                allow_line_escape=True,
             )
-        if elapsed_s < turn_end:
+
+        if self._line_turn_started_s is None:
+            if self._line_backup_started_s is None:
+                self._line_backup_started_s = inputs.now_s
+            if inputs.line_detected:
+                self._line_white_since_s = None
+            elif self._line_white_since_s is None:
+                self._line_white_since_s = inputs.now_s
+
+            has_cleared_white = (
+                self._line_white_since_s is not None
+                and (inputs.now_s - self._line_white_since_s) >= self._cfg.line_backup_s
+            )
+            has_hit_backup_cap = (
+                inputs.now_s - self._line_backup_started_s
+            ) >= self._cfg.line_backup_max_s
+            if not (has_cleared_white or has_hit_backup_cap):
+                return self._emit(
+                    self._line_escape_cmd,
+                    inputs.now_s,
+                    override_state=PlannerState.RECOVER,
+                    allow_line_escape=True,
+                )
+            self._line_turn_started_s = inputs.now_s
+
+        if inputs.now_s - self._line_turn_started_s < self._cfg.line_turn_s:
             return self._emit(
                 pure_turn(self._line_turn_dir, DEFAULT_STAR_TURN_RADPS),
                 inputs.now_s,
@@ -657,10 +745,7 @@ class CollectorStateMachine:
                 allow_line_escape=True,
             )
 
-        self._line_started_s = None
-        if self.state != PlannerState.LEAVE:
-            self.reset()
-        return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+        return self._finish_line_escape(own, inputs)
 
     def _opposite_escape_cmd(self, reference_cmd: VelocityCmd) -> VelocityCmd:
         """Returns a single-axis command opposite to the motion that reached the line."""

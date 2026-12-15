@@ -41,6 +41,12 @@ SEGMENT_SAMPLE_STEP_M: float = 0.02
 # Robot chassis and mecanum geometry
 ROBOT_CHASSIS_LENGTH_M: float = 0.186
 ROBOT_CHASSIS_WIDTH_M: float = 0.161
+# Body rear sits behind the roof-arrow centroid; measure on each robot before tuning down.
+ROBOT_REAR_REACH_M: float = 0.14
+# Stop gap kept between the robot rear and the inner tape edge so reversing never exits.
+REVERSE_BORDER_STOP_M: float = 0.03
+# Start scaling down backward speed early enough to brake smoothly before REVERSE_BORDER_STOP_M.
+REVERSE_BORDER_SLOW_M: float = 0.15
 CUBE_SIZE_M: float = 0.025
 WHEEL_RADIUS_M: float = 0.0325
 HALF_WHEELBASE_M: float = 0.0605
@@ -137,8 +143,13 @@ APPROACH_PROGRESS_MIN_RAD: float = 0.15
 DEFAULT_DELIVER_ALIGN_TOL_RAD: float = 0.14
 DEFAULT_DELIVER_TURN_RADPS: float = 0.55
 DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S: float = 1.50
-DELIVER_ZONE_COMMIT_DEPTH_M: float = 0.015
-DEFAULT_DELIVER_MAX_ROBOT_X_M: float = 1.13
+# Push past green line >= half cube (0.0125 m) + overhead pose error (~0.015 m) + margin.
+DELIVER_ZONE_COMMIT_DEPTH_M: float = 0.04
+# Robot center cap in DELIVER: scoop sits ~0.145 m ahead (shorter on Ferb), so allow
+# reaching commit depth without cutting off early while keeping chassis inside the notch.
+DEFAULT_DELIVER_MAX_ROBOT_X_M: float = 1.14
+# Brief brake pause in LEAVE before reversing so the scoop does not drag the cube back.
+DEFAULT_LEAVE_SETTLE_S: float = 0.20
 DEFAULT_LEAVE_SPEED_MPS: float = 0.12
 DEFAULT_LEAVE_CLEAR_X_M: float = 0.80
 DEFAULT_RECOVER_BACKUP_M: float = 0.12
@@ -147,6 +158,8 @@ DEFAULT_MAX_RECOVER_RETRIES: int = 2
 DEFAULT_EXCLUSION_TTL_S: float = 15.0
 DEFAULT_LINE_STOP_S: float = 0.20
 DEFAULT_LINE_BACKUP_S: float = 0.50
+# Upper bound on black-line reverse so a stuck sensor cannot back up forever.
+DEFAULT_LINE_BACKUP_MAX_S: float = 2.0
 DEFAULT_LINE_TURN_S: float = 0.60
 DEFAULT_LINE_ESCAPE_SPEED_MPS: float = 0.10
 

@@ -45,6 +45,11 @@
                 border-radius: 8px; padding: 8px; border: 1px solid #334155; }
   .cube-row { display: flex; justify-content: space-between; padding: 2px 0; }
   .tag { margin-left: 6px; font-size: 0.76rem; font-weight: 700; }
+  .cam-img { width: 100%; height: auto; border-radius: 8px; border: 1px solid #334155;
+             background: #020617; display: none; }
+  .cam-empty { width: 100%; padding: 36px 12px; text-align: center; font-size: 0.85rem;
+               color: #64748b; background: #020617; border-radius: 8px;
+               border: 1px dashed #334155; box-sizing: border-box; }
 </style>
 </head>
 <body>
@@ -88,6 +93,12 @@
 </div>
 
 <div class="card">
+  <h2><span>Onboard Front Camera</span><span id="frontCamBadge" class="badge">OFFLINE</span></h2>
+  <img id="frontCamImg" class="cam-img" alt="Onboard front camera feed">
+  <div id="frontCamEmpty" class="cam-empty">Waiting for onboard camera frames...</div>
+</div>
+
+<div class="card">
   <div style="font-size:0.85rem;color:#94a3b8">
     Hold buttons or keyboard: W/S forward/back, A/D strafe, Q/E rotate, Space stop
   </div>
@@ -119,6 +130,12 @@ speedSlider.addEventListener('input', () => {
 });
 const canvas = document.getElementById('arenaCanvas');
 const ctx = canvas.getContext('2d');
+const frontCamImg = document.getElementById('frontCamImg');
+const frontCamEmpty = document.getElementById('frontCamEmpty');
+const frontCamBadge = document.getElementById('frontCamBadge');
+let frontCamBusy = false;
+let frontCamActive = false;
+let lastFrontCamFetchMs = 0;
 const cubeColors = { blue: '#3b82f6', yellow: '#eab308', red: '#ef4444' };
 
 async function postJson(url, body) {
@@ -418,10 +435,34 @@ setInterval(async () => {
     lostEl.textContent = s.pose_lost ? ('YES (' + s.pose_lost_s.toFixed(1) + ' s)') : 'no';
     lostEl.style.color = s.pose_lost ? '#f87171' : '#e2e8f0';
     document.getElementById('camAge').textContent = s.camera_age_text;
+    frontCamActive = !!s.front_camera_active;
+    frontCamBadge.textContent = s.front_camera_text || (frontCamActive ? 'LIVE' : 'OFFLINE');
+    frontCamBadge.className = 'badge ' + (frontCamActive ? 'auto' : '');
+    if (!frontCamActive) {
+      frontCamImg.style.display = 'none';
+      frontCamEmpty.style.display = 'block';
+      frontCamEmpty.textContent = 'Front camera: ' + (s.front_camera_text || 'offline');
+    } else if (!frontCamBusy && (Date.now() - lastFrontCamFetchMs) >= 200) {
+      frontCamBusy = true;
+      lastFrontCamFetchMs = Date.now();
+      frontCamImg.src = '/api/front_camera.jpg?t=' + lastFrontCamFetchMs;
+    }
     drawArena(s);
     renderCubesList(s.cubes, s.target_cube_id);
   } catch (e) {}
 }, 250);
+frontCamImg.addEventListener('load', () => {
+  frontCamBusy = false;
+  if (frontCamActive) {
+    frontCamImg.style.display = 'block';
+    frontCamEmpty.style.display = 'none';
+  }
+});
+frontCamImg.addEventListener('error', () => {
+  frontCamBusy = false;
+  frontCamImg.style.display = 'none';
+  frontCamEmpty.style.display = 'block';
+});
 </script>
 </body>
 </html>

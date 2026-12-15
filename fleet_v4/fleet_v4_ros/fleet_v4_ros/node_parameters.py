@@ -156,6 +156,8 @@ def _declare_hardware_parameters(node: Node) -> None:
     node.declare_parameter("line_black_mv", DEFAULT_LINE_BLACK_MV)
     node.declare_parameter("front_camera_enabled", True)
     node.declare_parameter("front_camera_device", 0)
+    node.declare_parameter("front_camera_vflip", True)
+    node.declare_parameter("front_camera_hflip", True)
 
 
 def _build_line_sensor(node: Node, driver: MotorDriverType) -> LineSensorBackend:

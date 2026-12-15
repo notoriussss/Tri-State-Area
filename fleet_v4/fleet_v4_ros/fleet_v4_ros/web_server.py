@@ -26,13 +26,17 @@ MAX_BODY_BYTES: int = 4096
 CMD_PATH: str = "/api/cmd"
 MODE_PATH: str = "/api/mode"
 STATUS_PATH: str = "/api/status"
+FRONT_CAMERA_PATH: str = "/api/front_camera.jpg"
 INDEX_PATH: str = "/"
 HEADER_CONTENT_TYPE: str = "Content-Type"
 HEADER_CONTENT_LENGTH: str = "Content-Length"
+HEADER_CACHE_CONTROL: str = "Cache-Control"
 HEADER_ORIGIN: str = "Origin"
 HEADER_HOST: str = "Host"
 HTML_CONTENT_TYPE: str = "text/html; charset=utf-8"
 JSON_CONTENT_TYPE: str = "application/json"
+JPEG_CONTENT_TYPE: str = "image/jpeg"
+NO_CACHE_VALUE: str = "no-store"
 OK_BODY: bytes = b'{"ok":true}'
 
 
@@ -52,11 +56,13 @@ class CollectorWebServer:
         get_status: Callable[[], dict[str, Any]],
         on_cmd: Callable[..., None],
         on_mode: Callable[[bool], None],
+        get_front_camera_jpeg: Callable[[], bytes | None] | None = None,
     ) -> None:
         """Binds the HTTP server and starts a daemon thread to serve requests."""
         self._get_status = get_status
         self._on_cmd = on_cmd
         self._on_mode = on_mode
+        self._get_front_camera_jpeg = get_front_camera_jpeg
         self._index_bytes = load_index_html()
         handler_cls = self._build_handler()
         self._server = ThreadingHTTPServer((host, port), handler_cls)
@@ -76,6 +82,7 @@ class CollectorWebServer:
         get_status = self._get_status
         on_cmd = self._on_cmd
         on_mode = self._on_mode
+        get_front_camera_jpeg = self._get_front_camera_jpeg
         index_bytes = self._index_bytes
 
         class _Handler(BaseHTTPRequestHandler):
@@ -84,14 +91,23 @@ class CollectorWebServer:
                 return
 
             def do_GET(self) -> None:  # noqa: N802
-                """Serves the HTML dashboard and JSON status payload."""
-                if self.path == INDEX_PATH:
+                """Serves the HTML dashboard, live camera JPEG, and JSON status payload."""
+                route = self.path.split("?", 1)[0]
+                if route == INDEX_PATH:
                     self._send_bytes(index_bytes, HTML_CONTENT_TYPE)
                     return
 
-                if self.path == STATUS_PATH:
+                if route == STATUS_PATH:
                     payload = json.dumps(get_status()).encode("utf-8")
                     self._send_bytes(payload, JSON_CONTENT_TYPE)
+                    return
+
+                if route == FRONT_CAMERA_PATH:
+                    jpeg = get_front_camera_jpeg() if get_front_camera_jpeg is not None else None
+                    if jpeg is None:
+                        self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    self._send_bytes(jpeg, JPEG_CONTENT_TYPE, no_cache=True)
                     return
 
                 self.send_error(HTTPStatus.NOT_FOUND)
@@ -144,10 +160,18 @@ class CollectorWebServer:
 
                 on_mode(parse_mode_body(data))
 
-            def _send_bytes(self, payload: bytes, content_type: str) -> None:
+            def _send_bytes(
+                self,
+                payload: bytes,
+                content_type: str,
+                *,
+                no_cache: bool = False,
+            ) -> None:
                 self.send_response(HTTPStatus.OK)
                 self.send_header(HEADER_CONTENT_TYPE, content_type)
                 self.send_header(HEADER_CONTENT_LENGTH, str(len(payload)))
+                if no_cache:
+                    self.send_header(HEADER_CACHE_CONTROL, NO_CACHE_VALUE)
                 self.end_headers()
                 self.wfile.write(payload)
 

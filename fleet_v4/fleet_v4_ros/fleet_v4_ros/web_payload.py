@@ -62,6 +62,8 @@ class WebPayloadInputs:
     last_coord: CoordinationDecision | None = None
     red_radius_m: float = RED_STOP_RADIUS_M
     delivered_count: int = 0
+    front_camera_active: bool = False
+    front_camera_text: str = "unavailable"
 
 
 def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
@@ -105,6 +107,8 @@ def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
         "camera_age_text": _format_age(inputs.world_age_s),
         "target_cube_id": target_id,
         "delivered_count": inputs.delivered_count,
+        "front_camera_active": inputs.front_camera_active,
+        "front_camera_text": inputs.front_camera_text,
         "peer_state": fresh_peer.state.value if fresh_peer is not None else "OFFLINE",
         "peer_target_id": peer_target_id,
         "own_pose": _pose_dict(inputs.own_pose),

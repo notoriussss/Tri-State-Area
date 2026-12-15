@@ -102,9 +102,13 @@ def test_should_tag_blocked_by_peer_and_slot_near_cube_in_payload() -> None:
             active_plan=None,
             peer_plan=None,
             last_guard=None,
+            front_camera_active=True,
+            front_camera_text="picamera2 | cube err=+0.15 area=2.4%",
         )
     )
 
     tags = {item["id"]: item["tag"] for item in payload["cubes"]}
     assert tags[11] == "reachable"
     assert tags[71] == "blocked_by_peer"
+    assert payload["front_camera_active"] is True
+    assert payload["front_camera_text"] == "picamera2 | cube err=+0.15 area=2.4%"
