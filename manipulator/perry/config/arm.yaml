@@ -236,6 +236,8 @@ precision:
 
 # Control y automatización de flota (Fase 5)
 auto_sort_on_release: true     # inicia ciclo automáticamente cuando un carro llama /zone/release
+auto_start_on_cubes: true      # inicia ciclo solo al ver cubos alcanzables esperando (puestos a mano o sin release)
+auto_start_s: 3.0              # segundos con la zona quieta y despejada antes de arrancar solo
 fleet:                         # turnos de la zona (plan de integración del 02-11, puntos 5.2 y 5.4)
   full_cubes: 2                # con tantos cubos alcanzables esperando: zona llena, gate_closed («no traigan»)
   queue_ttl_s: 3.0             # un carro que deja de pedir la llave este tiempo pierde su lugar en la cola

@@ -13,7 +13,8 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import audit_web  # noqa: E402
-from audit_web import S, fleet_step  # noqa: E402
+from audit_web import S, auto_start_step, fleet_step  # noqa: E402
+from grasp import Cube  # noqa: E402
 from zone_arbiter import PerryState, ZoneArbiter  # noqa: E402
 from test_zone_clear import IMAGES_CORNERS_PX  # noqa: E402
 
@@ -36,6 +37,9 @@ def state():
     S.running = False
     S.settle = None
     S.prev_frame = None
+    S.still = True
+    S.auto_since = None
+    S.auto_paused = False
     S.log = []
     yield
     S.settle = None
@@ -91,3 +95,61 @@ def test_blocked_zone_does_not_reopen_while_a_big_object_is_there():
     S.arbiter.set_state(PerryState.BLOCKED)
     assert not audit_web.blocked_can_reopen(BIG, cubes=[])
     assert audit_web.blocked_can_reopen(EMPTY, cubes=[])
+
+
+REACHABLE_CUBE = Cube("azul", 16.0, 0.0, 0.0)
+AUTO_S = 3.0
+
+
+def auto(t, cubes, launched):
+    auto_start_step(t, EMPTY, cubes, launch=lambda: launched.append(t))
+
+
+def test_auto_start_waits_for_a_quiet_zone_then_launches():
+    launched = []
+    auto(100.0, [REACHABLE_CUBE], launched)
+    auto(100.0 + AUTO_S - 0.5, [REACHABLE_CUBE], launched)
+    assert not launched
+    auto(100.0 + AUTO_S, [REACHABLE_CUBE], launched)
+    assert len(launched) == 1
+
+
+def test_auto_start_restarts_the_wait_when_the_scene_moves():
+    launched = []
+    auto(100.0, [REACHABLE_CUBE], launched)
+    S.still = False
+    auto(102.0, [REACHABLE_CUBE], launched)
+    S.still = True
+    auto(103.0, [REACHABLE_CUBE], launched)
+    auto(103.0 + AUTO_S - 0.5, [REACHABLE_CUBE], launched)
+    assert not launched
+
+
+def test_auto_start_ignores_an_empty_zone_and_a_big_object():
+    launched = []
+    auto(100.0, [], launched)
+    auto(110.0, [], launched)
+    auto_start_step(100.0, BIG, [REACHABLE_CUBE], launch=lambda: launched.append(True))
+    auto_start_step(110.0, BIG, [REACHABLE_CUBE], launch=lambda: launched.append(True))
+    assert not launched
+
+
+def test_auto_start_does_not_interrupt_a_cart():
+    launched = []
+    assert S.arbiter.request_zone("ferb", now=100.0)[0]       # RECEIVING
+    auto(100.0, [REACHABLE_CUBE], launched)
+    auto(110.0, [REACHABLE_CUBE], launched)
+    assert not launched
+
+
+def test_auto_start_stays_paused_after_cancel_until_the_zone_is_empty():
+    launched = []
+    S.auto_paused = True
+    auto(100.0, [REACHABLE_CUBE], launched)
+    auto(110.0, [REACHABLE_CUBE], launched)
+    assert not launched
+    auto(111.0, [], launched)                                  # zona vacía: se rearma
+    assert not S.auto_paused
+    auto(112.0, [REACHABLE_CUBE], launched)
+    auto(112.0 + AUTO_S, [REACHABLE_CUBE], launched)
+    assert len(launched) == 1

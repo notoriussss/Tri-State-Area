@@ -631,6 +631,9 @@ class S:
     last_blocked_check = 0.0
     settle = None        # Settler activo mientras Perry está en ASENTANDO
     prev_frame = None    # cuadro anterior, para saber si la escena está quieta
+    still = False        # última lectura de «escena quieta» (la calcula fleet_step)
+    auto_since = None    # desde cuándo se cumplen las condiciones del arranque automático
+    auto_paused = False  # Cancelar o una corrida sin progreso: no rearrancar hasta vaciar la zona
 
 
 def jpg(img):
@@ -666,6 +669,7 @@ def fleet_step(now, frame, launch):
     st = S.cfg["settle"]
     still = S.prev_frame is not None and float(cv2.absdiff(S.prev_frame, frame).mean()) <= st["still_tol"]
     S.prev_frame = frame
+    S.still = still
     if S.arbiter.trigger_sort:
         S.arbiter.consume_trigger_sort()
         if not S.cfg.get("auto_sort_on_release", True):
@@ -689,6 +693,38 @@ def fleet_step(now, frame, launch):
         S.arbiter.set_state(PerryState.BLOCKED, carrying=False)
         S.status = "ZONA CERRADA: " + reason
         S.log.append(f"[ASENTANDO] {reason}. Zona cerrada (BLOCKED): revisar la mesa.")
+
+
+def auto_start_step(now, frame, cubes, launch):
+    """Arranca solo cuando hay cubos alcanzables esperando (puestos a mano o por un carro).
+
+    Espera auto_start_s con la zona quieta y sin objeto grande, para no mover el brazo mientras
+    alguien está colocando cubos. Cancelar (o una corrida sin progreso) lo pausa hasta que la zona
+    quede sin cubos, así no vuelve a empezar solo ni repite una corrida atascada.
+    """
+    waiting = count_waiting(S.cfg, cubes)
+    if waiting == 0:
+        S.auto_paused = False
+    ready = (
+        S.cfg.get("auto_start_on_cubes", False)
+        and waiting > 0
+        and not S.auto_paused
+        and not S.running
+        and S.settle is None
+        and S.arbiter.state == PerryState.FREE
+        and S.arbiter.parked_ok
+        and S.still
+        and zone_is_clear(frame, S.cfg)
+    )
+    if not ready:
+        S.auto_since = None
+        return
+    if S.auto_since is None:
+        S.auto_since = now
+    if now - S.auto_since >= float(S.cfg["auto_start_s"]):
+        S.auto_since = None
+        S.log.append(f"[AUTO] {waiting} cubo(s) esperando en la zona quieta. Lanzando ciclo de clasificación...")
+        launch()
 
 
 def blocked_can_reopen(frame, cubes):
@@ -727,6 +763,10 @@ def camera_loop():
                     # 2. Tras una entrega (/zone/release): ASENTANDO y recién después el ciclo
                     fleet_step(time.time(), cam.last_frame,
                                launch=lambda: threading.Thread(target=run_cycle, args=("run",), daemon=True).start())
+
+                    # 2b. Cubos puestos a mano o sin release: arranque automático (auto_start_on_cubes)
+                    auto_start_step(time.time(), cam.last_frame, cubes,
+                                    launch=lambda: threading.Thread(target=run_cycle, args=("run",), daemon=True).start())
 
                     # 3. Auto-recuperación de estado BLOCKED cada blocked_check_interval_s (3.0 s)
                     if not S.running and S.arbiter.state == PerryState.BLOCKED:
@@ -798,7 +838,7 @@ def run_cycle(body):
             from precision import precision_run
             precision_run(cfg, m, CurrentCamera(), log, stop=S.stop, status=lambda t: setattr(S, "status", t))
             return
-        sort_loop(
+        done = sort_loop(
             cfg, m, CurrentCamera(), log,
             run=(mode != "look"),
             to=("amarillo" if mode == "amarillo" else None),
@@ -808,6 +848,8 @@ def run_cycle(body):
             arbiter=S.arbiter,
             colors=colors,
         )
+        if mode != "look" and not done:
+            S.auto_paused = True   # corrida sin progreso (atascada o fuera de alcance): no repetirla en bucle
     except Exception as e:
         S.log.append(f"[ERROR] {e}")
         S.status = f"error: {e}"
@@ -1011,6 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send("Ya está en marcha.".encode())
             if S.cam is None:
                 return self.send("La cámara todavía no está lista.".encode())
+            S.auto_paused = False
             threading.Thread(target=run_cycle, args=(body,), daemon=True).start()
             return self.send("Ciclo iniciado.".encode())
 
@@ -1025,6 +1068,7 @@ class Handler(BaseHTTPRequestHandler):
             S.log.append(f"[{time.strftime('%H:%M:%S')}] CANCELAR pedido desde {who}"
                          + ("" if S.running else " (no había ciclo en marcha: se ignora)"))
             print(f"[panel] CANCELAR desde {who}")
+            S.auto_paused = True   # Cancelar = no rearrancar solo con los mismos cubos
             if not S.running:
                 return self.send("No hay ciclo en marcha.".encode())
             S.stop.set()
