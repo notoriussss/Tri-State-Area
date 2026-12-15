@@ -71,7 +71,7 @@ def main(argv):
             ch = {j: cfg["joints"][j]["channel"] for j in high}
             move_via_top(m, cfg, high)   # llega por arriba y queda sobre el punto
             if "bajar" in rest:
-                lower_shoulder(m, cfg, low["hombro"])
+                lower_shoulder(m, cfg, low["hombro"], pose=low)
             print(f"pinza en ({x}, {y}):", ", ".join(f"{j} {m.get_us(c):.0f}" for j, c in ch.items()))
         else:
             raise SystemExit(f"Comando desconocido: {cmd}\n{__doc__}")

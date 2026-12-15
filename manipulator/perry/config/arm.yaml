@@ -59,7 +59,7 @@ camera:
   # la cámara: solo cambian corners_px (las esquinas del azul en la imagen nueva).
   # 05-11: la base se corrió 1,8 cm hacia la zona (los cubos que dejan los carros en el borde lejano
   # quedaban fuera de alcance): a cada X se le restó 1,8. Antes: [[21.47, 7.90], [21.19, -8.40], ...].
-  corners_px: [[268.6, 117.4], [433.5, 116.6], [432.2, 216.4], [269.9, 215.9]]
+  corners_px: [[268.6, 117.6], [430.5, 115.5], [430.5, 217.2], [268.6, 217.6]]
   corners_cm: [[19.67, 7.90], [19.39, -8.40], [9.68, -8.02], [9.97, 8.13]]
   zone: {x_min: 8.2, x_max: 20.5, y_abs: 9.5}    # solo se buscan cubos aquí (el azul más un margen)
   height_cm: 70.0          # altura del lente sobre la mesa: corrige la paralaje (la cámara ve la cara
@@ -144,8 +144,13 @@ sort:
 reach:
   max_r: 19.5     # LÍMITE DURO (cm): más lejos el hombro no aguanta el brazo estirado y se desploma
                   # (27-10, con el resorte). Coincide con la franja de entrega 12–19,5 cm.
+                  # 15-12: se probó 18,5 (a ~19 cm el descenso caía de golpe y descalibraba el brazo) y se volvió
+                  # a 19,5 por decisión de Alejandro: se acepta el riesgo.
   # 08-12: medido con la camara lateral (DroidCam), la pinza cae corta a partir de ~14 cm: [r pedido, cm extra]
   r_correction_cm: [[12.0, 0.0], [14.44, 0.5], [18.0, 0.75]]
+  approach_shift_cm: 1.5      # 15-12: la aproximación se enseña 1,5 cm más cerca de la base: al subir el hombro la punta
+                              # se corre hacia afuera en arco y rozaba los cubos de atrás al bajar. Medido a ojo con un par
+                              # a 15,8 cm; 0 = como antes (hombro solo). Si roza, subirlo; si queda atrás, bajarlo
   approach_shoulder_us: 100   # para acercarse: el hombro va hacia atrás esto (la punta sube unos cm)
   grip_shoulder_offset_us: -30  # 27-10: con el resorte nuevo el brazo queda más alto; se baja el hombro esto al agarrar
   rows:
@@ -228,7 +233,8 @@ containers: {azul: amarillo, amarillo: verde}   # 27-10: cubos azules -> caja am
 # Prueba de precisión (precision.py / botón del panel): un cubo se deja en estos puntos y la cámara
 # mide dónde quedó. Lugo obtuvo ~1,2 mm de error medio con su brazo.
 precision:
-  points: [[13.0, 0.0], [16.0, 0.0], [17.5, 0.0], [16.0, 5.0], [16.0, -5.0]]   # 18,5 era demasiado al borde (31-10)
+  points: [[13.0, 0.0], [16.0, 0.0], [17.0, 0.0], [16.0, 5.0], [16.0, -5.0]]   # 17,0 (era 17,5): el cubo cae ~1 cm pasado del punto (15-12)
+  pair_points: [[13.0, 0.0], [16.0, 0.0], [16.0, 5.0], [16.0, -5.0]]   # prueba con 2 cubos: el par queda a lo largo de X (±0,95 cm); el par más lejano llega a 16,95 cm
   threshold_cm: 0.5        # error cuadrático medio aceptable; más = recalibrar
   place_lift_us: 10        # al soltar, el hombro queda este tanto más alto que al agarrar (no aplastar)
   max_turn_deg: 15         # si el cubo gira más que esto al cerrar, la medición se descarta

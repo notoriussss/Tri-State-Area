@@ -48,6 +48,11 @@ def interp_reach(cfg, r, level="grip"):
     r_max = min(rows[-1]["r"], cfg["reach"].get("max_r", rows[-1]["r"]))
     if not rows[0]["r"] <= r <= r_max:
         raise OutOfTable(f"r = {r:.1f} cm fuera de alcance [{rows[0]['r']}, {r_max}]")
+    if level == "approach":
+        # why: raising the shoulder swings the tip outward along an arc, so a plain approach hovers ~1.5 cm
+        # ahead of the target and the descent sweeps the fingers across the cubes behind it. Hovering from a
+        # pose taught nearer the base puts the tip above the target; lower_shoulder(pose=) then descends.
+        r -= cfg["reach"].get("approach_shift_cm", 0.0)
     r = min(max(r + reach_correction_cm(cfg, r), rows[0]["r"]), rows[-1]["r"])
     for lo, hi in zip(rows, rows[1:]):
         if lo["r"] <= r <= hi["r"]:
@@ -268,7 +273,7 @@ def push(m, cfg, start, end, direction):
     high = pulses_at(cfg, *start, level="approach", grasp_dir=direction)
     move_via_top(m, cfg, high)
     low = pulses_at(cfg, *start, level="grip", grasp_dir=direction)
-    lower_shoulder(m, cfg, low["hombro"] + lift)
+    lower_shoulder(m, cfg, low["hombro"] + lift, pose=low)
     dist = hypot(end[0] - start[0], end[1] - start[1])
     steps = max(1, int(dist / cfg["push_step_cm"]))
     # Juego de la base (~7°): se llegó al inicio subiendo el pulso. Si el empuje necesita BAJAR el
@@ -289,13 +294,31 @@ def push(m, cfg, start, end, direction):
         m.set_us(ch[j], us); m.wait()
 
 
-def lower_shoulder(m, cfg, us):
-    """Mueve el hombro; si baja, lo hace lento para que el brazo estirado no caiga contra la mesa."""
-    ch = cfg["joints"]["hombro"]["channel"]
-    if us < m.get_us(ch):
+SPEED_UNIT_US_PER_S = 25.0   # Maestro speed unit: 0.25 us every 10 ms
+
+
+def lower_shoulder(m, cfg, us, pose=None):
+    """Mueve el hombro; si baja, lo hace lento para que el brazo estirado no caiga contra la mesa.
+
+    pose: pulsos de agarre ({codo, muneca, ...}). Si se da, codo y muñeca llegan a ella en la misma bajada
+    lenta (cada servo con la velocidad justa para terminar junto con el hombro): la punta baja casi en
+    vertical desde la pose de aproximación, que está corrida hacia la base (reach.approach_shift_cm).
+    """
+    joints = cfg["joints"]
+    ch = joints["hombro"]["channel"]
+    others = {j: pose[j] for j in ("codo", "muneca")} if pose else {}
+    drop_us = m.get_us(ch) - us
+    if drop_us > 0:
         m.set_speed(ch, cfg["descent_speed"])
+        seconds = drop_us / (cfg["descent_speed"] * SPEED_UNIT_US_PER_S)
+        for j, goal in others.items():
+            c = joints[j]["channel"]
+            m.set_speed(c, max(1, round(abs(goal - m.get_us(c)) / seconds / SPEED_UNIT_US_PER_S)))
+    for j, goal in others.items():
+        m.set_us(joints[j]["channel"], goal)
     m.set_us(ch, us); m.wait(timeout=15.0)
-    m.set_speed(ch, cfg["speed"])
+    for j in ("hombro", *others):
+        m.set_speed(joints[j]["channel"], cfg["speed"])
 
 
 def set_base(m, cfg, us):

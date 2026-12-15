@@ -31,7 +31,7 @@ import yaml
 from audit import draw_plan
 import box_calibration as boxcal
 from reach import ensure_parked, go_rest, is_energized, move_via_top
-from planner import sortable
+from planner import reachable, sortable
 from ros_node import start_ros_node, get_fleet_state, update_robot_state
 from settle import Settler
 from sort_cubes import Log, count_waiting, open_arm, sort_loop
@@ -369,6 +369,7 @@ PAGE = """<!doctype html>
     <button class="btn-outline" onclick="start('look')">&#128065; Solo Mirar</button>
     <button class="btn-outline" onclick="start('step')">&#128099; Paso a Paso</button>
     <button class="btn-outline" onclick="if(confirm('Prueba de precisión: dejá UN solo cubo en la zona. ¿Empezar?'))start('precision')">&#127919; Prueba de precisión</button>
+    <button class="btn-outline" onclick="if(confirm('Precisión con 2 cubos: dejá DOS cubos del mismo color pegados y a ras en la zona. ¿Empezar?'))start('precision_pair')">&#127919; Precisión con 2 cubos</button>
     <button id="btn-go" class="btn-amber" style="display:none;" onclick="postAction('/go')">&#10004; Ejecutar Paso</button>
     <button class="btn-red" onclick="postAction('/stop', 'Cancelando...')">&#9209; Cancelar Ciclo</button>
   </div>
@@ -633,6 +634,7 @@ class S:
     prev_frame = None    # cuadro anterior, para saber si la escena está quieta
     still = False        # última lectura de «escena quieta» (la calcula fleet_step)
     auto_since = None    # desde cuándo se cumplen las condiciones del arranque automático
+    auto_empty_since = None  # desde cuándo la zona está sin cubos (rearma el arranque automático)
     auto_paused = False  # Cancelar o una corrida sin progreso: no rearrancar hasta vaciar la zona
 
 
@@ -702,8 +704,10 @@ def auto_start_step(now, frame, cubes, launch):
     alguien está colocando cubos. Cancelar (o una corrida sin progreso) lo pausa hasta que la zona
     quede sin cubos, así no vuelve a empezar solo ni repite una corrida atascada.
     """
-    waiting = count_waiting(S.cfg, cubes)
-    if waiting == 0:
+    waiting = sum(reachable(S.cfg, k) for k in cubes)
+    # why: one empty frame (arm or hand over the zone) must not lift the pause; the zone has to stay empty
+    S.auto_empty_since = (S.auto_empty_since or now) if waiting == 0 else None
+    if S.auto_empty_since is not None and now - S.auto_empty_since >= float(S.cfg["auto_start_s"]):
         S.auto_paused = False
     ready = (
         S.cfg.get("auto_start_on_cubes", False)
@@ -834,9 +838,10 @@ def run_cycle(body):
         log = Log(cfg, sink=S.log.append,
                   image_sink=lambda name, img: name.startswith(("plan", "precision")) and setattr(S, "plan", jpg(img)))
         m = open_arm(cfg)
-        if mode == "precision":
+        if mode in ("precision", "precision_pair"):
             from precision import precision_run
-            precision_run(cfg, m, CurrentCamera(), log, stop=S.stop, status=lambda t: setattr(S, "status", t))
+            precision_run(cfg, m, CurrentCamera(), log, stop=S.stop, status=lambda t: setattr(S, "status", t),
+                          pair=mode == "precision_pair")
             return
         done = sort_loop(
             cfg, m, CurrentCamera(), log,
@@ -1053,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send("Ya está en marcha.".encode())
             if S.cam is None:
                 return self.send("La cámara todavía no está lista.".encode())
-            S.auto_paused = False
+            S.auto_paused = body.startswith(("look", "precision"))   # pruebas: no arrancar solos al terminar
             threading.Thread(target=run_cycle, args=(body,), daemon=True).start()
             return self.send("Ciclo iniciado.".encode())
 

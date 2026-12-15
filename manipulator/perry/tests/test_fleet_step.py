@@ -40,6 +40,7 @@ def state():
     S.still = True
     S.auto_since = None
     S.auto_paused = False
+    S.auto_empty_since = None
     S.log = []
     yield
     S.settle = None
@@ -148,8 +149,20 @@ def test_auto_start_stays_paused_after_cancel_until_the_zone_is_empty():
     auto(100.0, [REACHABLE_CUBE], launched)
     auto(110.0, [REACHABLE_CUBE], launched)
     assert not launched
-    auto(111.0, [], launched)                                  # zona vacía: se rearma
+    auto(111.0, [], launched)
+    assert S.auto_paused                                       # un cuadro vacío no rearma
+    auto(111.0 + AUTO_S, [], launched)                         # zona vacía sostenida: se rearma
     assert not S.auto_paused
     auto(112.0, [REACHABLE_CUBE], launched)
     auto(112.0 + AUTO_S, [REACHABLE_CUBE], launched)
+    assert len(launched) == 1
+
+
+def test_auto_start_launches_on_a_red_cube():
+    launched = []
+    red_cube = Cube("rojo", 16.0, 0.0, 0.0)
+    auto(100.0, [red_cube], launched)
+    auto(100.0 + AUTO_S - 0.5, [red_cube], launched)
+    assert not launched
+    auto(100.0 + AUTO_S, [red_cube], launched)
     assert len(launched) == 1

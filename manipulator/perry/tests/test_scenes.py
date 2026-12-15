@@ -41,6 +41,7 @@ def test_push_keeps_moved_cubes_away_from_both_reach_limits(path):
     r_min = min(row["r"] for row in CFG["reach"]["rows"]) + m
     r_max = CFG["reach"]["max_r"] - m
     for before, after in zip(cubes, d.plan.predicted):
-        if (before.x, before.y) != (after.x, after.y):
+        # a cube already beyond the limit (unreachable) can be dragged by the chain: it is not a pushed target
+        if (before.x, before.y) != (after.x, after.y) and (before.x ** 2 + before.y ** 2) ** 0.5 <= r_max:
             r = (after.x ** 2 + after.y ** 2) ** 0.5
             assert r_min <= r <= r_max, f"{path.stem}: cubo empujado a r = {r:.1f} cm (permitido {r_min:.1f}–{r_max:.1f})"

@@ -209,3 +209,35 @@ def _load_cfg_for_correction():
 
     path = Path(__file__).resolve().parent.parent / "config" / "arm.yaml"
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _cfg():
+    return yaml.safe_load((Path(__file__).resolve().parent.parent / "config" / "arm.yaml").read_text(encoding="utf-8"))
+
+
+def test_approach_is_taught_nearer_the_base_than_the_grip():
+    from reach import interp_reach
+    cfg = _cfg()
+    r = 15.75
+    shifted = interp_reach(cfg, r, "approach")
+    cfg["reach"]["approach_shift_cm"] = 0.0
+    plain = interp_reach(cfg, r, "approach")
+    grip = interp_reach(cfg, r, "grip")
+    assert plain["codo"] == pytest.approx(grip["codo"])      # no shift: only the shoulder differs
+    assert shifted["codo"] != pytest.approx(grip["codo"])    # shifted: the whole arm is posed nearer the base
+
+
+def test_lower_shoulder_with_a_pose_brings_codo_and_wrist_down_together():
+    from reach import lower_shoulder, SPEED_UNIT_US_PER_S
+    cfg = _cfg()
+    ch = {j: cfg["joints"][j]["channel"] for j in ("hombro", "codo", "muneca")}
+    m = DummyMaestro({ch["hombro"]: 1380, ch["codo"]: 1541, ch["muneca"]: 2040})
+    lower_shoulder(m, cfg, 1239, pose={"codo": 1401, "muneca": 2051})
+    assert m.positions == {ch["hombro"]: 1239, ch["codo"]: 1401, ch["muneca"]: 2051}
+    set_speeds = [call for call in m.calls if call[0] == "set_speed"]
+    speeds = {c: v for _, c, v in set_speeds}
+    seconds = (1380 - 1239) / (cfg["descent_speed"] * SPEED_UNIT_US_PER_S)
+    # each servo gets the speed that makes it finish with the shoulder (the last set_speed restores cfg speed)
+    first = {c: v for _, c, v in set_speeds[:3]}
+    assert first[ch["codo"]] == round((1541 - 1401) / seconds / SPEED_UNIT_US_PER_S)
+    assert speeds[ch["hombro"]] == cfg["speed"]              # restored afterwards
