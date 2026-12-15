@@ -277,7 +277,7 @@ function drawArena(s) {
   const redR = (a.red_radius_m || 0.12) * scale;
   (s.cubes || []).forEach(c => {
     const cx = toX(c.x), cy = toY(c.y);
-    const isBlocked = c.tag === 'guarded_by_red' || c.tag === 'near_border';
+    const isBlocked = c.tag === 'guarded_by_red' || c.tag === 'near_border' || c.tag === 'blocked_by_peer';
     if (c.color === 'red') {
       ctx.save();
       ctx.setLineDash([3, 3]);
@@ -361,6 +361,7 @@ function tagBadge(tag) {
   if (tag === 'other_robot') return '<span class="tag" style="color:#64748b">other color</span>';
   if (tag === 'peer_claimed') return '<span class="tag" style="color:#c084fc">peer target</span>';
   if (tag === 'guarded_by_red') return '<span class="tag" style="color:#f87171">guarded by red</span>';
+  if (tag === 'blocked_by_peer') return '<span class="tag" style="color:#f472b6">blocked by peer</span>';
   if (tag === 'near_border') return '<span class="tag" style="color:#fb923c">near border</span>';
   return '';
 }

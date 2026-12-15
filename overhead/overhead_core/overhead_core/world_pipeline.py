@@ -7,6 +7,7 @@ import numpy as np
 
 from overhead_core import virtual_sensors
 from overhead_core.constants import (
+    DEFAULT_CUBE_CONFIRM_FRAMES,
     DEFAULT_ZONE_RECT,
     NEAR_RED_DISTANCE_M,
     ROBOT_HOLD_S,
@@ -61,6 +62,7 @@ class WorldPipeline:
         zone_rect: tuple[float, float, float, float] = DEFAULT_ZONE_RECT,
         near_red_m: float = NEAR_RED_DISTANCE_M,
         hold_s: float = ROBOT_HOLD_S,
+        min_cube_confirm_frames: int = DEFAULT_CUBE_CONFIRM_FRAMES,
     ) -> None:
         """Initializes stateful trackers and zone memory for the vision loop.
 
@@ -69,11 +71,12 @@ class WorldPipeline:
             zone_rect: Delivery zone bounds (xmin, ymin, xmax, ymax) in meters.
             near_red_m: Distance threshold in meters for near-red sensor events.
             hold_s: Hold duration in seconds before dropping an unseen robot.
+            min_cube_confirm_frames: Consecutive frames required to confirm a new cube ID.
         """
         self._world_config = world_config
         self._zone_rect = zone_rect
         self._near_red_m = near_red_m
-        self._tracker = CubeTracker()
+        self._tracker = CubeTracker(min_confirm_frames=min_cube_confirm_frames)
         self._robot_gate = RobotGate()
         self._robot_hold = RobotHoldFilter(
             world_config.robot_names,

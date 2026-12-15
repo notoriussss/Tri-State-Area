@@ -6,6 +6,7 @@ from fleet_v3_core.constants import (
     RobotName,
     VirtualSensorEvent,
 )
+from fleet_v3_core.front_camera import FrontCubeDetection
 from fleet_v3_core.state_machine import (
     CollectorStateMachine,
     CycleInputs,
@@ -242,3 +243,127 @@ def test_should_stop_on_pose_loss_and_resume_cleanly_when_camera_returns() -> No
 
     assert out_lost.state == PlannerState.STOPPED and out_lost.cmd == ZERO_VELOCITY_CMD
     assert out_resumed.state == PlannerState.GO_TO_APPROACH
+
+
+def test_should_target_delivery_slot_when_cube_is_in_waiting_area() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    _set_scene(
+        world,
+        now_s=1.0,
+        robot=Pose2D(0.40, 0.39, 0.0),
+        cubes=(CubeObservation(61, CubeColor.YELLOW, 0.84, 0.39, 0.95),),
+    )
+
+    out = fsm.step(world, CycleInputs(1.0, 0.05, False, delivery_slot_xy=(1.205, 0.355)))
+
+    assert out.state == PlannerState.GO_TO_APPROACH
+    assert out.plan.target_pose is not None
+    assert abs(out.plan.target_pose.theta_rad) < 0.25
+
+
+def test_should_not_report_delivered_when_cube_was_never_confirmed_in_deliver() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    fsm.state = PlannerState.REQUEST_ZONE
+    fsm.target_cube_id = 5
+    fsm._last_cube_xy = (0.85, 0.31)
+    _set_scene(world, now_s=1.0, robot=Pose2D(0.73, 0.31, 0.0), cubes=())
+
+    fsm.step(world, CycleInputs(1.0, 0.05, False, zone_granted=True, zone_ready=True))
+    _set_scene(world, now_s=1.1, robot=Pose2D(1.13, 0.355, 0.0), cubes=())
+    fsm.step(world, CycleInputs(1.1, 0.05, False, zone_granted=True, zone_ready=True))
+    _set_scene(
+        world,
+        now_s=1.2,
+        robot=Pose2D(0.75, 0.355, 0.0),
+        cubes=(),
+        events=(VirtualSensorEvent.LEFT_ZONE.value,),
+    )
+    out_leave = fsm.step(world, CycleInputs(1.2, 0.05, False, zone_granted=True, zone_ready=True))
+
+    assert out_leave.release_zone is True
+    assert out_leave.delivered_color is None
+    assert fsm.delivered_count == 0
+
+
+def test_should_apply_front_camera_lateral_correction_during_push() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    fsm.state = PlannerState.PUSH
+    fsm.target_cube_id = 12
+    fsm._last_cube_xy = (0.54, 0.31)
+    fsm._push_line_start = (0.54, 0.31)
+    _set_scene(
+        world,
+        now_s=1.0,
+        robot=Pose2D(0.40, 0.31, 0.0),
+        cubes=(CubeObservation(12, CubeColor.YELLOW, 0.54, 0.31, 0.95),),
+    )
+
+    out = fsm.step(
+        world,
+        CycleInputs(
+            1.0,
+            0.05,
+            False,
+            front_cube=FrontCubeDetection(is_visible=True, lateral_error_norm=0.5, area_ratio=0.05),
+        ),
+    )
+
+    assert out.state == PlannerState.PUSH
+    assert out.cmd.vx_mps > 0.0
+    assert out.cmd.vy_mps < 0.0
+
+
+def test_should_exclude_cube_when_approach_makes_no_progress_for_stall_timeout() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    cubes = (CubeObservation(5, CubeColor.YELLOW, 0.60, 0.31, 0.95),)
+    held_pose = Pose2D(0.30, 0.31, 0.0)
+    _set_scene(world, now_s=1.0, robot=held_pose, cubes=cubes)
+    fsm.step(world, CycleInputs(1.0, 0.05, False))
+
+    _set_scene(world, now_s=4.0, robot=held_pose, cubes=cubes)
+    out_mid = fsm.step(world, CycleInputs(4.0, 0.05, False))
+    _set_scene(world, now_s=7.2, robot=held_pose, cubes=cubes)
+    out_stalled = fsm.step(world, CycleInputs(7.2, 0.05, False))
+
+    assert out_mid.state == PlannerState.GO_TO_APPROACH
+    assert out_stalled.state == PlannerState.IDLE
+    assert out_stalled.plan.target_cube_id == 0
+
+
+def test_should_not_stall_approach_while_waiting_in_traffic() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    cubes = (CubeObservation(5, CubeColor.YELLOW, 0.60, 0.31, 0.95),)
+    pose = Pose2D(0.30, 0.31, 0.0)
+    _set_scene(world, now_s=1.0, robot=pose, cubes=cubes)
+    fsm.step(world, CycleInputs(1.0, 0.05, False))
+
+    _set_scene(world, now_s=8.5, robot=pose, cubes=cubes)
+    out_wait = fsm.step(world, CycleInputs(8.5, 0.05, False, traffic_must_wait=True))
+    _set_scene(world, now_s=8.6, robot=pose, cubes=cubes)
+    out_resumed = fsm.step(world, CycleInputs(8.6, 0.05, False, traffic_must_wait=False))
+
+    assert out_wait.state == PlannerState.WAIT
+    assert out_resumed.state == PlannerState.GO_TO_APPROACH
+    assert out_resumed.plan.target_cube_id == 5
+
+
+def test_should_not_stall_approach_when_robot_is_actively_rotating_toward_target() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.PHINEAS.value))
+    cubes = (CubeObservation(20, CubeColor.BLUE, 0.62, 0.17, 0.95),)
+    _set_scene(world, now_s=1.0, robot=Pose2D(0.24, 0.47, -0.13), cubes=cubes)
+    fsm.step(world, CycleInputs(1.0, 0.05, False))
+
+    _set_scene(world, now_s=4.0, robot=Pose2D(0.24, 0.47, -0.40), cubes=cubes)
+    out_mid = fsm.step(world, CycleInputs(4.0, 0.05, False))
+    _set_scene(world, now_s=7.2, robot=Pose2D(0.24, 0.47, -0.68), cubes=cubes)
+    out_rotating = fsm.step(world, CycleInputs(7.2, 0.05, False))
+
+    assert out_mid.state == PlannerState.GO_TO_APPROACH
+    assert out_rotating.state == PlannerState.GO_TO_APPROACH
+    assert out_rotating.plan.target_cube_id == 20

@@ -110,6 +110,7 @@ class ObstacleGuard:
         radar: RobotObstacles | None = None,
         red_cubes_xy: tuple[Point2D, ...] = (),
         peer_pose: Pose2D | None = None,
+        ignore_zone: bool = False,
     ) -> GuardDecision:
         """Filters cmd so motion toward a close hazard slows, stops, or retreats.
 
@@ -118,11 +119,17 @@ class ObstacleGuard:
         only rate a slow approach as SLOW, so without this a robot could push into a
         peer that has no room to step aside.
         """
+        ignored_kinds = (
+            self._config.ignored_radar_kinds | frozenset({ObstacleKind.ZONE.value})
+            if ignore_zone
+            else self._config.ignored_radar_kinds
+        )
         hazard = resolve_nearest_hazard(
             own_pose,
             radar=radar,
             red_cubes_xy=red_cubes_xy,
             peer_pose=peer_pose,
+            ignored_radar_kinds=ignored_kinds,
             config=self._config,
         )
         if hazard.level == ObstacleLevel.CLEAR:
@@ -198,9 +205,13 @@ def resolve_nearest_hazard(
     red_cubes_xy: tuple[Point2D, ...],
     config: ObstacleGuardConfig,
     peer_pose: Pose2D | None = None,
+    ignored_radar_kinds: frozenset[str] | None = None,
 ) -> HazardSummary:
     """Combines overhead radar, visible red cubes and the peer into the most severe hazard."""
-    radar_hazard = _hazard_from_radar(radar, config.ignored_radar_kinds)
+    radar_hazard = _hazard_from_radar(
+        radar,
+        config.ignored_radar_kinds if ignored_radar_kinds is None else ignored_radar_kinds,
+    )
     red_hazard = _hazard_from_red_cubes(own_pose, red_cubes_xy, config)
     peer_hazard = _hazard_from_point(
         own_pose,

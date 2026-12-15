@@ -3,7 +3,17 @@
 import math
 
 import pytest
-from fleet_v3_core.constants import StarMotionPhase
+from fleet_v3_core.constants import (
+    DEFAULT_MAX_WHEEL_SPEED_MPS,
+    HALF_TRACK_M,
+    HALF_WHEELBASE_M,
+    WHEEL_RADIUS_M,
+    StarMotionPhase,
+)
+from fleet_v3_core.kinematics import (
+    max_wheel_rad_s_from_linear,
+    wheel_ratios,
+)
 from fleet_v3_core.motion import (
     MotionConfig,
     StarMotionController,
@@ -13,7 +23,7 @@ from fleet_v3_core.motion import (
     pure_straight,
     pure_turn,
 )
-from fleet_v3_core.types import ZERO_VELOCITY_CMD, Pose2D
+from fleet_v3_core.types import ZERO_VELOCITY_CMD, MecanumGeometry, Pose2D
 
 
 def test_should_return_single_axis_commands_when_building_star_primitives() -> None:
@@ -150,3 +160,26 @@ def test_should_trim_or_abort_push_based_on_cube_cross_track_error() -> None:
     assert not trimmed.should_abort and trimmed.cmd.wz_radps < 0.0
     assert aborted.should_abort and aborted.cmd == ZERO_VELOCITY_CMD
     assert math.isclose(aborted.cross_track_error_m, 0.08)
+
+
+def test_should_scale_turn_speed_proportionally_and_steer_while_driving_straight() -> None:
+    large_turn, phase_large = compute_star_step(Pose2D(0.20, 0.35, 0.0), (0.20, 0.80))
+    small_turn, phase_small = compute_star_step(Pose2D(0.20, 0.35, 0.0), (0.80, 0.55))
+    straight_cmd, phase_straight = compute_star_step(Pose2D(0.20, 0.35, -0.08), (0.80, 0.35))
+
+    assert phase_large == StarMotionPhase.TURN
+    assert phase_small == StarMotionPhase.TURN
+    assert abs(large_turn.wz_radps) > abs(small_turn.wz_radps)
+    assert phase_straight == StarMotionPhase.STRAIGHT
+    assert straight_cmd.vx_mps > 0.0
+    assert straight_cmd.wz_radps > 0.0
+
+
+def test_should_produce_sufficient_wheel_ratio_for_mecanum_turn_floor() -> None:
+    turn_cmd, phase = compute_star_step(Pose2D(0.24, 0.47, -0.13), (0.49, 0.12))
+    geom = MecanumGeometry(WHEEL_RADIUS_M, HALF_WHEELBASE_M, HALF_TRACK_M)
+    max_rad_s = max_wheel_rad_s_from_linear(DEFAULT_MAX_WHEEL_SPEED_MPS, geom.wheel_radius_m)
+    ratios = wheel_ratios(turn_cmd, geom, max_rad_s)
+
+    assert phase == StarMotionPhase.TURN
+    assert max(abs(val) for val in ratios.values()) >= 0.23

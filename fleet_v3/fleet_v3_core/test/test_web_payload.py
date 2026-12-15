@@ -73,3 +73,38 @@ def test_should_build_complete_arena_map_payload_with_preview_path_and_tags() ->
     assert tags[1] == "reachable"
     assert tags[2] == "red_obstacle"
     assert tags[3] == "other_robot"
+
+
+def test_should_tag_blocked_by_peer_and_slot_near_cube_in_payload() -> None:
+    cubes = (
+        CubeObservation(11, CubeColor.BLUE, 0.86, 0.28, 0.95),
+        CubeObservation(71, CubeColor.BLUE, 0.60, 0.18, 0.95),
+    )
+
+    payload = build_web_status_payload(
+        WebPayloadInputs(
+            now_s=10.0,
+            robot_name="phineas",
+            peer_name="ferb",
+            target_color=CubeColor.BLUE,
+            pre_zone_xy=(0.85, 0.40),
+            auto_enabled=False,
+            fsm_state="MANUAL",
+            hal_status=RobotStatusSnapshot(False, 0.0, 20, RobotMode.RUN),
+            line_text="white (140 mV)",
+            zone_status_text="FREE",
+            own_pose=Pose2D(0.26, 0.48, 0.0),
+            peer_pose=Pose2D(0.60, 0.11, 0.0),
+            world_age_s=0.02,
+            pose_lost=False,
+            pose_lost_s=0.0,
+            cubes=cubes,
+            active_plan=None,
+            peer_plan=None,
+            last_guard=None,
+        )
+    )
+
+    tags = {item["id"]: item["tag"] for item in payload["cubes"]}
+    assert tags[11] == "reachable"
+    assert tags[71] == "blocked_by_peer"

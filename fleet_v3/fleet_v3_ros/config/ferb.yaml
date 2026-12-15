@@ -9,7 +9,7 @@
     pre_zone_x_m: 0.85
     pre_zone_y_m: 0.31
     park_x_m: 0.26
-    park_y_m: 0.18
+    park_y_m: 0.22
     red_transit_radius_m: 0.12
 
     control_rate_hz: 20.0

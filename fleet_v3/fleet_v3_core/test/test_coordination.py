@@ -178,3 +178,54 @@ def test_should_wait_in_zone_exclusion_when_carrying_a_cube() -> None:
 
     assert dec.action == TrafficAction.WAIT
     assert dec.evasion_cmd is None
+
+
+def test_should_ignore_yield_rules_when_peer_is_offline_or_stopped() -> None:
+    coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.PHINEAS.value))
+    own = Pose2D(0.45, 0.35, 0.0)
+    ferb = Pose2D(0.50, 0.12, 0.0)
+    stopped_plan = PlanSnapshot("ferb", PlannerState.STOPPED, 0, None, (), 2.0)
+
+    offline_dec = coord.evaluate(
+        own,
+        ferb,
+        own_state=PlannerState.GO_TO_APPROACH,
+        now_s=2.0,
+        is_peer_offline=True,
+    )
+    stopped_dec = coord.evaluate(
+        own,
+        ferb,
+        own_state=PlannerState.GO_TO_APPROACH,
+        now_s=2.1,
+        peer_plan=stopped_plan,
+    )
+    perry_zone_dec = coord.evaluate(
+        Pose2D(0.75, 0.40, 0.0),
+        ferb,
+        own_state=PlannerState.PUSH,
+        now_s=2.2,
+        zone_occupant="perry",
+        is_peer_offline=True,
+    )
+
+    assert offline_dec.situation == TrafficSituation.CLEAR and offline_dec.must_wait is False
+    assert stopped_dec.situation == TrafficSituation.CLEAR and stopped_dec.must_wait is False
+    assert perry_zone_dec.situation == TrafficSituation.ZONE_EXCLUSION
+
+
+def test_should_allow_idle_robot_to_retreat_home_past_notch_clear_x_when_perry_holds_zone() -> None:
+    coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.FERB.value))
+    own = Pose2D(0.675, 0.331, 0.0)
+    phineas = Pose2D(0.24, 0.47, 0.0)
+
+    dec = coord.evaluate(
+        own,
+        phineas,
+        own_state=PlannerState.IDLE,
+        now_s=5.0,
+        zone_occupant="perry",
+    )
+
+    assert dec.situation == TrafficSituation.CLEAR
+    assert dec.must_wait is False

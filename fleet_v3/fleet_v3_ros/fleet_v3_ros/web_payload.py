@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from fleet_v3_core.arena_map import (
     ArenaMapConfig,
     classify_cube_for_map,
+    resolve_push_goal_xy,
 )
 from fleet_v3_core.constants import (
     ARENA_HEIGHT_M,
@@ -146,6 +147,7 @@ def _build_cubes_payload(
                 pre_zone_xy=inputs.pre_zone_xy,
                 red_cubes_xy=red_xy,
                 peer_target_id=peer_target_id,
+                peer_pose=inputs.peer_pose,
                 config=arena_cfg,
             ).value,
         }
@@ -193,10 +195,17 @@ def _resolve_display_plan(
         return 0, None, (), ()
 
     cube = next((c for c in inputs.cubes if c.cube_id == cube_id), None)
+    if cube is None:
+        return cube_id, approach, planned.waypoints, ()
+
+    push_goal_xy = resolve_push_goal_xy(
+        (cube.x_m, cube.y_m),
+        pre_zone_xy=inputs.pre_zone_xy,
+    )
     push_pts: tuple[Point2D, ...] = (
-        ((approach.x_m, approach.y_m), (cube.x_m, cube.y_m), inputs.pre_zone_xy)
-        if cube is not None
-        else ()
+        (approach.x_m, approach.y_m),
+        (cube.x_m, cube.y_m),
+        push_goal_xy,
     )
     return cube_id, approach, planned.waypoints, push_pts
 

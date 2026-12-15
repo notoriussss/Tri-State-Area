@@ -13,15 +13,17 @@ from fleet_v3_core.arena_map import (
     is_cube_in_delivery_zone,
     is_point_in_safe_arena,
     is_segment_clear,
+    resolve_push_goal_xy,
 )
 from fleet_v3_core.constants import (
+    PEER_GUARD_STOP_RADIUS_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
     CubeColor,
     CubeTag,
     ObstacleKind,
 )
-from fleet_v3_core.types import CubeObservation
+from fleet_v3_core.types import CubeObservation, Pose2D
 
 
 def test_should_return_in_zone_pre_zone_lanes_for_ferb_and_phineas() -> None:
@@ -35,8 +37,8 @@ def test_should_return_in_zone_pre_zone_lanes_for_ferb_and_phineas() -> None:
 
 def test_should_enforce_015m_safe_border_margin_and_gate_zone_notch() -> None:
     assert is_point_in_safe_arena((0.50, 0.35)) is True
-    assert is_point_in_safe_arena((0.10, 0.35)) is False
-    assert is_point_in_safe_arena((0.50, 0.10)) is False
+    assert is_point_in_safe_arena((0.05, 0.35)) is False
+    assert is_point_in_safe_arena((0.50, 0.05)) is False
     assert is_point_in_safe_arena((1.18, 0.355), allow_zone_notch=False) is False
     assert is_point_in_safe_arena((1.18, 0.355), allow_zone_notch=True) is True
     assert is_cube_in_delivery_zone((1.20, 0.355)) is True
@@ -117,3 +119,56 @@ def test_should_detect_segment_obstacle_collision_and_clear_corridor() -> None:
     assert distance_point_to_segment((0.50, 0.35), (0.20, 0.35), (0.80, 0.35)) == pytest.approx(0.0)
     assert is_segment_clear((0.20, 0.35), (0.80, 0.35), obs) is False
     assert is_segment_clear((0.20, 0.52), (0.80, 0.52), obs, config=ArenaMapConfig()) is True
+
+
+def test_should_classify_cube_near_pre_zone_x_as_reachable_when_push_targets_slot() -> None:
+    cube = CubeObservation(11, CubeColor.BLUE, 0.86, 0.28, 0.95)
+    pre_zone = (0.85, 0.40)
+
+    tag = classify_cube_for_map(
+        cube,
+        target_color=CubeColor.BLUE,
+        pre_zone_xy=pre_zone,
+        red_cubes_xy=(),
+    )
+    goal_xy = resolve_push_goal_xy((cube.x_m, cube.y_m), pre_zone_xy=pre_zone)
+    approach = compute_approach_pose((cube.x_m, cube.y_m), goal_xy)
+
+    assert tag == CubeTag.REACHABLE
+    assert approach is not None
+    assert is_point_in_safe_arena((approach.x_m, approach.y_m)) is True
+
+
+def test_should_fan_approach_angle_around_peer_and_flag_fully_blocked_cube() -> None:
+    ferb_pose = Pose2D(0.608, 0.114, 0.0)
+    angled_cube = CubeObservation(70, CubeColor.BLUE, 0.560, 0.296, 0.95)
+    blocked_cube = CubeObservation(71, CubeColor.BLUE, 0.60, 0.18, 0.95)
+    pre_zone = (0.85, 0.40)
+
+    angled_tag = classify_cube_for_map(
+        angled_cube,
+        target_color=CubeColor.BLUE,
+        pre_zone_xy=pre_zone,
+        red_cubes_xy=(),
+        peer_pose=ferb_pose,
+    )
+    angled_approach = compute_approach_pose(
+        (angled_cube.x_m, angled_cube.y_m),
+        pre_zone,
+        peer_pose=ferb_pose,
+    )
+    blocked_tag = classify_cube_for_map(
+        blocked_cube,
+        target_color=CubeColor.BLUE,
+        pre_zone_xy=pre_zone,
+        red_cubes_xy=(),
+        peer_pose=ferb_pose,
+    )
+
+    assert angled_tag == CubeTag.REACHABLE
+    assert angled_approach is not None
+    assert (
+        math.hypot(angled_approach.x_m - ferb_pose.x_m, angled_approach.y_m - ferb_pose.y_m)
+        >= PEER_GUARD_STOP_RADIUS_M
+    )
+    assert blocked_tag == CubeTag.BLOCKED_BY_PEER

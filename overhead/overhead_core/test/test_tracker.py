@@ -193,3 +193,33 @@ def test_should_drop_track_after_normal_grace_when_far_from_occluder():
     )
 
     assert len(tracks_t6) == 0
+
+
+def test_should_debounce_single_frame_noise_without_advancing_ids_when_confirm_frames_3():
+    tracker = CubeTracker(min_confirm_frames=3)
+    noise = [(CubeColor.BLUE.value, 0.23, 0.23, 0.9)]
+    real = [(CubeColor.BLUE.value, 0.70, 0.40, 0.9)]
+
+    t0 = tracker.update(noise, now_s=0.0)
+    t1 = tracker.update(real, now_s=0.5)
+    t2 = tracker.update(real, now_s=0.6)
+    t3 = tracker.update(real, now_s=0.7)
+
+    assert t0 == []
+    assert t1 == []
+    assert t2 == []
+    assert len(t3) == 1
+    assert t3[0][0] == 1
+
+
+def test_should_retain_delivered_cube_in_zone_after_visible_frame_and_temporary_miss():
+    tracker = CubeTracker()
+    delivered_det = [(CubeColor.BLUE.value, 1.20, 0.33, 0.9)]
+
+    t0 = tracker.update(delivered_det, now_s=0.0)
+    t5 = tracker.update([], now_s=5.0)
+
+    assert len(t0) == 1
+    assert len(t5) == 1
+    assert t5[0][0] == t0[0][0]
+    assert t5[0][4] >= CUBE_OCCLUDED_MIN_CONFIDENCE

@@ -17,6 +17,7 @@ overhead_node:
     image_rate_hz: 5.0
     min_area_px: 150
     max_area_px: 800
+    cube_confirm_frames: 3
     near_red_m: 0.17
     robot_detector: "triangle"
     # Heading rule for triangle markers: "opposite_shortest_side" (default, centroid toward

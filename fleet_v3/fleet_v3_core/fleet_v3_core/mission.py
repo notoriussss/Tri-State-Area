@@ -8,6 +8,7 @@ from fleet_v3_core.arena_map import (
     compute_approach_pose,
     default_pre_zone_xy,
     is_cube_in_delivery_zone,
+    resolve_push_goal_xy,
 )
 from fleet_v3_core.constants import (
     DEFAULT_CLUTTER_PENALTY_M,
@@ -126,13 +127,20 @@ def _evaluate_candidate(
         pre_zone_xy=config.pre_zone_xy,
         red_cubes_xy=red_xy,
         peer_target_id=peer_target_id,
+        peer_pose=peer_pose,
         config=config.planner.arena,
     )
     if tag != CubeTag.REACHABLE:
         return None
+    push_goal_xy = resolve_push_goal_xy(
+        (cube.x_m, cube.y_m),
+        pre_zone_xy=config.pre_zone_xy,
+    )
     approach = compute_approach_pose(
         (cube.x_m, cube.y_m),
-        config.pre_zone_xy,
+        push_goal_xy,
+        red_cubes_xy=red_xy,
+        peer_pose=peer_pose,
         config=config.planner.arena,
     )
     if approach is None:

@@ -57,6 +57,7 @@ class OverheadNode(Node):
             zone_rect=self._params.zone_rect,
             near_red_m=self._params.near_red_m,
             hold_s=const.ROBOT_HOLD_S,
+            min_cube_confirm_frames=self._params.cube_confirm_frames,
         )
         self._safety_inputs = SafetyInputs(
             arena_width_m=self._params.arena_width_m,

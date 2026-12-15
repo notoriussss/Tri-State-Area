@@ -118,6 +118,7 @@ class PeerCoordinator:
         peer_plan: PlanSnapshot | None = None,
         zone_occupant: str = "",
         overhead_alert: bool = False,
+        is_peer_offline: bool = False,
     ) -> CoordinationDecision:
         """Evaluates zone exclusion and peer proximity right-of-way for one tick."""
         peer_state = _fresh_peer_state(peer_plan, now_s, self._cfg.peer_plan_timeout_s)
@@ -140,6 +141,11 @@ class PeerCoordinator:
             return _clear_decision(-1.0)
 
         dist_m = math.hypot(peer_pose.x_m - own_pose.x_m, peer_pose.y_m - own_pose.y_m)
+        is_peer_stopped = peer_state == PlannerState.STOPPED
+        if is_peer_offline or is_peer_stopped:
+            self.reset()
+            return _clear_decision(dist_m)
+
         if dist_m >= self._cfg.alert_distance_m and not overhead_alert:
             self.reset()
             return _clear_decision(dist_m)
@@ -185,6 +191,9 @@ class PeerCoordinator:
         zone_occupant: str,
     ) -> bool:
         is_zone_committed = own_state in (PlannerState.DELIVER, PlannerState.LEAVE)
+        is_idle_retreating = (
+            own_state == PlannerState.IDLE and own_pose.x_m <= ZONE_NOTCH_CLEAR_X_M
+        )
         is_peer_in_zone = (
             (bool(zone_occupant) and zone_occupant != self._cfg.robot_name)
             or peer_state in ZONE_COMMITTED_STATES
@@ -201,6 +210,7 @@ class PeerCoordinator:
         return (
             is_peer_in_zone
             and not is_zone_committed
+            and not is_idle_retreating
             and not is_tie_yield
             and notch_dist_m <= self._cfg.zone_exclusion_m
         )

@@ -23,13 +23,18 @@ from fleet_v3_core.constants import (
     DEFAULT_STAR_FORWARD_MPS,
     DEFAULT_STAR_MIN_LINEAR_MPS,
     DEFAULT_STAR_MIN_SLOW_SPAN_M,
+    DEFAULT_STAR_MIN_TURN_RADPS,
     DEFAULT_STAR_SLOW_DIST_M,
     DEFAULT_STAR_STRAFE_ALIGN_DIST_M,
     DEFAULT_STAR_STRAFE_MPS,
     DEFAULT_STAR_STRAFE_TOL_M,
+    DEFAULT_STAR_STRAIGHT_KP_ANGULAR,
+    DEFAULT_STAR_STRAIGHT_MAX_WZ_RADPS,
+    DEFAULT_STAR_TURN_KP,
     DEFAULT_STAR_TURN_RADPS,
     POINT_EPSILON_M,
     QUARTER_TURN_RAD,
+    STRAIGHT_HEADING_DEADBAND_RAD,
     StarMotionPhase,
 )
 from fleet_v3_core.math_utils import (
@@ -52,6 +57,10 @@ class MotionConfig:
     min_linear_mps: float = DEFAULT_STAR_MIN_LINEAR_MPS
     strafe_speed_mps: float = DEFAULT_STAR_STRAFE_MPS
     turn_speed_radps: float = DEFAULT_STAR_TURN_RADPS
+    min_turn_speed_radps: float = DEFAULT_STAR_MIN_TURN_RADPS
+    turn_kp: float = DEFAULT_STAR_TURN_KP
+    straight_kp_angular: float = DEFAULT_STAR_STRAIGHT_KP_ANGULAR
+    straight_max_wz_radps: float = DEFAULT_STAR_STRAIGHT_MAX_WZ_RADPS
     slow_down_distance_m: float = DEFAULT_STAR_SLOW_DIST_M
     min_slow_span_m: float = DEFAULT_STAR_MIN_SLOW_SPAN_M
     pos_tolerance_m: float = DEFAULT_POS_TOLERANCE_M
@@ -150,9 +159,24 @@ def compute_star_step(
         config=cfg,
     )
     if abs(bearing_rad) > tol_rad:
-        return pure_turn(bearing_rad, cfg.turn_speed_radps), StarMotionPhase.TURN
+        return (
+            pure_turn(bearing_rad, _proportional_turn_speed(bearing_rad, cfg)),
+            StarMotionPhase.TURN,
+        )
 
-    return pure_straight(_linear_approach_speed(dist_m, cfg)), StarMotionPhase.STRAIGHT
+    wz_radps = (
+        0.0
+        if abs(bearing_rad) <= STRAIGHT_HEADING_DEADBAND_RAD
+        else clamp(
+            cfg.straight_kp_angular * bearing_rad,
+            -cfg.straight_max_wz_radps,
+            cfg.straight_max_wz_radps,
+        )
+    )
+    return (
+        VelocityCmd(_linear_approach_speed(dist_m, cfg), 0.0, wz_radps),
+        StarMotionPhase.STRAIGHT,
+    )
 
 
 def compute_cube_guided_push(
@@ -248,9 +272,19 @@ def _arrival_heading_step(
     if active_phase == StarMotionPhase.TURN:
         tol_rad *= config.align_exit_fraction
     if abs(heading_err_rad) > tol_rad:
-        return pure_turn(heading_err_rad, config.turn_speed_radps), StarMotionPhase.TURN
+        return (
+            pure_turn(heading_err_rad, _proportional_turn_speed(heading_err_rad, config)),
+            StarMotionPhase.TURN,
+        )
 
     return ZERO_VELOCITY_CMD, StarMotionPhase.STOP
+
+
+def _proportional_turn_speed(err_rad: float, config: MotionConfig) -> float:
+    """Scales turn speed smoothly with error while keeping a TT-motor stall floor."""
+    scaled = abs(err_rad) * config.turn_kp
+    floor = min(config.min_turn_speed_radps, config.turn_speed_radps)
+    return clamp(scaled, floor, config.turn_speed_radps)
 
 
 def _effective_align_tolerance(

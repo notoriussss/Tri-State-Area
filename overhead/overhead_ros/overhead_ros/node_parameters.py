@@ -16,6 +16,7 @@ from overhead_core.constants import (
     DEFAULT_CAMERA_INDEX,
     DEFAULT_CAPTURE_HEIGHT_PX,
     DEFAULT_CAPTURE_WIDTH_PX,
+    DEFAULT_CUBE_CONFIRM_FRAMES,
     DEFAULT_CUBE_HSV_RANGES,
     DEFAULT_IMAGE_RATE_HZ,
     DEFAULT_MIN_AREA_PX,
@@ -48,6 +49,7 @@ from overhead_ros.ros_names import (
     PARAM_CAM_HEIGHT_M,
     PARAM_CAMERA_CENTER_WORLD,
     PARAM_CAMERA_INDEX,
+    PARAM_CUBE_CONFIRM_FRAMES,
     PARAM_HEIGHT,
     PARAM_HSV_BLUE,
     PARAM_HSV_RED_1,
@@ -89,6 +91,7 @@ class OverheadNodeParameters:
     robots: tuple[str, ...]
     image_rate_hz: float
     near_red_m: float
+    cube_confirm_frames: int
     world_config: WorldFrameConfig
 
 
@@ -250,6 +253,7 @@ def declare_overhead_parameters(node: Node) -> None:
         (PARAM_IMAGE_RATE_HZ, DEFAULT_IMAGE_RATE_HZ),
         (PARAM_MIN_AREA_PX, DEFAULT_MIN_AREA_PX),
         (PARAM_MAX_AREA_PX, MAX_CUBE_AREA_PX),
+        (PARAM_CUBE_CONFIRM_FRAMES, DEFAULT_CUBE_CONFIRM_FRAMES),
         (PARAM_NEAR_RED_M, NEAR_RED_DISTANCE_M),
         (PARAM_ROBOT_DETECTOR, RobotDetector.TRIANGLE.value),
         (PARAM_TRIANGLE_HEADING_RULE, DEFAULT_TRIANGLE_HEADING_RULE.value),
@@ -343,5 +347,6 @@ def load_overhead_parameters(node: Node) -> OverheadNodeParameters:
         robots=robots,
         image_rate_hz=float(node.get_parameter(PARAM_IMAGE_RATE_HZ).value),
         near_red_m=float(node.get_parameter(PARAM_NEAR_RED_M).value),
+        cube_confirm_frames=int(node.get_parameter(PARAM_CUBE_CONFIRM_FRAMES).value),
         world_config=world_config,
     )

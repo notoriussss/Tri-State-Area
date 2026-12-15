@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Tri-State-Area Collector v4</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0;
+         margin: 0; padding: 16px; display: flex; flex-direction: column;
+         align-items: center; gap: 14px; }
+  .card { background: #1e293b; border-radius: 12px; padding: 16px; width: 100%;
+          max-width: 500px; box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+          box-sizing: border-box; }
+  h1, h2 { margin: 0 0 8px 0; font-size: 1.15rem; display: flex;
+           justify-content: space-between; align-items: center; }
+  h2 { font-size: 1rem; color: #cbd5e1; }
+  .badge { font-size: 0.8rem; padding: 4px 10px; border-radius: 999px;
+           background: #334155; font-weight: 700; }
+  .badge.auto { background: #16a34a; color: #fff; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
+  button { padding: 16px 8px; border: none; border-radius: 10px; font-size: 1rem;
+           font-weight: 700; cursor: pointer; background: #334155; color: #f8fafc;
+           touch-action: none; user-select: none; }
+  button:active, button.active { background: #2563eb; }
+  button.stop { background: #dc2626; }
+  button.mode { width: 100%; margin-top: 10px; padding: 12px; background: #0284c7; }
+  button.mode.auto { background: #d97706; }
+  .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; font-size: 0.9rem; }
+  .k { color: #94a3b8; }
+  .v { font-family: monospace; text-align: right; }
+  .angle-wrap { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+  .arrow { display: inline-block; font-size: 1.1rem; color: #38bdf8;
+           transition: transform 0.1s linear; }
+  .slider-row { display: flex; align-items: center; justify-content: space-between;
+                gap: 10px; margin-top: 10px; font-size: 0.9rem; color: #cbd5e1; }
+  .slider-row input { flex: 1; }
+  canvas { width: 100%; height: auto; background: #020617; border-radius: 8px;
+           border: 1px solid #334155; display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.76rem;
+            color: #94a3b8; margin-top: 8px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+         margin-right: 4px; vertical-align: middle; }
+  .cubes-list { margin-top: 10px; font-family: monospace; font-size: 0.82rem;
+                max-height: 135px; overflow-y: auto; background: #0f172a;
+                border-radius: 8px; padding: 8px; border: 1px solid #334155; }
+  .cube-row { display: flex; justify-content: space-between; padding: 2px 0; }
+  .tag { margin-left: 6px; font-size: 0.76rem; font-weight: 700; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1><span id="robot">collector</span><span id="modeBadge" class="badge">MANUAL</span></h1>
+  <div class="kv">
+    <div class="k">HAL Mode</div><div class="v" id="halMode">-</div>
+    <div class="k">FSM State</div><div class="v" id="fsmState">-</div>
+    <div class="k">Target Cube</div><div class="v" id="cubeId">-</div>
+    <div class="k">Delivered</div><div class="v" id="deliveredVal">0</div>
+    <div class="k">Peer Status</div><div class="v" id="peerVal">-</div>
+    <div class="k">Zone Status</div><div class="v" id="zoneVal">-</div>
+    <div class="k">P2P Traffic</div><div class="v" id="trafficVal">CLEAR</div>
+    <div class="k">Obstacle Guard</div><div class="v" id="guardVal">CLEAR</div>
+    <div class="k">Line Sensor</div><div class="v" id="lineVal">-</div>
+    <div class="k">Heading (&theta;)</div>
+    <div class="v angle-wrap">
+      <span id="angleArrow" class="arrow">&#10148;</span>
+      <span id="angleVal">-</span>
+    </div>
+    <div class="k">Position (x, y)</div><div class="v" id="poseVal">-</div>
+    <div class="k">Pose Lost</div><div class="v" id="poseLostVal">no</div>
+    <div class="k">Camera Age</div><div class="v" id="camAge">-</div>
+  </div>
+  <button id="toggleAuto" class="mode">Start AUTO</button>
+</div>
+
+<div class="card">
+  <h2><span>Live Arena Map, A* Path &amp; Cubes</span><span id="cubeCount" class="badge">0 cubes</span></h2>
+  <canvas id="arenaCanvas" width="468" height="282"></canvas>
+  <div class="legend">
+    <span><i class="dot" style="background:#22c55e"></i>Robot + Scoop</span>
+    <span><i class="dot" style="background:#a855f7"></i>Peer + Path</span>
+    <span><i class="dot" style="background:#38bdf8"></i>A* Path</span>
+    <span><i class="dot" style="background:#f97316"></i>Approach A</span>
+    <span><i class="dot" style="background:#3b82f6"></i>Blue</span>
+    <span><i class="dot" style="background:#eab308"></i>Yellow</span>
+    <span><i class="dot" style="background:#ef4444"></i>Red (12cm)</span>
+  </div>
+  <div id="cubesList" class="cubes-list">No cubes received from camera.</div>
+</div>
+
+<div class="card">
+  <div style="font-size:0.85rem;color:#94a3b8">
+    Hold buttons or keyboard: W/S forward/back, A/D strafe, Q/E rotate, Space stop
+  </div>
+  <div class="slider-row">
+    <span>Manual Speed</span>
+    <input id="speedSlider" type="range" min="10" max="100" step="5" value="80">
+    <span id="speedLabel" style="font-family:monospace;min-width:42px;text-align:right">80%</span>
+  </div>
+  <div class="grid">
+    <button data-cmd="0,0,1">Q Turn L</button>
+    <button data-cmd="1,0,0">W Fwd</button>
+    <button data-cmd="0,0,-1">E Turn R</button>
+    <button data-cmd="0,1,0">A Strafe L</button>
+    <button id="stopBtn" class="stop">STOP</button>
+    <button data-cmd="0,-1,0">D Strafe R</button>
+    <div></div>
+    <button data-cmd="-1,0,0">S Back</button>
+    <div></div>
+  </div>
+</div>
+
+<script>
+let activeCmd = null;
+let autoEnabled = false;
+const speedSlider = document.getElementById('speedSlider');
+const speedLabel = document.getElementById('speedLabel');
+speedSlider.addEventListener('input', () => {
+  speedLabel.textContent = speedSlider.value + '%';
+});
+const canvas = document.getElementById('arenaCanvas');
+const ctx = canvas.getContext('2d');
+const cubeColors = { blue: '#3b82f6', yellow: '#eab308', red: '#ef4444' };
+
+async function postJson(url, body) {
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+  } catch (e) {}
+}
+function currentSpeedRatio() {
+  return Number(speedSlider.value) / 100.0;
+}
+function sendStop() {
+  activeCmd = null;
+  postJson('/api/cmd', {vx: 0, vy: 0, wz: 0, speed: currentSpeedRatio()});
+}
+document.querySelectorAll('button[data-cmd]').forEach(btn => {
+  const [vx, vy, wz] = btn.dataset.cmd.split(',').map(Number);
+  const start = (e) => {
+    e.preventDefault(); activeCmd = {vx, vy, wz}; btn.classList.add('active');
+  };
+  const end = (e) => { e.preventDefault(); btn.classList.remove('active'); sendStop(); };
+  btn.addEventListener('pointerdown', start);
+  btn.addEventListener('pointerup', end);
+  btn.addEventListener('pointerleave', end);
+  btn.addEventListener('pointercancel', end);
+});
+document.getElementById('stopBtn').addEventListener('click', () => {
+  if (autoEnabled) postJson('/api/mode', {auto: false});
+  sendStop();
+});
+document.getElementById('toggleAuto').addEventListener('click', () => {
+  sendStop();
+  postJson('/api/mode', {auto: !autoEnabled});
+});
+const keys = new Set();
+const keyMap = { w:[1,0,0], s:[-1,0,0], a:[0,1,0], d:[0,-1,0], q:[0,0,1], e:[0,0,-1] };
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === ' ') { if (autoEnabled) postJson('/api/mode', {auto: false}); sendStop(); return; }
+  if (keyMap[k]) keys.add(k);
+});
+window.addEventListener('keyup', (e) => {
+  const k = e.key.toLowerCase();
+  if (keyMap[k]) { keys.delete(k); if (!keys.size) sendStop(); }
+});
+setInterval(() => {
+  let cmd = activeCmd;
+  if (!cmd && keys.size) {
+    let vx = 0, vy = 0, wz = 0;
+    keys.forEach(k => { vx += keyMap[k][0]; vy += keyMap[k][1]; wz += keyMap[k][2]; });
+    cmd = {vx, vy, wz};
+  }
+  if (cmd && !autoEnabled) {
+    postJson('/api/cmd', {...cmd, speed: currentSpeedRatio()});
+  }
+}, 100);
+
+function notchStrokeForZone(z) {
+  if (z === 'HELD_BY_US') return '#22c55e';
+  if (z && z.startsWith('HELD_BY_')) return '#a855f7';
+  if (z === 'GATE_CLOSED') return '#ef4444';
+  if (z === 'NO_HEARTBEAT') return '#64748b';
+  return '#38bdf8';
+}
+
+function drawArena(s) {
+  const a = s.arena || {width_m:1.165, height_m:0.7, zone_max_x_m:1.28,
+                        zone_min_y_m:0.27, zone_max_y_m:0.44, safe_margin_m:0.15, red_radius_m:0.12};
+  const pad = 18;
+  const scale = Math.min((canvas.width - pad * 2) / a.zone_max_x_m,
+                         (canvas.height - pad * 2) / a.height_m);
+  const toX = (x) => pad + x * scale;
+  const toY = (y) => canvas.height - pad - y * scale;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(toX(0), toY(a.height_m), a.width_m * scale, a.height_m * scale);
+
+  const m = a.safe_margin_m || 0.15;
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = '#334155';
+  ctx.strokeRect(toX(m), toY(a.height_m - m), (a.width_m - 2 * m) * scale, (a.height_m - 2 * m) * scale);
+  ctx.restore();
+
+  ctx.strokeStyle = '#ef4444';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(toX(a.width_m), toY(0));
+  ctx.lineTo(toX(a.width_m), toY(a.zone_min_y_m));
+  ctx.moveTo(toX(a.width_m), toY(a.zone_max_y_m));
+  ctx.lineTo(toX(a.width_m), toY(a.height_m));
+  ctx.stroke();
+
+  const nw = (a.zone_max_x_m - a.width_m) * scale;
+  const nh = (a.zone_max_y_m - a.zone_min_y_m) * scale;
+  ctx.fillStyle = 'rgba(14, 165, 233, 0.18)';
+  ctx.fillRect(toX(a.width_m), toY(a.zone_max_y_m), nw, nh);
+  ctx.strokeStyle = notchStrokeForZone(s.zone_status_text);
+  ctx.lineWidth = 2;
+  ctx.strokeRect(toX(a.width_m), toY(a.zone_max_y_m), nw, nh);
+
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(toX(a.width_m), toY(a.zone_min_y_m));
+  ctx.lineTo(toX(a.width_m), toY(a.zone_max_y_m));
+  ctx.stroke();
+
+  if (s.pre_zone_xy) {
+    const px = toX(s.pre_zone_xy[0]), py = toY(s.pre_zone_xy[1]);
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(px - 4, py - 4, 8, 8);
+  }
+  if (s.delivery_slot_xy) {
+    const sx = toX(s.delivery_slot_xy[0]), sy = toY(s.delivery_slot_xy[1]);
+    ctx.fillStyle = '#4ade80';
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawPolyline(pts, color, dashed, width) {
+    if (!pts || pts.length < 2) return;
+    ctx.save();
+    if (dashed) ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(toX(pts[0][0]), toY(pts[0][1]));
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(toX(pts[i][0]), toY(pts[i][1]));
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+  drawPolyline(s.peer_path, '#a855f7', true, 2);
+  drawPolyline(s.push_path, 'rgba(56, 189, 248, 0.5)', true, 1.8);
+  drawPolyline(s.path, '#38bdf8', false, 2.5);
+
+  if (s.target_pose) {
+    const tx = toX(s.target_pose.x), ty = toY(s.target_pose.y);
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(tx - 6, ty); ctx.lineTo(tx + 6, ty);
+    ctx.moveTo(tx, ty - 6); ctx.lineTo(tx, ty + 6);
+    ctx.stroke();
+  }
+
+  const redR = (a.red_radius_m || 0.12) * scale;
+  (s.cubes || []).forEach(c => {
+    const cx = toX(c.x), cy = toY(c.y);
+    const isBlocked = c.tag === 'guarded_by_red' || c.tag === 'near_border' || c.tag === 'blocked_by_peer';
+    if (c.color === 'red') {
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.45)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, redR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.save();
+    if (isBlocked) ctx.globalAlpha = 0.45;
+    ctx.fillStyle = cubeColors[c.color] || '#cbd5e1';
+    ctx.fillRect(cx - 5, cy - 5, 10, 10);
+    ctx.restore();
+
+    if (isBlocked) {
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx - 6, cy - 6); ctx.lineTo(cx + 6, cy + 6);
+      ctx.moveTo(cx - 6, cy + 6); ctx.lineTo(cx + 6, cy - 6);
+      ctx.stroke();
+    } else if (c.tag === 'peer_claimed') {
+      ctx.strokeStyle = '#a855f7';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(cx - 7, cy - 7, 14, 14);
+    }
+    if (c.id === s.target_cube_id && s.target_cube_id > 0) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(cx - 7, cy - 7, 14, 14);
+    }
+    ctx.fillStyle = isBlocked ? '#fca5a5' : '#e2e8f0';
+    ctx.font = '10px monospace';
+    ctx.fillText('#' + c.id, cx + 7, cy + 3);
+  });
+
+  function drawBot(p, color, label) {
+    if (!p) return;
+    const rx = toX(p.x), ry = toY(p.y);
+    const rPx = Math.max(10, 0.093 * scale);
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(rx, ry, rPx, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Front scoop U-bracket in arena orientation
+    const c = Math.cos(p.theta_rad), sn = Math.sin(p.theta_rad);
+    const toPt = (fwdM, leftM) => [
+      toX(p.x + fwdM * c - leftM * sn),
+      toY(p.y + fwdM * sn + leftM * c),
+    ];
+    const [p1x, p1y] = toPt(0.135, 0.065);
+    const [p2x, p2y] = toPt(0.085, 0.065);
+    const [p3x, p3y] = toPt(0.085, -0.065);
+    const [p4x, p4y] = toPt(0.135, -0.065);
+    ctx.beginPath();
+    ctx.moveTo(p1x, p1y);
+    ctx.lineTo(p2x, p2y);
+    ctx.lineTo(p3x, p3y);
+    ctx.lineTo(p4x, p4y);
+    ctx.stroke();
+
+    const ax = rx + c * (rPx + 6), ay = ry - sn * (rPx + 6);
+    ctx.beginPath();
+    ctx.moveTo(rx, ry);
+    ctx.lineTo(ax, ay);
+    ctx.stroke();
+    ctx.font = '10px sans-serif';
+    ctx.fillText(label, rx - 14, ry - rPx - 4);
+  }
+  drawBot(s.peer_pose, '#a855f7', s.peer_name || 'peer');
+  drawBot(s.own_pose, '#22c55e', s.robot_name);
+}
+
+function tagBadge(tag) {
+  if (tag === 'delivered') return '<span class="tag" style="color:#4ade80">delivered</span>';
+  if (tag === 'red_obstacle') return '<span class="tag" style="color:#f87171">obstacle</span>';
+  if (tag === 'other_robot') return '<span class="tag" style="color:#64748b">other color</span>';
+  if (tag === 'peer_claimed') return '<span class="tag" style="color:#c084fc">peer target</span>';
+  if (tag === 'guarded_by_red') return '<span class="tag" style="color:#f87171">guarded by red</span>';
+  if (tag === 'blocked_by_peer') return '<span class="tag" style="color:#f472b6">blocked by peer</span>';
+  if (tag === 'near_border') return '<span class="tag" style="color:#fb923c">near border</span>';
+  return '';
+}
+
+function renderCubesList(cubes, targetId) {
+  const el = document.getElementById('cubesList');
+  document.getElementById('cubeCount').textContent = (cubes ? cubes.length : 0) + ' cubes';
+  if (!cubes || !cubes.length) {
+    el.textContent = 'No cubes received from camera.';
+    return;
+  }
+  el.innerHTML = cubes.map(c => {
+    const col = cubeColors[c.color] || '#cbd5e1';
+    const star = (c.id === targetId && targetId > 0) ? ' *' : '';
+    return '<div class="cube-row">'
+      + '<span><i class="dot" style="background:' + col + '"></i>#' + c.id
+      + ' ' + c.color + star + tagBadge(c.tag) + '</span>'
+      + '<span>(' + c.x.toFixed(2) + ' m, ' + c.y.toFixed(2) + ' m)</span></div>';
+  }).join('');
+}
+
+setInterval(async () => {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    autoEnabled = !!s.auto_enabled;
+    document.getElementById('robot').textContent = s.robot_name.toUpperCase();
+    const badge = document.getElementById('modeBadge');
+    badge.textContent = autoEnabled ? 'AUTO' : 'MANUAL';
+    badge.className = 'badge ' + (autoEnabled ? 'auto' : '');
+    const btn = document.getElementById('toggleAuto');
+    btn.textContent = autoEnabled ? 'Pause AUTO (Switch to MANUAL)' : 'Start AUTO';
+    btn.className = 'mode ' + (autoEnabled ? 'auto' : '');
+    document.getElementById('halMode').textContent = s.hal_mode;
+    document.getElementById('fsmState').textContent = s.fsm_state;
+    document.getElementById('cubeId').textContent = s.target_cube_id > 0 ? ('#' + s.target_cube_id) : 'none';
+    document.getElementById('deliveredVal').textContent = String(s.delivered_count || 0);
+    const peerTarget = s.peer_target_id > 0 ? (' (#' + s.peer_target_id + ')') : '';
+    document.getElementById('peerVal').textContent = (s.peer_state || 'OFFLINE') + peerTarget;
+    document.getElementById('zoneVal').textContent = s.zone_status_text || '-';
+    document.getElementById('trafficVal').textContent = s.traffic_status_text || 'CLEAR';
+    document.getElementById('guardVal').textContent = s.obstacle_guard_text || 'CLEAR';
+    document.getElementById('lineVal').textContent = s.line_text || (s.line_detected ? 'BLACK' : 'white');
+    document.getElementById('angleVal').textContent = s.angle_text || '-';
+    const arrow = document.getElementById('angleArrow');
+    if (s.own_pose) {
+      arrow.style.transform = 'rotate(' + (-s.own_pose.theta_deg) + 'deg)';
+      arrow.style.opacity = '1';
+    } else {
+      arrow.style.opacity = '0.3';
+    }
+    document.getElementById('poseVal').textContent = s.pose_text;
+    const lostEl = document.getElementById('poseLostVal');
+    lostEl.textContent = s.pose_lost ? ('YES (' + s.pose_lost_s.toFixed(1) + ' s)') : 'no';
+    lostEl.style.color = s.pose_lost ? '#f87171' : '#e2e8f0';
+    document.getElementById('camAge').textContent = s.camera_age_text;
+    drawArena(s);
+    renderCubesList(s.cubes, s.target_cube_id);
+  } catch (e) {}
+}, 250);
+</script>
+</body>
+</html>

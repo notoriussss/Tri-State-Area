@@ -5,6 +5,7 @@ import time
 import rclpy
 from fleet_v3_core.arena_map import ArenaMapConfig, default_pre_zone_xy
 from fleet_v3_core.constants import (
+    PEER_PLAN_TIMEOUT_S,
     POSE_LOST_REPORT_S,
     CubeColor,
     PlannerState,
@@ -52,6 +53,7 @@ from fleet_v3_ros.ros_names import (
     plan_topic_for,
     status_topic_for,
 )
+from fleet_v3_ros.front_camera_hal import FrontCameraHal
 from fleet_v3_ros.web_payload import WebPayloadInputs, build_web_status_payload
 from fleet_v3_ros.web_server import CollectorWebServer
 from fleet_v3_ros.zone_bridge import ZoneServiceBridge
@@ -87,6 +89,11 @@ class CollectorNode(Node):
             call_timeout_s=float(self.get_parameter("zone_call_timeout_s").value),
         )
         self._fsm = self._build_fsm()
+        self._front_camera = FrontCameraHal(
+            enabled=bool(self.get_parameter("front_camera_enabled").value),
+            device_index=int(self.get_parameter("front_camera_device").value),
+            target_color=self._target_color,
+        )
         self._coordinator = PeerCoordinator(
             CoordinationConfig(
                 robot_name=self._robot_name,
@@ -262,6 +269,7 @@ class CollectorNode(Node):
             traffic_must_wait=coord is not None and coord.must_wait,
             traffic_evasion_cmd=coord.evasion_cmd if coord is not None else None,
             last_applied_cmd=self._hal.last_motion_cmd,
+            front_cube=self._front_camera.latest_detection(now_s),
         )
         out = self._fsm.step(self._world_model, inputs)
         self._active_plan = out.plan
@@ -274,6 +282,7 @@ class CollectorNode(Node):
                 radar=self._world_model.own_obstacles(now_s),
                 red_cubes_xy=red_xy,
                 peer_pose=self._world_model.peer_pose(now_s),
+                ignore_zone=(out.state == PlannerState.DELIVER and inputs.zone_granted),
             )
             self._last_guard = decision
             cmd = decision.cmd
@@ -297,6 +306,11 @@ class CollectorNode(Node):
     ) -> CoordinationDecision | None:
         if own_pose is None:
             return None
+        is_peer_offline = (
+            self._peer_plan is None
+            or (now_s - self._peer_plan.received_at_s) > PEER_PLAN_TIMEOUT_S
+            or self._peer_plan.state == PlannerState.STOPPED
+        )
         return self._coordinator.evaluate(
             own_pose,
             self._world_model.peer_pose(now_s),
@@ -309,6 +323,7 @@ class CollectorNode(Node):
                 VirtualSensorEvent.NEAR_ROBOT.value,
                 now_s,
             ),
+            is_peer_offline=is_peer_offline,
         )
 
     def _on_publish_plan(self) -> None:
@@ -406,6 +421,7 @@ class CollectorNode(Node):
         """Brakes motors and closes GPIO/I2C and web server handles on teardown."""
         if self._web_server is not None:
             self._web_server.close()
+        self._front_camera.close()
         self._watchdog.stop()
         self._hal.close()
 

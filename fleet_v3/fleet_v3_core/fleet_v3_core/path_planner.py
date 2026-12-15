@@ -19,6 +19,7 @@ from fleet_v3_core.arena_map import (
     distance_point_to_segment,
     is_point_in_safe_arena,
     is_segment_clear,
+    resolve_push_goal_xy,
 )
 from fleet_v3_core.constants import (
     GRID_CELL_SIZE_M,
@@ -153,11 +154,22 @@ def plan_preview_to_best_cube(
             pre_zone_xy=pre_zone_xy,
             red_cubes_xy=red_xy,
             peer_target_id=peer_target_id,
+            peer_pose=peer_pose,
             config=cfg.arena,
         )
         if tag != CubeTag.REACHABLE:
             continue
-        approach = compute_approach_pose((cube.x_m, cube.y_m), pre_zone_xy, config=cfg.arena)
+        push_goal_xy = resolve_push_goal_xy(
+            (cube.x_m, cube.y_m),
+            pre_zone_xy=pre_zone_xy,
+        )
+        approach = compute_approach_pose(
+            (cube.x_m, cube.y_m),
+            push_goal_xy,
+            red_cubes_xy=red_xy,
+            peer_pose=peer_pose,
+            config=cfg.arena,
+        )
         if approach is None:
             continue
         cand = plan_arena_path(

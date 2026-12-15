@@ -9,7 +9,7 @@
     pre_zone_x_m: 0.85
     pre_zone_y_m: 0.40
     park_x_m: 0.26
-    park_y_m: 0.52
+    park_y_m: 0.48
     red_transit_radius_m: 0.12
 
     control_rate_hz: 20.0
@@ -50,5 +50,7 @@
     battery_v: 0.0
 
     auto_enabled: false
+    front_camera_enabled: true
+    front_camera_device: 0
     web_host: "0.0.0.0"
     web_port: 8081

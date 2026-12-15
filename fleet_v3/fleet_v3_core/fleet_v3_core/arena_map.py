@@ -9,9 +9,14 @@ import math
 from dataclasses import dataclass
 
 from fleet_v3_core.constants import (
+    APPROACH_ANGLE_OFFSETS_RAD,
+    APPROACH_PEER_CLEARANCE_M,
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
     DEFAULT_APPROACH_STANDOFF_M,
+    DEFAULT_DELIVER_SLOT_X_M,
+    DEFAULT_DELIVER_SLOT_Y_M,
+    DEFAULT_PRE_ZONE_DIRECT_SLOT_MARGIN_M,
     IN_ZONE_LANE_LOWER_Y_M,
     IN_ZONE_LANE_UPPER_Y_M,
     NON_TARGET_CUBE_AVOID_RADIUS_M,
@@ -33,7 +38,7 @@ from fleet_v3_core.constants import (
     ObstacleKind,
     RobotName,
 )
-from fleet_v3_core.math_utils import clamp
+from fleet_v3_core.math_utils import clamp, wrap_angle
 from fleet_v3_core.types import (
     CubeObservation,
     Point2D,
@@ -70,6 +75,20 @@ class ArenaMapConfig:
     peer_clearance_m: float = PEER_PLANNING_RADIUS_M
     red_guard_dist_m: float = RED_GUARD_CUBE_DIST_M
     approach_standoff_m: float = DEFAULT_APPROACH_STANDOFF_M
+    approach_peer_clearance_m: float = APPROACH_PEER_CLEARANCE_M
+
+
+def resolve_push_goal_xy(
+    cube_xy: Point2D,
+    *,
+    pre_zone_xy: Point2D,
+    delivery_slot_xy: Point2D | None = None,
+) -> Point2D:
+    """Returns the delivery slot when cube_xy is already near or inside the waiting area."""
+    if cube_xy[0] >= pre_zone_xy[0] - DEFAULT_PRE_ZONE_DIRECT_SLOT_MARGIN_M:
+        return delivery_slot_xy or (DEFAULT_DELIVER_SLOT_X_M, DEFAULT_DELIVER_SLOT_Y_M)
+
+    return pre_zone_xy
 
 
 def default_pre_zone_xy(robot_name: str) -> Point2D:
@@ -133,9 +152,15 @@ def compute_approach_pose(
     goal_xy: Point2D,
     *,
     standoff_m: float | None = None,
+    red_cubes_xy: tuple[Point2D, ...] = (),
+    peer_pose: Pose2D | None = None,
     config: ArenaMapConfig | None = None,
 ) -> Pose2D | None:
-    """Computes approach pose A behind cube_xy aligned toward goal_xy, or None if unsafe."""
+    """Computes a safe approach pose behind cube_xy toward goal_xy, or None if blocked.
+
+    Tries the direct line first and fans out in angle offsets when a border, red cube,
+    or peer robot blocks the straight approach.
+    """
     cfg = config or ArenaMapConfig()
     offset_m = cfg.approach_standoff_m if standoff_m is None else standoff_m
     dx_m = goal_xy[0] - cube_xy[0]
@@ -144,18 +169,62 @@ def compute_approach_pose(
     if dist_m <= POINT_EPSILON_M:
         return None
 
-    ux = dx_m / dist_m
-    uy = dy_m / dist_m
-    ax_m = cube_xy[0] - offset_m * ux
-    ay_m = cube_xy[1] - offset_m * uy
-    if not is_point_in_safe_arena((ax_m, ay_m), config=cfg):
-        return None
+    base_angle_rad = math.atan2(dy_m, dx_m)
+    for angle_offset_rad in APPROACH_ANGLE_OFFSETS_RAD:
+        candidate = _candidate_approach_pose(
+            cube_xy,
+            base_angle_rad=base_angle_rad,
+            angle_offset_rad=angle_offset_rad,
+            standoff_m=offset_m,
+        )
+        if _is_approach_clear(
+            candidate,
+            red_cubes_xy=red_cubes_xy,
+            peer_pose=peer_pose,
+            config=cfg,
+        ):
+            return candidate
 
+    return None
+
+
+def _candidate_approach_pose(
+    cube_xy: Point2D,
+    *,
+    base_angle_rad: float,
+    angle_offset_rad: float,
+    standoff_m: float,
+) -> Pose2D:
+    angle_rad = wrap_angle(base_angle_rad + angle_offset_rad)
     return Pose2D(
-        x_m=ax_m,
-        y_m=ay_m,
-        theta_rad=math.atan2(dy_m, dx_m),
+        x_m=cube_xy[0] - standoff_m * math.cos(angle_rad),
+        y_m=cube_xy[1] - standoff_m * math.sin(angle_rad),
+        theta_rad=angle_rad,
     )
+
+
+def _is_approach_clear(
+    pose: Pose2D,
+    *,
+    red_cubes_xy: tuple[Point2D, ...],
+    peer_pose: Pose2D | None,
+    config: ArenaMapConfig,
+) -> bool:
+    if not is_point_in_safe_arena((pose.x_m, pose.y_m), config=config):
+        return False
+
+    is_clear_of_red = all(
+        math.hypot(pose.x_m - rx, pose.y_m - ry) >= config.red_clearance_m
+        for rx, ry in red_cubes_xy
+    )
+    if not is_clear_of_red:
+        return False
+
+    if peer_pose is None:
+        return True
+
+    peer_dist_m = math.hypot(pose.x_m - peer_pose.x_m, pose.y_m - peer_pose.y_m)
+    return peer_dist_m >= config.approach_peer_clearance_m
 
 
 def build_transit_obstacles(
@@ -284,6 +353,7 @@ def classify_cube_for_map(
     pre_zone_xy: Point2D,
     red_cubes_xy: tuple[Point2D, ...],
     peer_target_id: int = 0,
+    peer_pose: Pose2D | None = None,
     config: ArenaMapConfig | None = None,
 ) -> CubeTag:
     """Classifies a cube's role and reachability for the :8081 live arena map."""
@@ -303,7 +373,28 @@ def classify_cube_for_map(
     )
     if is_guarded:
         return CubeTag.GUARDED_BY_RED
-    if compute_approach_pose(cube_xy, pre_zone_xy, config=cfg) is None:
+
+    push_goal_xy = resolve_push_goal_xy(cube_xy, pre_zone_xy=pre_zone_xy)
+    if compute_approach_pose(cube_xy, push_goal_xy, config=cfg) is None:
         return CubeTag.NEAR_BORDER
+    if compute_approach_pose(
+        cube_xy,
+        push_goal_xy,
+        red_cubes_xy=red_cubes_xy,
+        config=cfg,
+    ) is None:
+        return CubeTag.GUARDED_BY_RED
+    if (
+        peer_pose is not None
+        and compute_approach_pose(
+            cube_xy,
+            push_goal_xy,
+            red_cubes_xy=red_cubes_xy,
+            peer_pose=peer_pose,
+            config=cfg,
+        )
+        is None
+    ):
+        return CubeTag.BLOCKED_BY_PEER
 
     return CubeTag.REACHABLE

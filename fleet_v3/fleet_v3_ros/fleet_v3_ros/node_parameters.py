@@ -154,6 +154,8 @@ def _declare_hardware_parameters(node: Node) -> None:
     node.declare_parameter("line_confirm_reads", DEFAULT_LINE_CONFIRM_READS)
     node.declare_parameter("line_adc_channel", DEFAULT_LINE_ADC_CHANNEL)
     node.declare_parameter("line_black_mv", DEFAULT_LINE_BLACK_MV)
+    node.declare_parameter("front_camera_enabled", True)
+    node.declare_parameter("front_camera_device", 0)
 
 
 def _build_line_sensor(node: Node, driver: MotorDriverType) -> LineSensorBackend:

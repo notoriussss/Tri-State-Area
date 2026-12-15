@@ -189,3 +189,26 @@ def test_should_still_stop_for_red_cube_when_radar_reports_only_a_pushable_cube(
     assert decision.level == ObstacleLevel.STOP
     assert decision.nearest_kind == ObstacleKind.RED_CUBE.value
     assert decision.cmd == ZERO_VELOCITY_CMD
+
+
+def test_should_ignore_zone_radar_obstacle_during_granted_deliver() -> None:
+    guard = ObstacleGuard(ObstacleGuardConfig(stop_radius_m=0.12))
+    radar = RobotObstacles(
+        name="phineas",
+        sectors_m=(0.05,) * 8,
+        level=ObstacleLevel.STOP,
+        nearest_kind=ObstacleKind.ZONE.value,
+        nearest_dist_m=0.05,
+        nearest_bearing_rad=0.0,
+    )
+
+    decision = guard.filter(
+        VelocityCmd(0.12, 0.0, 0.0),
+        now_s=5.0,
+        own_pose=Pose2D(1.05, 0.355, 0.0),
+        radar=radar,
+        ignore_zone=True,
+    )
+
+    assert decision.level == ObstacleLevel.CLEAR
+    assert decision.cmd == VelocityCmd(0.12, 0.0, 0.0)

@@ -8,11 +8,14 @@ from overhead_core.constants import (
     CUBE_CARRIED_GRACE_S,
     CUBE_CARRIED_MIN_CONFIDENCE,
     CUBE_CARRIED_ZONE_X_M,
+    CUBE_DELIVERED_GRACE_S,
     CUBE_MAX_ASSOC_DISTANCE_M,
     CUBE_MAX_SPEED_MPS,
     CUBE_OCCLUDED_GRACE_S,
     CUBE_OCCLUDED_MIN_CONFIDENCE,
     CUBE_OCCLUSION_RADIUS_M,
+    CUBE_PENDING_GRACE_S,
+    DEFAULT_CUBE_CONFIRM_FRAMES,
     DEFAULT_GRACE_S,
     DEFAULT_MAX_JUMP_M,
 )
@@ -40,6 +43,18 @@ class _Track:
     was_carried: bool = False
 
 
+@dataclass
+class _PendingTrack:
+    """Unconfirmed detection candidate awaiting consecutive-frame confirmation."""
+
+    color: str
+    x: float
+    y: float
+    confidence: float
+    last_seen_s: float
+    hits: int
+
+
 class CubeTracker:
     """Tracks detected cubes across frames using greedy nearest-neighbor association."""
 
@@ -53,6 +68,7 @@ class CubeTracker:
         occlusion_radius_m: float = CUBE_OCCLUSION_RADIUS_M,
         occluded_grace_s: float = CUBE_OCCLUDED_GRACE_S,
         occluded_min_confidence: float = CUBE_OCCLUDED_MIN_CONFIDENCE,
+        min_confirm_frames: int = DEFAULT_CUBE_CONFIRM_FRAMES,
     ) -> None:
         """Initializes the cube tracker.
 
@@ -64,6 +80,7 @@ class CubeTracker:
             occlusion_radius_m: Distance in meters from an occluder to treat a track as occluded.
             occluded_grace_s: Duration in seconds to retain an occluded track.
             occluded_min_confidence: Minimum published confidence while a track is occluded.
+            min_confirm_frames: Detections required before promoting a new track ID.
         """
         self._max_jump_m = max_jump_m
         self._grace_s = grace_s
@@ -72,8 +89,13 @@ class CubeTracker:
         self._occlusion_radius_m = occlusion_radius_m
         self._occluded_grace_s = occluded_grace_s
         self._occluded_min_confidence = occluded_min_confidence
+        self._min_confirm_frames = max(
+            1,
+            min_confirm_frames,
+        )
         self._next_id = 1
         self._tracks: dict[int, _Track] = {}
+        self._pending: list[_PendingTrack] = []
         self._prev_robots: dict[str, RobotPose] = {}
 
     def _allowed_assoc_distance_m(
@@ -176,20 +198,83 @@ class CubeTracker:
         *,
         now_s: float,
     ) -> None:
-        """Creates new tracks for unmatched detections."""
-        for d_idx, det in enumerate(detections):
-            if d_idx not in matched_indices:
-                new_track = _Track(
-                    track_id=self._next_id,
-                    color=str(det[0]),
-                    x=float(det[1]),
-                    y=float(det[2]),
-                    confidence=float(det[3]),
-                    initial_conf=float(det[3]),
+        """Creates new confirmed tracks or updates pending candidates for debounce."""
+        unmatched = [det for idx, det in enumerate(detections) if idx not in matched_indices]
+        if self._min_confirm_frames <= 1:
+            for det in unmatched:
+                self._promote_detection(det, now_s=now_s)
+            return
+
+        for det in unmatched:
+            self._record_pending_detection(det, now_s=now_s)
+
+    def _promote_detection(
+        self,
+        det: tuple[str, float, float, float],
+        *,
+        now_s: float,
+    ) -> None:
+        new_track = _Track(
+            track_id=self._next_id,
+            color=str(det[0]),
+            x=float(det[1]),
+            y=float(det[2]),
+            confidence=float(det[3]),
+            initial_conf=float(det[3]),
+            last_seen_s=now_s,
+        )
+        self._tracks[self._next_id] = new_track
+        self._next_id += 1
+
+    def _record_pending_detection(
+        self,
+        det: tuple[str, float, float, float],
+        *,
+        now_s: float,
+    ) -> None:
+        color = str(det[0])
+        det_x = float(det[1])
+        det_y = float(det[2])
+        det_conf = float(det[3])
+        best_idx = -1
+        best_dist = self._max_jump_m
+        for idx, pending in enumerate(self._pending):
+            if pending.color != color:
+                continue
+            dist_m = math.hypot(pending.x - det_x, pending.y - det_y)
+            if dist_m <= best_dist:
+                best_dist = dist_m
+                best_idx = idx
+
+        if best_idx < 0:
+            self._pending.append(
+                _PendingTrack(
+                    color=color,
+                    x=det_x,
+                    y=det_y,
+                    confidence=det_conf,
                     last_seen_s=now_s,
+                    hits=1,
                 )
-                self._tracks[self._next_id] = new_track
-                self._next_id += 1
+            )
+            return
+
+        pending = self._pending[best_idx]
+        pending.x = det_x
+        pending.y = det_y
+        pending.confidence = det_conf
+        pending.last_seen_s = now_s
+        pending.hits += 1
+        if pending.hits >= self._min_confirm_frames:
+            self._pending.pop(best_idx)
+            self._promote_detection(det, now_s=now_s)
+
+    def _expire_pending(self, now_s: float) -> None:
+        self._pending = [
+            pending
+            for pending in self._pending
+            if (now_s - pending.last_seen_s) <= CUBE_PENDING_GRACE_S
+        ]
 
     def _update_carried_tracks(
         self,
@@ -241,6 +326,9 @@ class CubeTracker:
                 CUBE_CARRIED_GRACE_S if track.x >= CUBE_CARRIED_ZONE_X_M else self._occluded_grace_s
             )
             return grace_s, CUBE_CARRIED_MIN_CONFIDENCE
+
+        if track.x >= CUBE_CARRIED_ZONE_X_M:
+            return CUBE_DELIVERED_GRACE_S, CUBE_OCCLUDED_MIN_CONFIDENCE
 
         if self._is_near_occluder(track, occluders):
             return self._occluded_grace_s, self._occluded_min_confidence
@@ -328,6 +416,7 @@ class CubeTracker:
                 now_s=now_s,
             )
 
+        self._expire_pending(now_s)
         self._update_carried_tracks(
             now_s,
             robots,
