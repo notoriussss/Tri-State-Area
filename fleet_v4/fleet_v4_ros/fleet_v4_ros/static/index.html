@@ -205,8 +205,9 @@ function notchStrokeForZone(z) {
 }
 
 function drawArena(s) {
-  const a = s.arena || {width_m:1.165, height_m:0.7, zone_max_x_m:1.28,
-                        zone_min_y_m:0.27, zone_max_y_m:0.44, safe_margin_m:0.15, red_radius_m:0.12};
+  const a = s.arena || {width_m:1.165, height_m:0.7, zone_green_line_x_m:1.195,
+                        zone_max_x_m:1.28, zone_min_y_m:0.27, zone_max_y_m:0.44,
+                        safe_margin_m:0.15, red_radius_m:0.12};
   const pad = 18;
   const scale = Math.min((canvas.width - pad * 2) / a.zone_max_x_m,
                          (canvas.height - pad * 2) / a.height_m);
@@ -242,11 +243,12 @@ function drawArena(s) {
   ctx.lineWidth = 2;
   ctx.strokeRect(toX(a.width_m), toY(a.zone_max_y_m), nw, nh);
 
+  const gx = a.zone_green_line_x_m || a.width_m;
   ctx.strokeStyle = '#22c55e';
   ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.moveTo(toX(a.width_m), toY(a.zone_min_y_m));
-  ctx.lineTo(toX(a.width_m), toY(a.zone_max_y_m));
+  ctx.moveTo(toX(gx), toY(a.zone_min_y_m));
+  ctx.lineTo(toX(gx), toY(a.zone_max_y_m));
   ctx.stroke();
 
   if (s.pre_zone_xy) {
@@ -349,10 +351,10 @@ function drawArena(s) {
       toX(p.x + fwdM * c - leftM * sn),
       toY(p.y + fwdM * sn + leftM * c),
     ];
-    const [p1x, p1y] = toPt(0.135, 0.065);
-    const [p2x, p2y] = toPt(0.085, 0.065);
-    const [p3x, p3y] = toPt(0.085, -0.065);
-    const [p4x, p4y] = toPt(0.135, -0.065);
+    const [p1x, p1y] = toPt(0.120, 0.065);
+    const [p2x, p2y] = toPt(0.075, 0.065);
+    const [p3x, p3y] = toPt(0.075, -0.065);
+    const [p4x, p4y] = toPt(0.120, -0.065);
     ctx.beginPath();
     ctx.moveTo(p1x, p1y);
     ctx.lineTo(p2x, p2y);

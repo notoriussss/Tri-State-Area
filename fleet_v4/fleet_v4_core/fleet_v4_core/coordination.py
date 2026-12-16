@@ -16,6 +16,7 @@ from fleet_v4_core.arena_map import (
     ArenaMapConfig,
     is_point_in_safe_arena,
 )
+from fleet_v4_core.border_guard import limit_reverse_near_border
 from fleet_v4_core.constants import (
     DEFAULT_DEADLOCK_REVERSE_DISTANCE_M,
     DEFAULT_DEADLOCK_REVERSE_SPEED_MPS,
@@ -23,8 +24,14 @@ from fleet_v4_core.constants import (
     DEFAULT_DELIVER_SLOT_Y_M,
     DEFAULT_SIDESTEP_DISTANCE_M,
     DEFAULT_SIDESTEP_SPEED_MPS,
+    DEFAULT_STAR_TURN_RADPS,
+    FOOTPRINT_BORDER_SLOW_M,
+    FOOTPRINT_UNSTICK_SPEED_MPS,
     PEER_COLLISION_ALERT_M,
+    PEER_GUARD_STOP_RADIUS_M,
     PEER_PLAN_TIMEOUT_S,
+    POINT_EPSILON_M,
+    SEGMENT_SAMPLE_STEP_M,
     TRAFFIC_CROSSING_MAX_BEARING_RAD,
     TRAFFIC_HEAD_ON_CONE_RAD,
     TRAFFIC_HEAD_ON_HEADING_TOL_RAD,
@@ -33,15 +40,22 @@ from fleet_v4_core.constants import (
     ZONE_CLEAR_STEP_M,
     ZONE_EXCLUSION_RADIUS_M,
     ZONE_GREEN_LINE_X_M,
+    ZONE_NO_ROTATE_Y_PAD_M,
     ZONE_NOTCH_CLEAR_X_M,
     PlannerState,
     RobotName,
     TrafficAction,
     TrafficSituation,
 )
+from fleet_v4_core.footprint_guard import (
+    guard_arena_footprint,
+    is_scoop_in_protected_zone,
+    min_border_gap_m,
+)
 from fleet_v4_core.math_utils import wrap_angle
-from fleet_v4_core.motion import pure_strafe, pure_straight
+from fleet_v4_core.motion import pure_strafe, pure_straight, pure_turn
 from fleet_v4_core.types import (
+    ZERO_VELOCITY_CMD,
     PlanSnapshot,
     Point2D,
     Pose2D,
@@ -52,6 +66,8 @@ STATE_PRIORITY: dict[PlannerState, int] = {
     PlannerState.LEAVE: 3,
     PlannerState.DELIVER: 3,
     PlannerState.PUSH: 2,
+    PlannerState.STRAFE_ALIGN: 2,
+    PlannerState.PIVOT_ALIGN: 2,
     PlannerState.REQUEST_ZONE: 2,
 }
 URGENT_DISTANCE_RATIO: float = 0.80
@@ -174,12 +190,21 @@ class PeerCoordinator:
                 prefer_sidestep=True,
             )
 
+        is_peer_parked = (
+            own_state != PlannerState.IDLE
+            and peer_plan is not None
+            and (now_s - peer_plan.received_at_s) <= self._cfg.peer_plan_timeout_s
+            and peer_plan.state == PlannerState.IDLE
+            and not peer_plan.path
+            and dist_m >= HARD_PEER_STOP_M
+        )
         return self._evaluate_equal_priority(
             own_pose,
             peer_pose,
             dist_m=dist_m,
             now_s=now_s,
             red_cubes_xy=red_cubes_xy,
+            is_peer_parked=is_peer_parked,
         )
 
     def _should_exclude_zone(
@@ -224,7 +249,12 @@ class PeerCoordinator:
         red_cubes_xy: tuple[Point2D, ...],
     ) -> CoordinationDecision:
         dist_m = _peer_dist(own_pose, peer_pose)
-        is_carrying = own_state in (PlannerState.PUSH, PlannerState.REQUEST_ZONE)
+        is_carrying = own_state in (
+            PlannerState.PUSH,
+            PlannerState.STRAFE_ALIGN,
+            PlannerState.PIVOT_ALIGN,
+            PlannerState.REQUEST_ZONE,
+        )
         is_peer_close = peer_pose is not None and dist_m < self._cfg.alert_distance_m
         is_blocking_notch = own_pose.x_m > ZONE_NOTCH_CLEAR_X_M
         should_clear = not is_carrying and (is_peer_close or is_blocking_notch)
@@ -263,6 +293,7 @@ class PeerCoordinator:
         dist_m: float,
         now_s: float,
         red_cubes_xy: tuple[Point2D, ...],
+        is_peer_parked: bool = False,
     ) -> CoordinationDecision:
         bearing_rad = wrap_angle(
             math.atan2(peer_pose.y_m - own_pose.y_m, peer_pose.x_m - own_pose.x_m)
@@ -303,16 +334,29 @@ class PeerCoordinator:
             )
 
         if bearing_rad < 0.0:
-            # Peer on starboard (right): we see its red navigation light -> yield.
-            return self._yield_or_evade(
-                own_pose,
-                TrafficSituation.SEE_RED,
-                dist_m,
-                peer_pose=peer_pose,
-                now_s=now_s,
-                red_cubes_xy=red_cubes_xy,
-                prefer_sidestep=False,
+            peer_bearing_rad = wrap_angle(
+                math.atan2(own_pose.y_m - peer_pose.y_m, own_pose.x_m - peer_pose.x_m)
+                - peer_pose.theta_rad
             )
+            is_symmetric_red = (
+                peer_bearing_rad < 0.0
+                and abs(peer_bearing_rad) <= self._cfg.crossing_max_bearing_rad
+                and dist_m >= HARD_PEER_STOP_M
+            )
+            should_tie_hold = is_peer_parked or (
+                is_symmetric_red and self._cfg.robot_name == RobotName.PHINEAS.value
+            )
+            if not should_tie_hold:
+                # Peer on starboard (right): we see its red navigation light -> yield.
+                return self._yield_or_evade(
+                    own_pose,
+                    TrafficSituation.SEE_RED,
+                    dist_m,
+                    peer_pose=peer_pose,
+                    now_s=now_s,
+                    red_cubes_xy=red_cubes_xy,
+                    prefer_sidestep=False,
+                )
 
         # Hard close-range bubble: never drive forward into a peer closer than 0.24 m.
         if dist_m < HARD_PEER_STOP_M and abs(bearing_rad) < math.pi / 2.0:
@@ -463,6 +507,7 @@ def _pick_deadlock_escape(
     cfg: CoordinationConfig,
 ) -> VelocityCmd | None:
     """Picks straight reverse if clear, else the safest cardinal step away from peer."""
+    reverse_cmd = pure_straight(-cfg.deadlock_reverse_speed_mps)
     if _is_body_step_safe(
         own_pose,
         (-cfg.deadlock_reverse_distance_m, 0.0),
@@ -470,26 +515,28 @@ def _pick_deadlock_escape(
         arena=cfg.arena,
         peer_pose=peer_pose,
     ):
-        return pure_straight(-cfg.deadlock_reverse_speed_mps)
+        safe_reverse = _guard_clear_cmd(reverse_cmd, own_pose, arena=cfg.arena)
+        if safe_reverse is not None:
+            return safe_reverse
 
-    step = ZONE_CLEAR_STEP_M
-    speed = cfg.deadlock_reverse_speed_mps
-    candidates = (
-        ((-step, 0.0), pure_straight(-speed)),
-        ((0.0, -step), pure_strafe(-1.0, speed)),
-        ((0.0, step), pure_strafe(1.0, speed)),
-        ((step, 0.0), pure_straight(speed)),
-    )
     best_cmd: VelocityCmd | None = None
     best_dist = -1.0
-    for delta_xy, cmd in candidates:
-        if not _is_body_step_safe(
+    for delta_xy, cmd in _escape_step_candidates(
+        own_pose,
+        step_m=ZONE_CLEAR_STEP_M,
+        speed_mps=cfg.deadlock_reverse_speed_mps,
+    ):
+        safe_cmd = _guard_clear_cmd(cmd, own_pose, arena=cfg.arena)
+        if safe_cmd is None:
+            continue
+        is_safe = _is_body_step_safe(
             own_pose,
             delta_xy,
             red_cubes_xy=red_cubes_xy,
             arena=cfg.arena,
             peer_pose=peer_pose,
-        ):
+        )
+        if not is_safe:
             continue
         end_x, end_y = _project_body_step(own_pose, delta_xy)
         peer_d = (
@@ -499,12 +546,197 @@ def _pick_deadlock_escape(
         )
         if peer_d > best_dist:
             best_dist = peer_d
-            best_cmd = cmd
+            best_cmd = safe_cmd
     return best_cmd
+
+
+def _escape_step_candidates(
+    own_pose: Pose2D,
+    *,
+    step_m: float,
+    speed_mps: float,
+) -> tuple[tuple[Point2D, VelocityCmd], ...]:
+    """Returns body-frame then world-frame cardinal escape steps and matching commands."""
+    body_candidates: list[tuple[Point2D, VelocityCmd]] = [
+        ((-step_m, 0.0), pure_straight(-speed_mps)),
+        ((0.0, -step_m), pure_strafe(-1.0, speed_mps)),
+        ((0.0, step_m), pure_strafe(1.0, speed_mps)),
+        ((step_m, 0.0), pure_straight(speed_mps)),
+    ]
+    cos_t = math.cos(own_pose.theta_rad)
+    sin_t = math.sin(own_pose.theta_rad)
+    for wx_m, wy_m in (
+        (step_m, 0.0),
+        (-step_m, 0.0),
+        (0.0, step_m),
+        (0.0, -step_m),
+    ):
+        bx_m = wx_m * cos_t + wy_m * sin_t
+        by_m = -wx_m * sin_t + wy_m * cos_t
+        vx_mps = (bx_m / step_m) * speed_mps
+        vy_mps = (by_m / step_m) * speed_mps
+        body_candidates.append(((bx_m, by_m), VelocityCmd(vx_mps, vy_mps, 0.0)))
+    return tuple(body_candidates)
 
 
 def _notch_dist(xy: Point2D) -> float:
     return math.hypot(ZONE_GREEN_LINE_X_M - xy[0], DEFAULT_DELIVER_SLOT_Y_M - xy[1])
+
+
+def _pick_corner_unpin_turn(
+    own_pose: Pose2D,
+    peer_pose: Pose2D | None,
+    *,
+    arena: ArenaMapConfig,
+) -> VelocityCmd | None:
+    """Turns away from a peer when outside the zone corridor and pinned by a border."""
+    if is_scoop_in_protected_zone(own_pose, config=arena):
+        return None
+    curr_gap_m = min_border_gap_m(own_pose, config=arena)
+    if curr_gap_m >= FOOTPRINT_BORDER_SLOW_M:
+        return None
+    prefer_dir = 1.0
+    if peer_pose is not None:
+        bearing_rad = wrap_angle(
+            math.atan2(peer_pose.y_m - own_pose.y_m, peer_pose.x_m - own_pose.x_m)
+            - own_pose.theta_rad
+        )
+        if bearing_rad > 0.0:
+            prefer_dir = -1.0
+    for sign in (prefer_dir, -prefer_dir):
+        turn_cmd = pure_turn(sign, DEFAULT_STAR_TURN_RADPS)
+        guarded_turn = guard_arena_footprint(turn_cmd, own_pose, config=arena)
+        if abs(guarded_turn.wz_radps) > POINT_EPSILON_M:
+            return guarded_turn
+    return None
+
+
+def _guard_clear_cmd(
+    cmd: VelocityCmd,
+    own_pose: Pose2D,
+    *,
+    arena: ArenaMapConfig,
+) -> VelocityCmd | None:
+    """Returns a border- and footprint-safe command, stepping down to unstick creep."""
+    limited = limit_reverse_near_border(cmd, own_pose, config=arena)
+    guarded = guard_arena_footprint(limited, own_pose, config=arena)
+    if guarded != ZERO_VELOCITY_CMD:
+        return guarded
+
+    speed_mps = math.hypot(cmd.vx_mps, cmd.vy_mps)
+    if speed_mps <= POINT_EPSILON_M:
+        return None
+
+    unit_vx = cmd.vx_mps / speed_mps
+    unit_vy = cmd.vy_mps / speed_mps
+    for creep_speed_mps in (
+        FOOTPRINT_UNSTICK_SPEED_MPS,
+        FOOTPRINT_UNSTICK_SPEED_MPS / 2.0,
+    ):
+        if creep_speed_mps >= speed_mps:
+            continue
+        creep_cmd = VelocityCmd(
+            unit_vx * creep_speed_mps,
+            unit_vy * creep_speed_mps,
+            0.0,
+        )
+        limited_creep = limit_reverse_near_border(creep_cmd, own_pose, config=arena)
+        guarded_creep = guard_arena_footprint(limited_creep, own_pose, config=arena)
+        if guarded_creep != ZERO_VELOCITY_CMD:
+            return guarded_creep
+    return None
+
+
+def _is_zone_clear_candidate_valid(
+    own_pose: Pose2D,
+    peer_pose: Pose2D | None,
+    *,
+    delta_xy: Point2D,
+    is_own_outside_corridor: bool,
+    start_peer_m: float,
+    red_cubes_xy: tuple[Point2D, ...],
+    arena: ArenaMapConfig,
+) -> tuple[Point2D, float] | None:
+    """Validates a candidate step against borders, hazards, and peer worsening."""
+    is_safe = _is_body_step_safe(
+        own_pose,
+        delta_xy,
+        red_cubes_xy=red_cubes_xy,
+        arena=arena,
+        peer_pose=peer_pose,
+    )
+    if not is_safe:
+        return None
+
+    end_xy = _project_body_step(own_pose, delta_xy)
+    peer_m = 0.0 if peer_pose is None else math.hypot(
+        peer_pose.x_m - end_xy[0],
+        peer_pose.y_m - end_xy[1],
+    )
+    is_worsening_peer_stop = (
+        is_own_outside_corridor
+        and peer_pose is not None
+        and peer_m < PEER_GUARD_STOP_RADIUS_M
+        and start_peer_m - peer_m > ZONE_CLEAR_STEP_M / 2.0
+    )
+    if is_worsening_peer_stop:
+        return None
+    return end_xy, peer_m
+
+
+def _score_zone_clear_candidates(
+    own_pose: Pose2D,
+    peer_pose: Pose2D | None,
+    *,
+    is_own_outside_corridor: bool,
+    min_entry_y_m: float,
+    max_entry_y_m: float,
+    red_cubes_xy: tuple[Point2D, ...],
+    cfg: CoordinationConfig,
+) -> tuple[VelocityCmd | None, VelocityCmd | None]:
+    """Evaluates cardinal steps, separating notch-clearing moves from peer-only fallbacks."""
+    start_notch_m = _notch_dist((own_pose.x_m, own_pose.y_m))
+    start_peer_m = 0.0 if peer_pose is None else math.hypot(
+        peer_pose.x_m - own_pose.x_m,
+        peer_pose.y_m - own_pose.y_m,
+    )
+    best_cmd: VelocityCmd | None = None
+    best_score = -math.inf
+    fallback_cmd: VelocityCmd | None = None
+    fallback_score = -math.inf
+
+    for delta_xy, cmd in _escape_step_candidates(
+        own_pose,
+        step_m=ZONE_CLEAR_STEP_M,
+        speed_mps=cfg.sidestep_speed_mps,
+    ):
+        safe_cmd = _guard_clear_cmd(cmd, own_pose, arena=cfg.arena)
+        if safe_cmd is None:
+            continue
+        validated = _is_zone_clear_candidate_valid(
+            own_pose,
+            peer_pose,
+            delta_xy=delta_xy,
+            is_own_outside_corridor=is_own_outside_corridor,
+            start_peer_m=start_peer_m,
+            red_cubes_xy=red_cubes_xy,
+            arena=cfg.arena,
+        )
+        if validated is None:
+            continue
+        end_xy, peer_m = validated
+        score = _notch_dist(end_xy) + peer_m
+        if _notch_dist(end_xy) >= start_notch_m:
+            if score > best_score:
+                best_score = score
+                best_cmd = safe_cmd
+            continue
+        is_outside_corridor = end_xy[1] < min_entry_y_m or end_xy[1] > max_entry_y_m
+        if is_outside_corridor and peer_m > start_peer_m and peer_m > fallback_score:
+            fallback_score = peer_m
+            fallback_cmd = safe_cmd
+
+    return best_cmd, fallback_cmd
 
 
 def _pick_zone_clear_step(
@@ -514,44 +746,26 @@ def _pick_zone_clear_step(
     red_cubes_xy: tuple[Point2D, ...],
     cfg: CoordinationConfig,
 ) -> VelocityCmd | None:
-    """Picks the safe single-axis step that best clears the notch and the peer.
-
-    Only sidestep and reverse used to be tried, so an empty robot boxed in by a red cube
-    and the peer waited in the delivering robot's path. Any of the four body steps may be
-    used now, as long as it does not bring the robot closer to the notch.
-    """
-    step = ZONE_CLEAR_STEP_M
-    speed = cfg.sidestep_speed_mps
-    candidates = (
-        ((-step, 0.0), pure_straight(-speed)),
-        ((0.0, -step), pure_strafe(-1.0, speed)),
-        ((0.0, step), pure_strafe(1.0, speed)),
-        ((step, 0.0), pure_straight(speed)),
+    """Picks the safe body or world step that best clears the notch and the peer."""
+    min_entry_y_m = cfg.arena.zone_entry_min_y_m - ZONE_NO_ROTATE_Y_PAD_M
+    max_entry_y_m = cfg.arena.zone_entry_max_y_m + ZONE_NO_ROTATE_Y_PAD_M
+    is_own_outside_corridor = own_pose.y_m < min_entry_y_m or own_pose.y_m > max_entry_y_m
+    best_cmd, fallback_cmd = _score_zone_clear_candidates(
+        own_pose,
+        peer_pose,
+        is_own_outside_corridor=is_own_outside_corridor,
+        min_entry_y_m=min_entry_y_m,
+        max_entry_y_m=max_entry_y_m,
+        red_cubes_xy=red_cubes_xy,
+        cfg=cfg,
     )
-    start_notch_m = _notch_dist((own_pose.x_m, own_pose.y_m))
-    best_cmd: VelocityCmd | None = None
-    best_score = -math.inf
-    for delta_xy, cmd in candidates:
-        end_xy = _project_body_step(own_pose, delta_xy)
-        is_moving_away = _notch_dist(end_xy) >= start_notch_m
-        is_safe = is_moving_away and _is_body_step_safe(
-            own_pose,
-            delta_xy,
-            red_cubes_xy=red_cubes_xy,
-            arena=cfg.arena,
-            peer_pose=peer_pose,
-        )
-        if not is_safe:
-            continue
-        peer_m = 0.0 if peer_pose is None else math.hypot(
-            peer_pose.x_m - end_xy[0],
-            peer_pose.y_m - end_xy[1],
-        )
-        score = _notch_dist(end_xy) + peer_m
-        if score > best_score:
-            best_score = score
-            best_cmd = cmd
-    return best_cmd
+    if best_cmd is not None:
+        return best_cmd
+    if fallback_cmd is not None:
+        return fallback_cmd
+    if is_own_outside_corridor:
+        return _pick_corner_unpin_turn(own_pose, peer_pose, arena=cfg.arena)
+    return None
 
 
 def _project_body_step(own_pose: Pose2D, body_delta_xy: Point2D) -> Point2D:
@@ -571,12 +785,22 @@ def _is_body_step_safe(
     arena: ArenaMapConfig,
     peer_pose: Pose2D | None = None,
 ) -> bool:
-    """Validates a projected body-frame step against borders, red cubes, and peer."""
+    """Validates a projected body-frame segment against borders, red cubes, and peer."""
     cos_t = math.cos(own_pose.theta_rad)
     sin_t = math.sin(own_pose.theta_rad)
     end_x = own_pose.x_m + body_delta_xy[0] * cos_t - body_delta_xy[1] * sin_t
     end_y = own_pose.y_m + body_delta_xy[0] * sin_t + body_delta_xy[1] * cos_t
     if not is_point_in_safe_arena((end_x, end_y), config=arena):
+        return False
+
+    min_entry_y_m = arena.zone_entry_min_y_m - ZONE_NO_ROTATE_Y_PAD_M
+    max_entry_y_m = arena.zone_entry_max_y_m + ZONE_NO_ROTATE_Y_PAD_M
+    is_entering_corridor = (
+        end_x >= ZONE_NOTCH_CLEAR_X_M
+        and end_x > own_pose.x_m
+        and min_entry_y_m <= end_y <= max_entry_y_m
+    )
+    if is_entering_corridor:
         return False
 
     if peer_pose is not None:
@@ -585,10 +809,16 @@ def _is_body_step_safe(
         if end_peer_m < HARD_PEER_STOP_M and end_peer_m < cur_peer_m:
             return False
 
-    return all(
-        math.hypot(end_x - rx, end_y - ry) >= arena.red_clearance_m
-        for rx, ry in red_cubes_xy
-    )
+    step_len_m = math.hypot(end_x - own_pose.x_m, end_y - own_pose.y_m)
+    samples = max(1, math.ceil(step_len_m / SEGMENT_SAMPLE_STEP_M))
+    for sample_idx in range(1, samples + 1):
+        frac = sample_idx / samples
+        sx_m = own_pose.x_m + (end_x - own_pose.x_m) * frac
+        sy_m = own_pose.y_m + (end_y - own_pose.y_m) * frac
+        for rx, ry in red_cubes_xy:
+            if math.hypot(sx_m - rx, sy_m - ry) < arena.red_clearance_m:
+                return False
+    return True
 
 
 def _fresh_peer_state(

@@ -53,3 +53,17 @@ def test_should_return_fresh_poses_cubes_and_obstacles_using_local_clock() -> No
     assert radar is not None and radar.level == ObstacleLevel.SLOW
     assert wm.has_virtual_event("near:red:2", 10.2) is True
     assert stale_own is None
+
+
+def test_should_distinguish_individual_pose_loss_from_stale_world() -> None:
+    wm = WorldModel(WorldModelConfig(robot_name="ferb", peer_name="phineas"))
+    wm.update_world(
+        WorldSnapshot(
+            received_at_s=10.0,
+            cubes=(),
+            robots=(RobotObservation("phineas", 0.65, 0.40, 0.0, 0.90),),
+        )
+    )
+
+    assert wm.is_own_pose_missing_while_world_fresh(10.1) is True
+    assert wm.is_own_pose_missing_while_world_fresh(11.0) is False

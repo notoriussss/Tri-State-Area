@@ -14,16 +14,19 @@ from fleet_v4_core.constants import (
     PEER_PLAN_TIMEOUT_S,
     RED_STOP_RADIUS_M,
     SAFE_TRANSIT_MARGIN_M,
+    ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
     CubeColor,
     PlannerState,
+    PoseRecoveryPhase,
 )
 from fleet_v4_core.coordination import CoordinationDecision
 from fleet_v4_core.obstacle_guard import GuardDecision
 from fleet_v4_core.path_planner import (
     PathPlannerConfig,
+    plan_cube_push_waypoints,
     plan_preview_to_best_cube,
 )
 from fleet_v4_core.types import (
@@ -64,6 +67,10 @@ class WebPayloadInputs:
     delivered_count: int = 0
     front_camera_active: bool = False
     front_camera_text: str = "unavailable"
+    pose_recovery_phase: str = PoseRecoveryPhase.NONE.value
+    pose_recovery_attempts: int = 0
+    pose_recovery_anchor_xy: Point2D | None = None
+    last_target_release_reason: str = ""
 
 
 def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
@@ -102,10 +109,19 @@ def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
         "zone_status_text": inputs.zone_status_text,
         "pose_lost": inputs.pose_lost,
         "pose_lost_s": round(inputs.pose_lost_s, 1),
+        "pose_recovery_active": inputs.pose_recovery_phase != PoseRecoveryPhase.NONE.value,
+        "pose_recovery_phase": inputs.pose_recovery_phase,
+        "pose_recovery_attempts": inputs.pose_recovery_attempts,
+        "safe_anchor_xy": (
+            _point_list(inputs.pose_recovery_anchor_xy)
+            if inputs.pose_recovery_anchor_xy is not None
+            else None
+        ),
         "pose_text": _format_pose(inputs.own_pose),
         "angle_text": _format_angle(inputs.own_pose),
         "camera_age_text": _format_age(inputs.world_age_s),
         "target_cube_id": target_id,
+        "last_target_release_reason": inputs.last_target_release_reason,
         "delivered_count": inputs.delivered_count,
         "front_camera_active": inputs.front_camera_active,
         "front_camera_text": inputs.front_camera_text,
@@ -123,6 +139,7 @@ def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
         "arena": {
             "width_m": ARENA_WIDTH_M,
             "height_m": ARENA_HEIGHT_M,
+            "zone_green_line_x_m": ZONE_GREEN_LINE_X_M,
             "zone_max_x_m": ZONE_MAX_X_M,
             "zone_min_y_m": ZONE_MIN_Y_M,
             "zone_max_y_m": ZONE_MAX_Y_M,
@@ -206,11 +223,22 @@ def _resolve_display_plan(
         (cube.x_m, cube.y_m),
         pre_zone_xy=inputs.pre_zone_xy,
     )
-    push_pts: tuple[Point2D, ...] = (
-        (approach.x_m, approach.y_m),
+    cube_push_path = plan_cube_push_waypoints(
         (cube.x_m, cube.y_m),
         push_goal_xy,
+        cubes=inputs.cubes,
+        peer_pose=inputs.peer_pose,
+        excluded_cube_id=cube.cube_id,
+        config=planner_cfg,
     )
+    if cube_push_path.is_valid and len(cube_push_path.waypoints) >= 2:
+        push_pts = ((approach.x_m, approach.y_m), *cube_push_path.waypoints)
+    else:
+        push_pts = (
+            (approach.x_m, approach.y_m),
+            (cube.x_m, cube.y_m),
+            push_goal_xy,
+        )
     return cube_id, approach, planned.waypoints, push_pts
 
 

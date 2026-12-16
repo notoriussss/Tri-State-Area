@@ -6,24 +6,33 @@ import pytest
 from fleet_v4_core.arena_map import (
     ArenaMapConfig,
     CircularObstacle,
+    choose_push_plan,
     classify_cube_for_map,
     compute_approach_pose,
     default_pre_zone_xy,
     distance_point_to_segment,
     is_cube_in_delivery_zone,
     is_point_in_safe_arena,
+    is_robot_pose_visible,
     is_segment_clear,
     resolve_push_goal_xy,
+    select_omni_approach_candidates,
+    select_omni_approach_pose,
 )
 from fleet_v4_core.constants import (
+    DIRECT_PUSH_MAX_ANGLE_RAD,
+    FOOTPRINT_BORDER_STOP_M,
     PEER_GUARD_STOP_RADIUS_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
     CubeColor,
     CubeTag,
     ObstacleKind,
+    PushStrategy,
 )
+from fleet_v4_core.footprint_guard import min_border_gap_m
 from fleet_v4_core.types import CubeObservation, Pose2D
+from fleet_v4_core.zone_rotation_guard import is_scoop_in_protected_zone
 
 
 def test_should_return_in_zone_pre_zone_lanes_for_ferb_and_phineas() -> None:
@@ -47,7 +56,7 @@ def test_should_enforce_015m_safe_border_margin_and_gate_zone_notch() -> None:
 
 def test_should_compute_approach_pose_behind_cube_and_reject_unsafe_border_cube() -> None:
     approach_ok = compute_approach_pose((0.45, 0.31), (0.85, 0.31), standoff_m=0.14)
-    approach_border = compute_approach_pose((0.16, 0.31), (0.85, 0.31), standoff_m=0.14)
+    approach_border = compute_approach_pose((0.09, 0.31), (0.85, 0.31), standoff_m=0.14)
 
     assert approach_ok is not None
     assert approach_ok.x_m == pytest.approx(0.31)
@@ -65,8 +74,8 @@ def test_should_classify_cubes_accurately_for_live_arena_map() -> None:
     red_obs = CubeObservation(3, CubeColor.RED, 0.50, 0.48, 0.95)
     other_col = CubeObservation(4, CubeColor.BLUE, 0.45, 0.40, 0.95)
     claimed = CubeObservation(5, CubeColor.YELLOW, 0.60, 0.31, 0.95)
-    guarded = CubeObservation(6, CubeColor.YELLOW, 0.50, 0.42, 0.95)
-    border = CubeObservation(7, CubeColor.YELLOW, 0.12, 0.31, 0.95)
+    guarded = CubeObservation(6, CubeColor.YELLOW, 0.50, 0.45, 0.95)
+    border = CubeObservation(7, CubeColor.YELLOW, 0.02, 0.31, 0.95)
 
     assert classify_cube_for_map(
         reachable,
@@ -172,3 +181,191 @@ def test_should_fan_approach_angle_around_peer_and_flag_fully_blocked_cube() -> 
         >= PEER_GUARD_STOP_RADIUS_M
     )
     assert blocked_tag == CubeTag.BLOCKED_BY_PEER
+
+
+def test_should_choose_strafe_to_lane_when_cube_is_steeply_angled_near_border() -> None:
+    cube_xy = (0.72, 0.54)
+    goal_xy = (0.85, 0.31)
+
+    plan = choose_push_plan(cube_xy, goal_xy)
+
+    assert plan is not None
+    assert plan.strategy == PushStrategy.STRAFE_TO_LANE
+    assert plan.approach_pose.theta_rad == pytest.approx(0.0)
+    assert plan.lane_y_m == pytest.approx(0.31)
+
+
+def test_should_choose_direct_push_when_cube_is_aligned_with_lane() -> None:
+    cube_xy = (0.50, 0.32)
+    goal_xy = (0.85, 0.31)
+
+    plan = choose_push_plan(cube_xy, goal_xy)
+
+    assert plan is not None
+    assert plan.strategy == PushStrategy.DIRECT_PUSH
+
+
+def test_should_find_360_approach_for_cube_against_left_wall_entering_from_right() -> None:
+    cube_xy = (0.06, 0.31)
+    goal_xy = (0.85, 0.31)
+
+    plan = select_omni_approach_pose(cube_xy, goal_xy, own_pose=Pose2D(0.40, 0.31, math.pi))
+
+    assert plan is not None
+    assert min_border_gap_m(plan.approach_pose) >= FOOTPRINT_BORDER_STOP_M
+    assert plan.approach_pose.x_m > cube_xy[0]
+    assert abs(plan.approach_pose.theta_rad) > math.pi / 2.0
+
+
+def test_should_find_360_approach_for_cube_in_top_left_corner_without_crossing_border() -> None:
+    cube_xy = (0.10, 0.58)
+    goal_xy = (0.85, 0.40)
+
+    plan = select_omni_approach_pose(cube_xy, goal_xy, own_pose=Pose2D(0.40, 0.40, math.pi))
+
+    assert plan is not None
+    assert min_border_gap_m(plan.approach_pose) >= FOOTPRINT_BORDER_STOP_M
+    assert is_robot_pose_visible(plan.approach_pose) is True
+
+
+def test_should_prefer_closer_side_approach_when_rear_is_blocked_by_red_cube() -> None:
+    cube_xy = (0.50, 0.35)
+    goal_xy = (0.85, 0.31)
+    reds = ((0.36, 0.35),)
+
+    plan = select_omni_approach_pose(
+        cube_xy,
+        goal_xy,
+        own_pose=Pose2D(0.50, 0.15, math.pi / 2.0),
+        red_cubes_xy=reds,
+    )
+
+    assert plan is not None
+    assert math.hypot(plan.approach_pose.x_m - 0.36, plan.approach_pose.y_m - 0.35) >= 0.06
+
+
+def test_should_reject_approach_candidates_that_place_scoop_inside_delivery_zone() -> None:
+    cube_xy = (1.12, 0.355)
+    goal_xy = (1.205, 0.355)
+
+    plan = select_omni_approach_pose(cube_xy, goal_xy, own_pose=Pose2D(0.95, 0.355, 0.0))
+
+    assert plan is None or is_scoop_in_protected_zone(plan.approach_pose) is False
+
+
+def test_should_keep_previous_approach_angle_when_alternative_is_marginally_cheaper() -> None:
+    cube_xy = (0.50, 0.35)
+    goal_xy = (0.85, 0.31)
+    # Robot is slightly shifted so +30 deg is ~3 cm closer in travel, but 0 rad was preferred.
+    own_pose = Pose2D(0.38, 0.25, 0.0)
+
+    without_hyst = select_omni_approach_candidates(cube_xy, goal_xy, own_pose=own_pose)
+    with_hyst = select_omni_approach_candidates(
+        cube_xy,
+        goal_xy,
+        own_pose=own_pose,
+        preferred_theta_rad=0.0,
+    )
+
+    assert len(without_hyst) >= 2
+    assert len(with_hyst) >= 2
+    assert abs(with_hyst[0].approach_pose.theta_rad) <= DIRECT_PUSH_MAX_ANGLE_RAD
+
+
+def test_should_reject_approach_pose_when_robot_rear_exits_camera_bounds() -> None:
+    approach = compute_approach_pose((0.24, 0.35), (0.85, 0.35), standoff_m=0.14)
+
+    assert is_robot_pose_visible(Pose2D(0.10, 0.35, 0.0)) is False
+    assert approach is None or is_robot_pose_visible(approach) is True
+
+
+def test_should_accept_side_approach_pose_when_robot_rear_stays_inside_arena() -> None:
+    side_pose = Pose2D(0.24, 0.21, math.pi / 2.0)
+
+    assert is_robot_pose_visible(side_pose) is True
+
+
+def test_should_choose_capture_and_pivot_for_cube_near_left_border() -> None:
+    cube_xy = (0.24, 0.35)
+    goal_xy = (0.85, 0.31)
+
+    plan = choose_push_plan(cube_xy, goal_xy)
+
+    assert plan is not None
+    assert plan.strategy == PushStrategy.CAPTURE_AND_PIVOT
+    assert is_robot_pose_visible(plan.approach_pose) is True
+    assert abs(plan.approach_pose.theta_rad) > DIRECT_PUSH_MAX_ANGLE_RAD
+
+
+def test_should_keep_direct_push_when_cube_is_in_interior() -> None:
+    plan = choose_push_plan((0.55, 0.31), (0.85, 0.31))
+
+    assert plan is not None
+    assert plan.strategy == PushStrategy.DIRECT_PUSH
+
+
+def test_should_find_360_approach_for_cube_against_left_wall_entering_from_right() -> None:
+    cube_xy = (0.06, 0.31)
+    goal_xy = (0.85, 0.31)
+
+    plan = select_omni_approach_pose(cube_xy, goal_xy, own_pose=Pose2D(0.40, 0.31, math.pi))
+
+    assert plan is not None
+    assert min_border_gap_m(plan.approach_pose) >= FOOTPRINT_BORDER_STOP_M
+    assert plan.approach_pose.x_m > cube_xy[0]
+    assert abs(plan.approach_pose.theta_rad) > math.pi / 2.0
+
+
+def test_should_find_360_approach_for_cube_in_top_left_corner_without_crossing_border() -> None:
+    cube_xy = (0.10, 0.58)
+    goal_xy = (0.85, 0.40)
+
+    plan = select_omni_approach_pose(cube_xy, goal_xy, own_pose=Pose2D(0.40, 0.40, math.pi))
+
+    assert plan is not None
+    assert min_border_gap_m(plan.approach_pose) >= FOOTPRINT_BORDER_STOP_M
+    assert is_robot_pose_visible(plan.approach_pose) is True
+
+
+def test_should_prefer_closer_side_approach_when_rear_is_blocked_by_red_cube() -> None:
+    cube_xy = (0.50, 0.35)
+    goal_xy = (0.85, 0.31)
+    reds = ((0.36, 0.35),)
+
+    plan = select_omni_approach_pose(
+        cube_xy,
+        goal_xy,
+        own_pose=Pose2D(0.50, 0.15, math.pi / 2.0),
+        red_cubes_xy=reds,
+    )
+
+    assert plan is not None
+    assert math.hypot(plan.approach_pose.x_m - 0.36, plan.approach_pose.y_m - 0.35) >= 0.06
+
+
+def test_should_reject_approach_candidates_that_place_scoop_inside_delivery_zone() -> None:
+    cube_xy = (1.12, 0.355)
+    goal_xy = (1.205, 0.355)
+
+    plan = select_omni_approach_pose(cube_xy, goal_xy, own_pose=Pose2D(0.95, 0.355, 0.0))
+
+    assert plan is None or is_scoop_in_protected_zone(plan.approach_pose) is False
+
+
+def test_should_keep_previous_approach_angle_when_alternative_is_marginally_cheaper() -> None:
+    cube_xy = (0.50, 0.35)
+    goal_xy = (0.85, 0.31)
+    # Robot is slightly shifted so +30 deg is ~3 cm closer in travel, but 0 rad was preferred.
+    own_pose = Pose2D(0.38, 0.25, 0.0)
+
+    without_hyst = select_omni_approach_candidates(cube_xy, goal_xy, own_pose=own_pose)
+    with_hyst = select_omni_approach_candidates(
+        cube_xy,
+        goal_xy,
+        own_pose=own_pose,
+        preferred_theta_rad=0.0,
+    )
+
+    assert len(without_hyst) >= 2
+    assert len(with_hyst) >= 2
+    assert abs(with_hyst[0].approach_pose.theta_rad) <= DIRECT_PUSH_MAX_ANGLE_RAD

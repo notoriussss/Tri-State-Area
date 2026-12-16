@@ -85,6 +85,10 @@ class WorldModel:
         age_s = now_s - self._world.received_at_s
         return 0.0 <= age_s <= self._config.camera_timeout_s
 
+    def is_own_pose_missing_while_world_fresh(self, now_s: float) -> bool:
+        """Returns True when /world/state is fresh but own robot is missing or low-confidence."""
+        return self.is_world_fresh(now_s) and self.own_pose(now_s) is None
+
     def is_sensors_fresh(self, now_s: float) -> bool:
         """Returns True when VirtualSensors arrived within camera_timeout_s."""
         if self._sensors is None:

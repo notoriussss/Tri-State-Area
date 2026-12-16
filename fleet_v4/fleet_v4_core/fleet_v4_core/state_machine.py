@@ -11,16 +11,33 @@ import math
 from dataclasses import dataclass, field
 
 from fleet_v4_core.arena_map import (
-    compute_approach_pose,
+    distance_point_to_segment,
     is_cube_in_delivery_zone,
     is_point_in_safe_arena,
+    select_omni_approach_pose,
+)
+from fleet_v4_core.carry_controller import (
+    CarryConfig,
+    CarryDecision,
+    compute_carry_cmd,
 )
 from fleet_v4_core.constants import (
+    APPROACH_BLOCKED_DEBOUNCE_S,
+    APPROACH_CAPTURE_MAX_AHEAD_M,
+    APPROACH_CLOSE_CAPTURE_DIST_M,
+    APPROACH_COMMIT_RADIUS_M,
+    APPROACH_FRONT_CAM_COMMIT_DIST_M,
+    APPROACH_LOCK_RADIUS_M,
+    APPROACH_OCCLUSION_GRACE_S,
     APPROACH_PROGRESS_MIN_M,
     APPROACH_PROGRESS_MIN_RAD,
     ARENA_CENTER_X_M,
     ARENA_CENTER_Y_M,
+    CUBE_PIVOT_MAX_S,
     DEFAULT_APPROACH_STALL_TIMEOUT_S,
+    DEFAULT_CUBE_REID_RADIUS_M,
+    DEFAULT_CUBE_STRAFE_HOLD_VX_MPS,
+    DEFAULT_CUBE_STRAFE_SPEED_MPS,
     DEFAULT_DELIVER_ALIGN_TOL_RAD,
     DEFAULT_DELIVER_MAX_ROBOT_X_M,
     DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S,
@@ -29,6 +46,7 @@ from fleet_v4_core.constants import (
     DEFAULT_DELIVER_TURN_RADPS,
     DEFAULT_EXCLUSION_TTL_S,
     DEFAULT_LEAVE_CLEAR_X_M,
+    DEFAULT_LEAVE_MAX_S,
     DEFAULT_LEAVE_SETTLE_S,
     DEFAULT_LEAVE_SPEED_MPS,
     DEFAULT_LINE_BACKUP_MAX_S,
@@ -39,15 +57,50 @@ from fleet_v4_core.constants import (
     DEFAULT_MAX_RECOVER_RETRIES,
     DEFAULT_PRE_ZONE_ARRIVAL_M,
     DEFAULT_RECOVER_BACKUP_M,
+    DEFAULT_RECOVER_REID_RADIUS_M,
     DEFAULT_RECOVER_SPEED_MPS,
+    DEFAULT_RECOVER_TIMEOUT_S,
     DEFAULT_SCOOP_OCCLUSION_GRACE_S,
     DEFAULT_STAR_TURN_RADPS,
+    DELIVER_ABORT_HEADING_ERR_RAD,
+    DELIVER_ENTRY_Y_INSET_M,
+    DELIVER_NO_TURN_X_M,
     DELIVER_ZONE_COMMIT_DEPTH_M,
+    FRONT_CAM_ENGAGE_DIST_M,
+    FRONT_CAM_ENGAGE_MAX_S,
+    FRONT_CAM_OCCLUDED_PUSH_MAX_S,
+    MAX_LINE_ESCAPES_PER_TARGET,
+    PARK_HEADING_TOLERANCE_RAD,
+    PARK_POS_HYSTERESIS_M,
+    PARK_POS_TOLERANCE_M,
+    PARK_REPLAN_PERIOD_S,
+    PLAN_REFRESH_PERIOD_S,
+    PLAN_REPLAN_CUBE_SHIFT_M,
+    PLAN_REPLAN_PATH_DEV_M,
+    POINT_EPSILON_M,
+    POSE_LOSS_GRACE_S,
+    POSE_LOSS_WINDOW_S,
+    POSE_REACQUIRE_CONFIRM_S,
+    POSE_RECOVERY_ARRIVAL_M,
+    POSE_RECOVERY_BLIND_MAX_S,
+    POSE_RECOVERY_MAX_ATTEMPTS,
     PRE_ZONE_X_M,
+    SCOOP_CONTACT_MAX_LATERAL_M,
+    SEAT_MAX_DURATION_S,
+    STRAFE_ALIGN_MAX_S,
     ZONE_GREEN_LINE_X_M,
+    ZONE_MAX_Y_M,
+    ZONE_MIN_Y_M,
+    ZONE_VERIFY_MAX_AHEAD_M,
+    CarryPhase,
     CubeColor,
     PlannerState,
-    VirtualSensorEvent,
+    PoseRecoveryPhase,
+    PushStrategy,
+)
+from fleet_v4_core.footprint_guard import (
+    guard_arena_footprint,
+    is_scoop_in_protected_zone,
 )
 from fleet_v4_core.front_camera import (
     FrontCubeDetection,
@@ -59,6 +112,7 @@ from fleet_v4_core.mission import (
     default_mission_config,
     find_tracked_cube,
     is_cube_in_scoop,
+    plan_omni_target_approach,
     resolve_push_goal_xy,
     select_mission_target,
 )
@@ -70,6 +124,10 @@ from fleet_v4_core.motion import (
     pure_turn,
 )
 from fleet_v4_core.path_planner import plan_arena_path
+from fleet_v4_core.pose_history import (
+    PoseHistory,
+    compute_blind_return_cmd,
+)
 from fleet_v4_core.types import (
     ZERO_VELOCITY_CMD,
     CubeObservation,
@@ -97,8 +155,10 @@ class StateMachineConfig:
     leave_settle_s: float = DEFAULT_LEAVE_SETTLE_S
     leave_speed_mps: float = DEFAULT_LEAVE_SPEED_MPS
     leave_clear_x_m: float = DEFAULT_LEAVE_CLEAR_X_M
+    leave_max_s: float = DEFAULT_LEAVE_MAX_S
     recover_backup_m: float = DEFAULT_RECOVER_BACKUP_M
     recover_speed_mps: float = DEFAULT_RECOVER_SPEED_MPS
+    recover_timeout_s: float = DEFAULT_RECOVER_TIMEOUT_S
     max_recover_retries: int = DEFAULT_MAX_RECOVER_RETRIES
     exclusion_ttl_s: float = DEFAULT_EXCLUSION_TTL_S
     line_stop_s: float = DEFAULT_LINE_STOP_S
@@ -106,6 +166,8 @@ class StateMachineConfig:
     line_backup_max_s: float = DEFAULT_LINE_BACKUP_MAX_S
     line_turn_s: float = DEFAULT_LINE_TURN_S
     line_escape_speed_mps: float = DEFAULT_LINE_ESCAPE_SPEED_MPS
+    cube_strafe_speed_mps: float = DEFAULT_CUBE_STRAFE_SPEED_MPS
+    cube_strafe_hold_vx_mps: float = DEFAULT_CUBE_STRAFE_HOLD_VX_MPS
     default_delivery_slot: Point2D = (DEFAULT_DELIVER_SLOT_X_M, DEFAULT_DELIVER_SLOT_Y_M)
 
 
@@ -157,10 +219,30 @@ class CollectorStateMachine:
         self.delivered_count: int = 0
         self._last_cube_xy: Point2D | None = None
         self._push_line_start: Point2D | None = None
+        self._push_started_s: float | None = None
         self._approach_pose: Pose2D | None = None
         self._path: tuple[Point2D, ...] = ()
+        self._approach_plan_cube_xy: Point2D | None = None
+        self._approach_plan_at_s: float = -math.inf
+        self._push_strategy: PushStrategy = PushStrategy.DIRECT_PUSH
+        self._push_goal_xy: Point2D = self._cfg.mission.pre_zone_xy
+        self._strafe_lane_y_m: float = 0.0
+        self._strafe_started_s: float | None = None
+        self._pivot_started_s: float | None = None
+        self._seat_started_s: float | None = None
+        self._carry_phase: CarryPhase = CarryPhase.PUSH
+        self._park_settled: bool = False
+        self._pose_history: PoseHistory = PoseHistory()
+        self._pose_loss_since_s: float | None = None
+        self._pose_reacquire_since_s: float | None = None
+        self._pose_recovery_started_s: float | None = None
+        self._pose_recovery_anchor_xy: Point2D | None = None
+        self._pose_recovery_blind_cmd: VelocityCmd = ZERO_VELOCITY_CMD
+        self._pose_loss_events_s: list[float] = []
+        self._pose_recovery_phase: PoseRecoveryPhase = PoseRecoveryPhase.NONE
         self._delivery_slot: Point2D = config.default_delivery_slot
         self._cube_occluded_since_s: float | None = None
+        self._front_occluded_since_s: float | None = None
         self._deliver_cube_confirmed: bool = False
         self._deliver_saw_cube_in_scoop: bool = False
         self._approach_started_s: float | None = None
@@ -168,9 +250,14 @@ class CollectorStateMachine:
         self._approach_ref_theta_rad: float | None = None
         self._approach_no_progress_s: float = 0.0
         self._last_approach_tick_s: float | None = None
+        self._approach_blocked_since_s: float | None = None
         self._recover_start_xy: Point2D | None = None
+        self._recover_started_s: float | None = None
         self._recover_retries: dict[int, int] = {}
+        self._line_escape_counts: dict[int, int] = {}
+        self._just_recovered: bool = False
         self._excluded_until_s: dict[int, float] = {}
+        self._last_target_release_reason: str = ""
         self._leave_started_s: float | None = None
         self._line_started_s: float | None = None
         self._line_backup_started_s: float | None = None
@@ -180,15 +267,58 @@ class CollectorStateMachine:
         self._line_turn_dir: float = 1.0
         self._last_drive_cmd: VelocityCmd = ZERO_VELOCITY_CMD
 
+    @property
+    def last_target_release_reason(self) -> str:
+        """Returns the reason why the most recent target cube was released."""
+        return self._last_target_release_reason
+
+    @property
+    def pose_recovery_phase(self) -> PoseRecoveryPhase:
+        """Returns the current overhead pose-loss recovery sub-state."""
+        return self._pose_recovery_phase
+
+    @property
+    def pose_recovery_attempts(self) -> int:
+        """Returns the number of pose-loss recoveries inside the sliding window."""
+        return len(self._pose_loss_events_s)
+
+    @property
+    def pose_recovery_anchor_xy(self) -> Point2D | None:
+        """Returns the active interior safe anchor point during pose recovery."""
+        return self._pose_recovery_anchor_xy
+
+    def record_pose(self, pose: Pose2D, now_s: float) -> None:
+        """Records a valid overhead pose into history (even while in MANUAL)."""
+        self._pose_history.record(pose, now_s)
+
     def reset(self) -> None:
         """Resets active target and transient state back to IDLE."""
         self.state = PlannerState.IDLE
         self.target_cube_id = 0
         self._last_cube_xy = None
         self._push_line_start = None
+        self._push_started_s = None
         self._approach_pose = None
         self._path = ()
+        self._approach_plan_cube_xy = None
+        self._approach_plan_at_s = -math.inf
+        self._push_strategy = PushStrategy.DIRECT_PUSH
+        self._push_goal_xy = self._cfg.mission.pre_zone_xy
+        self._strafe_lane_y_m = 0.0
+        self._strafe_started_s = None
+        self._pivot_started_s = None
+        self._seat_started_s = None
+        self._carry_phase = CarryPhase.PUSH
+        self._park_settled = False
+        # Keep _pose_history across mission/line-escape resets so recovery still knows last pose.
+        self._pose_loss_since_s = None
+        self._pose_reacquire_since_s = None
+        self._pose_recovery_started_s = None
+        self._pose_recovery_anchor_xy = None
+        self._pose_recovery_blind_cmd = ZERO_VELOCITY_CMD
+        self._pose_recovery_phase = PoseRecoveryPhase.NONE
         self._cube_occluded_since_s = None
+        self._front_occluded_since_s = None
         self._deliver_cube_confirmed = False
         self._deliver_saw_cube_in_scoop = False
         self._approach_started_s = None
@@ -196,7 +326,10 @@ class CollectorStateMachine:
         self._approach_ref_theta_rad = None
         self._approach_no_progress_s = 0.0
         self._last_approach_tick_s = None
+        self._approach_blocked_since_s = None
         self._recover_start_xy = None
+        self._recover_started_s = None
+        self._just_recovered = False
         self._leave_started_s = None
         self._line_started_s = None
         self._line_backup_started_s = None
@@ -214,10 +347,13 @@ class CollectorStateMachine:
             return self._step_line_escape(own_pose, inputs)
 
         if own_pose is None:
-            self._last_approach_tick_s = None
-            self.state = PlannerState.STOPPED
-            self._motion.reset()
-            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+            return self._handle_missing_pose(world, inputs)
+
+        self._pose_history.record(own_pose, inputs.now_s)
+        self._pose_loss_since_s = None
+        recovery_out = self._step_visible_pose_recovery(world, own_pose, inputs)
+        if recovery_out is not None:
+            return recovery_out
 
         if inputs.traffic_evasion_cmd is not None:
             self._last_approach_tick_s = None
@@ -243,6 +379,200 @@ class CollectorStateMachine:
             self.state = PlannerState.IDLE
         return self._dispatch_state(world, own_pose, inputs)
 
+    def _handle_missing_pose(
+        self,
+        world: WorldModel,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        self._last_approach_tick_s = None
+        self._pose_reacquire_since_s = None
+        self._prune_pose_loss_events(inputs.now_s)
+        last_sample = self._pose_history.last_sample()
+        is_individual_loss = world.is_world_fresh(inputs.now_s) and last_sample is not None
+        if not is_individual_loss:
+            should_release = self._holds_intent()
+            self._pose_loss_since_s = None
+            self._pose_recovery_started_s = None
+            if self._pose_recovery_phase != PoseRecoveryPhase.STOP_FALLBACK:
+                self._pose_recovery_phase = PoseRecoveryPhase.NONE
+            self.state = PlannerState.STOPPED
+            self._motion.reset()
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, release_zone=should_release)
+
+        if self._pose_recovery_phase == PoseRecoveryPhase.STOP_FALLBACK:
+            self.state = PlannerState.STOPPED
+            self._motion.reset()
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+
+        if self._pose_loss_since_s is None:
+            self._pose_loss_since_s = inputs.now_s
+        loss_elapsed_s = inputs.now_s - self._pose_loss_since_s
+        is_in_grace = (
+            self._pose_recovery_phase in (PoseRecoveryPhase.NONE, PoseRecoveryPhase.GRACE_WAIT)
+            and loss_elapsed_s < POSE_LOSS_GRACE_S
+        )
+        if is_in_grace:
+            self._pose_recovery_phase = PoseRecoveryPhase.GRACE_WAIT
+            self._motion.reset()
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+
+        if self._pose_recovery_phase != PoseRecoveryPhase.BLIND_RETURN:
+            self._pose_loss_events_s.append(inputs.now_s)
+            if len(self._pose_loss_events_s) > POSE_RECOVERY_MAX_ATTEMPTS:
+                return self._enter_pose_stop_fallback(inputs.now_s)
+            anchor_xy = self._pose_history.select_safe_return_anchor()
+            if anchor_xy is None:
+                return self._enter_pose_stop_fallback(inputs.now_s)
+            ref_cmd = inputs.last_applied_cmd or self._last_drive_cmd
+            assert last_sample is not None
+            self._pose_recovery_anchor_xy = anchor_xy
+            self._pose_recovery_blind_cmd = compute_blind_return_cmd(
+                last_sample.pose,
+                anchor_xy,
+                last_cmd=ref_cmd,
+                elapsed_s=max(0.0, inputs.now_s - last_sample.timestamp_s),
+            )
+            self._pose_recovery_started_s = inputs.now_s
+            self._pose_recovery_phase = PoseRecoveryPhase.BLIND_RETURN
+            self._motion.reset()
+            LOGGER.warning(
+                "Pose lost; starting BLIND_RETURN toward anchor (%.2f, %.2f) cmd=(%.2f, %.2f).",
+                anchor_xy[0],
+                anchor_xy[1],
+                self._pose_recovery_blind_cmd.vx_mps,
+                self._pose_recovery_blind_cmd.vy_mps,
+            )
+
+        assert self._pose_recovery_started_s is not None
+        if (inputs.now_s - self._pose_recovery_started_s) >= POSE_RECOVERY_BLIND_MAX_S:
+            return self._enter_pose_stop_fallback(inputs.now_s)
+
+        return self._emit(
+            self._pose_recovery_blind_cmd,
+            inputs.now_s,
+            override_state=PlannerState.RECOVER,
+        )
+
+    def _enter_pose_stop_fallback(self, now_s: float) -> CycleOutput:
+        LOGGER.warning(
+            "Pose recovery entered STOP_FALLBACK (attempts=%d).",
+            len(self._pose_loss_events_s),
+        )
+        should_release = self._holds_intent()
+        self._pose_recovery_phase = PoseRecoveryPhase.STOP_FALLBACK
+        self._pose_recovery_started_s = None
+        self.state = PlannerState.STOPPED
+        self._motion.reset()
+        return self._emit(ZERO_VELOCITY_CMD, now_s, release_zone=should_release)
+
+    def _step_visible_pose_recovery(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput | None:
+        self._prune_pose_loss_events(inputs.now_s)
+        if self._pose_recovery_phase == PoseRecoveryPhase.GRACE_WAIT:
+            self._pose_recovery_phase = PoseRecoveryPhase.NONE
+            self._pose_reacquire_since_s = None
+            return None
+
+        if self._pose_recovery_phase in (
+            PoseRecoveryPhase.BLIND_RETURN,
+            PoseRecoveryPhase.REACQUIRE_DEBOUNCE,
+            PoseRecoveryPhase.STOP_FALLBACK,
+        ):
+            was_stop_fallback = self._pose_recovery_phase == PoseRecoveryPhase.STOP_FALLBACK
+            if self._pose_reacquire_since_s is None:
+                self._pose_reacquire_since_s = inputs.now_s
+                if not was_stop_fallback:
+                    self._pose_recovery_phase = PoseRecoveryPhase.REACQUIRE_DEBOUNCE
+            if (inputs.now_s - self._pose_reacquire_since_s) < POSE_REACQUIRE_CONFIRM_S:
+                self._motion.reset()
+                return self._emit(
+                    ZERO_VELOCITY_CMD,
+                    inputs.now_s,
+                    override_state=(
+                        PlannerState.STOPPED if was_stop_fallback else PlannerState.RECOVER
+                    ),
+                )
+            self._pose_reacquire_since_s = None
+            if was_stop_fallback:
+                self._pose_recovery_phase = PoseRecoveryPhase.NONE
+                self._pose_recovery_anchor_xy = None
+                if self.target_cube_id > 0:
+                    self._exclude_target(inputs.now_s, reason="pose_loss_budget")
+                self.state = PlannerState.IDLE
+                return None
+
+            if len(self._pose_loss_events_s) >= POSE_RECOVERY_MAX_ATTEMPTS:
+                self._pose_recovery_phase = PoseRecoveryPhase.NONE
+                self._pose_recovery_anchor_xy = None
+                if self.target_cube_id > 0:
+                    self._exclude_target(inputs.now_s, reason="pose_loss_budget")
+                self.state = PlannerState.IDLE
+                return None
+
+            anchor_xy = self._pose_recovery_anchor_xy
+            if anchor_xy is not None:
+                dist_m = math.hypot(anchor_xy[0] - own.x_m, anchor_xy[1] - own.y_m)
+                if dist_m > POSE_RECOVERY_ARRIVAL_M + POINT_EPSILON_M:
+                    self._pose_recovery_phase = PoseRecoveryPhase.GUIDED_SETTLE
+                    self._motion.reset()
+                    return self._step_guided_pose_settle(world, own, inputs)
+
+            self._pose_recovery_phase = PoseRecoveryPhase.NONE
+            self._pose_recovery_anchor_xy = None
+            return None
+
+        if self._pose_recovery_phase == PoseRecoveryPhase.GUIDED_SETTLE:
+            return self._step_guided_pose_settle(world, own, inputs)
+
+        return None
+
+    def _step_guided_pose_settle(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput | None:
+        anchor_xy = self._pose_recovery_anchor_xy
+        if anchor_xy is None:
+            self._pose_recovery_phase = PoseRecoveryPhase.NONE
+            return None
+
+        dist_m = math.hypot(anchor_xy[0] - own.x_m, anchor_xy[1] - own.y_m)
+        if dist_m <= POSE_RECOVERY_ARRIVAL_M:
+            self._pose_recovery_phase = PoseRecoveryPhase.NONE
+            self._pose_recovery_anchor_xy = None
+            has_budget = len(self._pose_loss_events_s) < POSE_RECOVERY_MAX_ATTEMPTS
+            if self.target_cube_id > 0 and has_budget:
+                self._resume_same_target_approach()
+            else:
+                if self.target_cube_id > 0:
+                    self._exclude_target(inputs.now_s, reason="pose_loss_budget")
+                self.state = PlannerState.IDLE
+            self._motion.reset()
+            return None
+
+        cubes = world.all_cubes(inputs.now_s)
+        path = plan_arena_path(
+            (own.x_m, own.y_m),
+            anchor_xy,
+            cubes=cubes,
+            peer_pose=world.peer_pose(inputs.now_s),
+            config=self._cfg.mission.planner,
+        )
+        self._path = path.waypoints if path.is_valid else ((own.x_m, own.y_m), anchor_xy)
+        self._approach_pose = Pose2D(anchor_xy[0], anchor_xy[1], own.theta_rad)
+        cmd = self._follow_path(own, self._path, allow_strafe=True)
+        return self._emit(cmd, inputs.now_s, override_state=PlannerState.RECOVER)
+
+    def _prune_pose_loss_events(self, now_s: float) -> None:
+        self._pose_loss_events_s = [
+            ts for ts in self._pose_loss_events_s if (now_s - ts) <= POSE_LOSS_WINDOW_S
+        ]
+
     def _dispatch_state(
         self,
         world: WorldModel,
@@ -256,6 +586,8 @@ class CollectorStateMachine:
             PlannerState.DELIVER: self._step_deliver,
             PlannerState.REQUEST_ZONE: self._step_request_zone,
             PlannerState.PUSH: self._step_push,
+            PlannerState.PIVOT_ALIGN: self._step_pivot_align,
+            PlannerState.STRAFE_ALIGN: self._step_strafe_align,
             PlannerState.GO_TO_APPROACH: self._step_go_to_approach,
         }
         handler = handlers.get(self.state, self._step_idle)
@@ -273,11 +605,82 @@ class CollectorStateMachine:
             peer_plan=inputs.peer_plan,
         )
         if target is None:
-            self.target_cube_id = 0
-            self._approach_pose = self._cfg.mission.park_pose
+            return self._step_park_idle(world, own, cubes=cubes, inputs=inputs)
+
+        self._park_settled = False
+
+        self.target_cube_id = target.cube.cube_id
+        self._last_cube_xy = (target.cube.x_m, target.cube.y_m)
+        self._approach_pose = target.approach_pose
+        self._path = target.approach_path.waypoints
+        self._approach_plan_cube_xy = (target.cube.x_m, target.cube.y_m)
+        self._approach_plan_at_s = inputs.now_s
+        if target.push_plan is not None:
+            self._push_strategy = target.push_plan.strategy
+            self._push_goal_xy = target.push_plan.push_goal_xy
+            self._strafe_lane_y_m = target.push_plan.lane_y_m
+        else:
+            self._push_strategy = PushStrategy.DIRECT_PUSH
+            self._push_goal_xy = self._cfg.mission.pre_zone_xy
+            self._strafe_lane_y_m = self._cfg.mission.pre_zone_xy[1]
+        self._strafe_started_s = None
+        self._pivot_started_s = None
+        self._park_settled = False
+        self._reset_approach_tracking()
+        self.state = PlannerState.GO_TO_APPROACH
+        self._motion.reset()
+        return self._step_go_to_approach(world, own, inputs)
+
+    def _step_park_idle(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        *,
+        cubes: tuple[CubeObservation, ...],
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        self.target_cube_id = 0
+        park_pose = self._cfg.mission.park_pose
+        self._approach_pose = park_pose
+        dist_m = math.hypot(park_pose.x_m - own.x_m, park_pose.y_m - own.y_m)
+        if self._park_settled and dist_m <= PARK_POS_HYSTERESIS_M:
+            self._path = ()
+            self._motion.reset()
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+
+        self._park_settled = False
+        has_scoop_cube = any(
+            cube.color != CubeColor.RED and is_cube_in_scoop(own, (cube.x_m, cube.y_m))
+            for cube in cubes
+        )
+        if has_scoop_cube and is_point_in_safe_arena(
+            (own.x_m, own.y_m),
+            config=self._cfg.mission.planner.arena,
+        ):
+            self._path = ()
+            self._motion.reset()
+            return self._emit(pure_straight(-self._cfg.recover_speed_mps), inputs.now_s)
+
+        if dist_m <= PARK_POS_TOLERANCE_M:
+            self._path = ()
+            heading_err_rad = wrap_angle(park_pose.theta_rad - own.theta_rad)
+            if abs(heading_err_rad) <= PARK_HEADING_TOLERANCE_RAD:
+                self._park_settled = True
+                self._motion.reset()
+                return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+            turn_speed = min(
+                self._cfg.motion.turn_speed_radps,
+                max(
+                    self._cfg.motion.min_turn_speed_radps,
+                    abs(heading_err_rad) * self._cfg.motion.turn_kp,
+                ),
+            )
+            return self._emit(pure_turn(heading_err_rad, turn_speed), inputs.now_s)
+
+        if self._needs_park_replan(own, park_pose, inputs.now_s):
             park_path = plan_arena_path(
                 (own.x_m, own.y_m),
-                (self._cfg.mission.park_pose.x_m, self._cfg.mission.park_pose.y_m),
+                (park_pose.x_m, park_pose.y_m),
                 cubes=cubes,
                 peer_pose=world.peer_pose(inputs.now_s),
                 config=self._cfg.mission.planner,
@@ -286,27 +689,191 @@ class CollectorStateMachine:
                 red_only = tuple(c for c in cubes if c.color == CubeColor.RED)
                 park_path = plan_arena_path(
                     (own.x_m, own.y_m),
-                    (self._cfg.mission.park_pose.x_m, self._cfg.mission.park_pose.y_m),
+                    (park_pose.x_m, park_pose.y_m),
                     cubes=red_only,
                     peer_pose=world.peer_pose(inputs.now_s),
                     config=self._cfg.mission.planner,
                 )
+            if not park_path.is_valid:
+                red_only = tuple(c for c in cubes if c.color == CubeColor.RED)
+                park_path = plan_arena_path(
+                    (own.x_m, own.y_m),
+                    (park_pose.x_m, park_pose.y_m),
+                    cubes=red_only,
+                    peer_pose=None,
+                    config=self._cfg.mission.planner,
+                )
             self._path = park_path.waypoints
-            cmd = self._follow_path(
-                own,
-                self._path,
-                final_heading=self._cfg.mission.park_pose.theta_rad,
-            )
-            return self._emit(cmd, inputs.now_s)
+            self._approach_plan_at_s = inputs.now_s
+        cmd = self._follow_path(
+            own,
+            self._path,
+            final_heading=park_pose.theta_rad,
+        )
+        return self._emit(cmd, inputs.now_s)
 
-        self.target_cube_id = target.cube.cube_id
-        self._last_cube_xy = (target.cube.x_m, target.cube.y_m)
-        self._approach_pose = target.approach_pose
-        self._path = target.approach_path.waypoints
-        self._reset_approach_tracking()
-        self.state = PlannerState.GO_TO_APPROACH
-        self._motion.reset()
-        return self._step_go_to_approach(world, own, inputs)
+    def _needs_park_replan(
+        self,
+        own: Pose2D,
+        park_pose: Pose2D,
+        now_s: float,
+    ) -> bool:
+        """Returns whether the committed IDLE park path needs refreshing."""
+        if len(self._path) < 2 or self._path[-1] != (park_pose.x_m, park_pose.y_m):
+            return True
+        if now_s - self._approach_plan_at_s >= PARK_REPLAN_PERIOD_S:
+            return True
+        own_xy = (own.x_m, own.y_m)
+        min_dev_m = min(
+            distance_point_to_segment(own_xy, self._path[idx], self._path[idx + 1])
+            for idx in range(len(self._path) - 1)
+        )
+        return min_dev_m > PLAN_REPLAN_PATH_DEV_M
+
+    def _resolve_approach_plan(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        *,
+        cube: CubeObservation,
+        cubes: tuple[CubeObservation, ...],
+        inputs: CycleInputs,
+    ) -> Pose2D | CycleOutput:
+        cube_xy = (cube.x_m, cube.y_m)
+        if not self._needs_approach_replan(own, cube_xy, inputs.now_s):
+            assert self._approach_pose is not None
+            return self._approach_pose
+
+        push_goal_xy = resolve_push_goal_xy(
+            cube_xy,
+            pre_zone_xy=self._cfg.mission.pre_zone_xy,
+            delivery_slot_xy=inputs.delivery_slot_xy,
+        )
+        red_xy = tuple((c.x_m, c.y_m) for c in cubes if c.color == CubeColor.RED)
+        preferred_theta_rad = (
+            self._approach_pose.theta_rad if self._approach_pose is not None else None
+        )
+        planned = plan_omni_target_approach(
+            own,
+            cube,
+            push_goal_xy,
+            cubes=cubes,
+            red_xy=red_xy,
+            peer_pose=world.peer_pose(inputs.now_s),
+            peer_path=inputs.peer_plan.path if inputs.peer_plan else (),
+            planner_cfg=self._cfg.mission.planner,
+            preferred_theta_rad=preferred_theta_rad,
+        )
+        if planned is None:
+            return self._handle_blocked_approach(
+                cube,
+                push_goal_xy=push_goal_xy,
+                red_xy=red_xy,
+                now_s=inputs.now_s,
+            )
+
+        self._approach_blocked_since_s = None
+        push_plan, path = planned
+        self._approach_pose = push_plan.approach_pose
+        self._path = path.waypoints
+        self._approach_plan_cube_xy = cube_xy
+        self._approach_plan_at_s = inputs.now_s
+        self._push_strategy = push_plan.strategy
+        self._push_goal_xy = push_plan.push_goal_xy
+        self._strafe_lane_y_m = push_plan.lane_y_m
+        return push_plan.approach_pose
+
+    def _is_approach_committed(self, own: Pose2D) -> bool:
+        """Returns True when the robot is within final commitment radius of approach."""
+        if self._approach_pose is None:
+            return False
+        dist_m = math.hypot(
+            self._approach_pose.x_m - own.x_m,
+            self._approach_pose.y_m - own.y_m,
+        )
+        return dist_m <= APPROACH_COMMIT_RADIUS_M
+
+    def _is_front_cube_confirming_target(
+        self,
+        own: Pose2D,
+        front_cube: FrontCubeDetection | None,
+    ) -> bool:
+        """Returns True when onboard front vision confirms the occluded target cube."""
+        if front_cube is None or not front_cube.is_visible:
+            return False
+        if self._last_cube_xy is None:
+            return False
+        dx_m = self._last_cube_xy[0] - own.x_m
+        dy_m = self._last_cube_xy[1] - own.y_m
+        ahead_m = math.cos(own.theta_rad) * dx_m + math.sin(own.theta_rad) * dy_m
+        dist_m = math.hypot(dx_m, dy_m)
+        return ahead_m > 0.0 and dist_m <= APPROACH_FRONT_CAM_COMMIT_DIST_M
+
+    def _find_visible_approach_cube(
+        self,
+        cubes: tuple[CubeObservation, ...],
+        *,
+        now_s: float,
+    ) -> CubeObservation | None:
+        reid_radius_m = (
+            DEFAULT_RECOVER_REID_RADIUS_M
+            if self._just_recovered
+            else DEFAULT_CUBE_REID_RADIUS_M
+        )
+        cube = find_tracked_cube(
+            cubes,
+            target_id=self.target_cube_id,
+            target_color=self._cfg.mission.target_color,
+            last_xy=self._last_cube_xy,
+            reid_radius_m=reid_radius_m,
+            allow_in_zone=self._just_recovered,
+        )
+        if cube is None:
+            return None
+
+        self._cube_occluded_since_s = None
+        self._front_occluded_since_s = None
+        self._just_recovered = False
+        is_fully_delivered = (
+            is_cube_in_delivery_zone((cube.x_m, cube.y_m))
+            and cube.x_m >= ZONE_GREEN_LINE_X_M + DELIVER_ZONE_COMMIT_DEPTH_M
+        )
+        if is_fully_delivered:
+            self.reset()
+            return None
+        return cube
+
+    def _handle_missing_approach_cube(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        """Handles temporary cube occlusion during GO_TO_APPROACH without premature reset."""
+        if self._is_front_cube_confirming_target(own, inputs.front_cube):
+            self._cube_occluded_since_s = None
+            assert self._last_cube_xy is not None
+            return self._enter_carry_transport(
+                world,
+                own,
+                cube_xy=self._last_cube_xy,
+                inputs=inputs,
+            )
+
+        if self._cube_occluded_since_s is None:
+            self._cube_occluded_since_s = inputs.now_s
+        is_committed = self._is_approach_committed(own)
+        grace_s = (
+            max(self._cfg.scoop_occlusion_grace_s, APPROACH_OCCLUSION_GRACE_S)
+            if is_committed
+            else self._cfg.scoop_occlusion_grace_s
+        )
+        if inputs.now_s - self._cube_occluded_since_s > grace_s:
+            if is_committed:
+                return self._start_recover(own, inputs.now_s, reason="approach_occluded")
+            self._last_target_release_reason = "approach_lost"
+            self.reset()
+        return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
 
     def _step_go_to_approach(
         self,
@@ -315,58 +882,28 @@ class CollectorStateMachine:
         inputs: CycleInputs,
     ) -> CycleOutput:
         cubes = world.all_cubes(inputs.now_s)
-        cube = find_tracked_cube(
-            cubes,
-            target_id=self.target_cube_id,
-            target_color=self._cfg.mission.target_color,
-            last_xy=self._last_cube_xy,
-        )
-        if cube is None or is_cube_in_delivery_zone((cube.x_m, cube.y_m)):
-            self.reset()
-            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+        cube = self._find_visible_approach_cube(cubes, now_s=inputs.now_s)
+        if cube is None:
+            if self.state == PlannerState.IDLE:
+                return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+            return self._handle_missing_approach_cube(world, own, inputs)
 
         self.target_cube_id = cube.cube_id
         self._last_cube_xy = (cube.x_m, cube.y_m)
         if self._approach_started_s is None:
             self._approach_started_s = inputs.now_s
-        push_goal_xy = resolve_push_goal_xy(
-            (cube.x_m, cube.y_m),
-            pre_zone_xy=self._cfg.mission.pre_zone_xy,
-            delivery_slot_xy=inputs.delivery_slot_xy,
-        )
-        red_xy = tuple((c.x_m, c.y_m) for c in cubes if c.color == CubeColor.RED)
-        peer_pose = world.peer_pose(inputs.now_s)
-        arena_cfg = self._cfg.mission.planner.arena
-        approach = compute_approach_pose(
-            (cube.x_m, cube.y_m),
-            push_goal_xy,
-            red_cubes_xy=red_xy,
-            peer_pose=peer_pose,
-            config=arena_cfg,
-        )
-        if approach is None:
-            return self._handle_blocked_approach(
-                cube,
-                push_goal_xy=push_goal_xy,
-                red_xy=red_xy,
-                now_s=inputs.now_s,
-            )
-
-        path = plan_arena_path(
-            (own.x_m, own.y_m),
-            (approach.x_m, approach.y_m),
+        plan_or_out = self._resolve_approach_plan(
+            world,
+            own,
+            cube=cube,
             cubes=cubes,
-            peer_pose=peer_pose,
-            peer_path=inputs.peer_plan.path if inputs.peer_plan else (),
-            excluded_cube_id=cube.cube_id,
-            config=self._cfg.mission.planner,
+            inputs=inputs,
         )
-        if not path.is_valid:
-            self._exclude_target(inputs.now_s)
-            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+        if isinstance(plan_or_out, CycleOutput):
+            return plan_or_out
 
-        self._approach_pose = approach
-        self._path = path.waypoints
+        approach = plan_or_out
+        cube_xy = (cube.x_m, cube.y_m)
         dist_m = math.hypot(approach.x_m - own.x_m, approach.y_m - own.y_m)
         angle_err = abs(wrap_angle(approach.theta_rad - own.theta_rad))
         is_arrived = (
@@ -379,13 +916,23 @@ class CollectorStateMachine:
             now_s=inputs.now_s,
             dt_s=inputs.dt_s,
         )
-        if is_arrived or (is_stalled and is_cube_in_scoop(own, (cube.x_m, cube.y_m))):
-            self.state = PlannerState.PUSH
-            self._reset_approach_tracking()
-            self._push_line_start = (cube.x_m, cube.y_m)
-            self._cube_occluded_since_s = None
-            self._motion.reset()
-            return self._step_push(world, own, inputs)
+        has_scoop_target = is_cube_in_scoop(
+            own,
+            cube_xy,
+            max_ahead_m=APPROACH_CAPTURE_MAX_AHEAD_M,
+        ) or self._is_front_cube_confirming_target(own, inputs.front_cube)
+        is_close_capture = (
+            is_stalled
+            and dist_m <= APPROACH_CLOSE_CAPTURE_DIST_M
+            and has_scoop_target
+        )
+        if is_arrived or is_close_capture or (is_stalled and is_cube_in_scoop(own, cube_xy)):
+            return self._enter_carry_transport(
+                world,
+                own,
+                cube_xy=cube_xy,
+                inputs=inputs,
+            )
         if is_stalled:
             LOGGER.warning(
                 "Excluding cube #%d after approach stall (dist=%.3fm, no_progress=%.1fs).",
@@ -393,85 +940,342 @@ class CollectorStateMachine:
                 dist_m,
                 self._approach_no_progress_s,
             )
-            self._exclude_target(inputs.now_s)
+            self._exclude_target(inputs.now_s, reason="approach_stall")
             return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
 
-        cmd = self._follow_path(
-            own,
-            self._path,
-            final_heading=approach.theta_rad,
-            allow_strafe=True,
+        cmd = self._resolve_approach_cmd(own, final_heading=approach.theta_rad)
+        is_close_aligned = (
+            dist_m <= FRONT_CAM_ENGAGE_DIST_M
+            and angle_err <= self._cfg.motion.align_tolerance_rad
         )
-        is_close_aligned = dist_m <= 0.12 and angle_err <= self._cfg.motion.align_tolerance_rad
         if is_close_aligned and inputs.front_cube is not None:
             vy_mps = compute_front_alignment_vy(inputs.front_cube)
             if vy_mps != 0.0:
                 cmd = VelocityCmd(cmd.vx_mps, vy_mps, cmd.wz_radps)
         return self._emit(cmd, inputs.now_s)
 
-    def _step_push(self, world: WorldModel, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
-        cube = find_tracked_cube(
-            world.all_cubes(inputs.now_s),
-            target_id=self.target_cube_id,
-            target_color=self._cfg.mission.target_color,
-            last_xy=self._last_cube_xy,
+    def _enter_carry_transport(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        *,
+        cube_xy: Point2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        self._reset_approach_tracking()
+        self._cube_occluded_since_s = None
+        self._motion.reset()
+        is_seat_strategy = self._push_strategy in (
+            PushStrategy.STRAFE_TO_LANE,
+            PushStrategy.CAPTURE_AND_PIVOT,
         )
+        cos_t = math.cos(own.theta_rad)
+        sin_t = math.sin(own.theta_rad)
+        lateral_m = -sin_t * (cube_xy[0] - own.x_m) + cos_t * (cube_xy[1] - own.y_m)
+        needs_seat = is_seat_strategy or abs(lateral_m) > SCOOP_CONTACT_MAX_LATERAL_M
+        self._carry_phase = CarryPhase.SEAT if needs_seat else CarryPhase.PUSH
+        self._seat_started_s = inputs.now_s if needs_seat else None
+        self._push_line_start = cube_xy
+        self._push_started_s = inputs.now_s
+        self._strafe_started_s = None
+        self._pivot_started_s = None
+        return self._step_carry_transport(world, own, inputs)
+
+    def _resolve_approach_cmd(
+        self,
+        own: Pose2D,
+        *,
+        final_heading: float,
+    ) -> VelocityCmd:
+        """Follows approach path, turning to final_heading if border blocks translation."""
+        arena_cfg = self._cfg.mission.planner.arena
+        cmd = self._follow_path(own, self._path, final_heading=final_heading, allow_strafe=True)
+        guarded = guard_arena_footprint(cmd, own, config=arena_cfg)
+        has_cmd_linear = math.hypot(cmd.vx_mps, cmd.vy_mps) > POINT_EPSILON_M
+        has_guarded_linear = math.hypot(guarded.vx_mps, guarded.vy_mps) > POINT_EPSILON_M
+        if (has_cmd_linear and not has_guarded_linear) or (
+            cmd != ZERO_VELOCITY_CMD and guarded == ZERO_VELOCITY_CMD
+        ):
+            self._motion.reset()
+            fallback = self._follow_path(
+                own,
+                self._path,
+                final_heading=final_heading,
+                allow_strafe=False,
+            )
+            guarded_fb = guard_arena_footprint(fallback, own, config=arena_cfg)
+            if math.hypot(guarded_fb.vx_mps, guarded_fb.vy_mps) <= POINT_EPSILON_M:
+                turn_hint = wrap_angle(final_heading - own.theta_rad) or 1.0
+                return guard_arena_footprint(
+                    pure_turn(turn_hint, self._cfg.motion.turn_speed_radps),
+                    own,
+                    config=arena_cfg,
+                )
+            return fallback
+        return cmd
+
+    def _needs_approach_replan(
+        self,
+        own: Pose2D,
+        cube_xy: Point2D,
+        now_s: float,
+    ) -> bool:
+        """Returns whether the latched approach pose or A* path needs refreshing."""
+        if (
+            self._approach_pose is None
+            or len(self._path) < 2
+            or self._approach_plan_cube_xy is None
+        ):
+            return True
+        cube_shift_m = math.hypot(
+            cube_xy[0] - self._approach_plan_cube_xy[0],
+            cube_xy[1] - self._approach_plan_cube_xy[1],
+        )
+        if cube_shift_m > PLAN_REPLAN_CUBE_SHIFT_M:
+            return True
+        dist_to_approach_m = math.hypot(
+            self._approach_pose.x_m - own.x_m,
+            self._approach_pose.y_m - own.y_m,
+        )
+        own_xy = (own.x_m, own.y_m)
+        min_dev_m = min(
+            distance_point_to_segment(own_xy, self._path[idx], self._path[idx + 1])
+            for idx in range(len(self._path) - 1)
+        )
+        if dist_to_approach_m <= APPROACH_LOCK_RADIUS_M:
+            return min_dev_m > PLAN_REPLAN_PATH_DEV_M
+        if now_s - self._approach_plan_at_s >= PLAN_REFRESH_PERIOD_S:
+            return True
+        return min_dev_m > PLAN_REPLAN_PATH_DEV_M
+
+    def _step_strafe_align(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        return self._step_carry_transport(world, own, inputs)
+
+    def _step_pivot_align(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        return self._step_carry_transport(world, own, inputs)
+
+    def _step_push(self, world: WorldModel, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
+        return self._step_carry_transport(world, own, inputs)
+
+    def _resolve_carry_goal(
+        self,
+        cube: CubeObservation | None,
+        inputs: CycleInputs,
+    ) -> Point2D:
+        if self._push_strategy == PushStrategy.TWO_STAGE_EXTRACT:
+            return self._push_goal_xy
         if cube is not None:
-            goal_xy = resolve_push_goal_xy(
+            return resolve_push_goal_xy(
                 (cube.x_m, cube.y_m),
                 pre_zone_xy=self._cfg.mission.pre_zone_xy,
                 delivery_slot_xy=inputs.delivery_slot_xy,
             )
-        else:
-            goal_xy = self._cfg.mission.pre_zone_xy
+        return self._cfg.mission.pre_zone_xy
+
+    def _step_carry_transport(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        cubes = world.all_cubes(inputs.now_s)
+        cube = find_tracked_cube(
+            cubes,
+            target_id=self.target_cube_id,
+            target_color=self._cfg.mission.target_color,
+            last_xy=self._last_cube_xy,
+        )
+        goal_xy = self._resolve_carry_goal(cube, inputs)
         self._path = ((own.x_m, own.y_m), goal_xy)
         self._approach_pose = Pose2D(goal_xy[0], goal_xy[1], 0.0)
 
         if cube is None:
-            return self._handle_occluded_push(own, goal_xy, inputs.now_s)
+            return self._handle_occluded_push(own, goal_xy, inputs)
 
         self._cube_occluded_since_s = None
+        self._front_occluded_since_s = None
         self.target_cube_id = cube.cube_id
         self._last_cube_xy = (cube.x_m, cube.y_m)
-        if not is_cube_in_scoop(own, (cube.x_m, cube.y_m)):
-            return self._start_recover(own, inputs.now_s)
+        is_seating = self._carry_phase == CarryPhase.SEAT
+        if is_seating:
+            if self._seat_started_s is None:
+                self._seat_started_s = inputs.now_s
+            if inputs.now_s - self._seat_started_s >= SEAT_MAX_DURATION_S:
+                return self._start_recover(own, inputs.now_s, reason="seat_timeout")
+        in_scoop = (
+            is_cube_in_scoop(
+                own,
+                (cube.x_m, cube.y_m),
+                max_ahead_m=APPROACH_CAPTURE_MAX_AHEAD_M,
+            )
+            if is_seating
+            else is_cube_in_scoop(own, (cube.x_m, cube.y_m))
+        )
+        if not in_scoop:
+            return self._start_recover(own, inputs.now_s, reason="cube_slipped")
 
         at_pre_zone_x = cube.x_m >= PRE_ZONE_X_M - self._cfg.pre_zone_arrival_m
         at_goal = (
             math.hypot(goal_xy[0] - cube.x_m, goal_xy[1] - cube.y_m)
             <= self._cfg.pre_zone_arrival_m
         )
+        if self._push_strategy == PushStrategy.TWO_STAGE_EXTRACT and at_goal:
+            return self._finish_extract_stage(inputs.now_s)
         if at_pre_zone_x or at_goal:
             self.state = PlannerState.REQUEST_ZONE
             return self._step_request_zone(world, own, inputs)
 
-        push_res = compute_cube_guided_push(
+        active_line_start = (
+            self._push_line_start
+            if self._carry_phase == CarryPhase.PUSH
+            else (cube.x_m, cube.y_m)
+        )
+        allow_lane_strafe = (
+            self._push_strategy in (PushStrategy.STRAFE_TO_LANE, PushStrategy.CAPTURE_AND_PIVOT)
+            and self._carry_phase != CarryPhase.PUSH
+        ) or self.state == PlannerState.STRAFE_ALIGN
+        red_xy = tuple((c.x_m, c.y_m) for c in cubes if c.color == CubeColor.RED)
+        carry_cfg = CarryConfig(
+            lane_y_m=self._strafe_lane_y_m or self._cfg.mission.pre_zone_xy[1],
+            allow_lane_strafe=allow_lane_strafe,
+            strafe_speed_mps=self._cfg.cube_strafe_speed_mps,
+            strafe_hold_vx_mps=self._cfg.cube_strafe_hold_vx_mps,
+            motion_cfg=self._cfg.motion,
+            arena_cfg=self._cfg.mission.planner.arena,
+        )
+        dec = compute_carry_cmd(
             own,
             (cube.x_m, cube.y_m),
             goal_xy,
-            line_start_xy=self._push_line_start,
-            config=self._cfg.motion,
+            config=carry_cfg,
+            red_cubes_xy=red_xy,
+            peer_pose=world.peer_pose(inputs.now_s),
+            line_start_xy=active_line_start,
+            active_phase=self._carry_phase,
         )
-        if push_res.should_abort:
-            return self._start_recover(own, inputs.now_s)
+        if dec.should_abort:
+            return self._start_recover(own, inputs.now_s, reason="carry_abort")
 
-        cmd = push_res.cmd
-        if inputs.front_cube is not None:
+        return self._apply_carry_decision(dec, own=own, cube=cube, inputs=inputs)
+
+    def _finish_extract_stage(self, now_s: float) -> CycleOutput:
+        self._push_strategy = PushStrategy.DIRECT_PUSH
+        self._push_goal_xy = self._cfg.mission.pre_zone_xy
+        self._approach_pose = None
+        self._path = ()
+        self._just_recovered = True
+        self._cube_occluded_since_s = None
+        self._reset_approach_tracking()
+        self.state = PlannerState.GO_TO_APPROACH
+        self._motion.reset()
+        return self._emit(pure_straight(-self._cfg.recover_speed_mps), now_s)
+
+    def _apply_carry_pivot(
+        self,
+        own: Pose2D,
+        cmd: VelocityCmd,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        self._strafe_started_s = None
+        if self._pivot_started_s is None:
+            self._pivot_started_s = inputs.now_s
+        if inputs.now_s - self._pivot_started_s >= CUBE_PIVOT_MAX_S:
+            return self._start_recover(own, inputs.now_s)
+        self.state = PlannerState.PIVOT_ALIGN
+        self._carry_phase = CarryPhase.PIVOT
+        return self._emit(cmd, inputs.now_s)
+
+    def _apply_carry_decision(
+        self,
+        dec: CarryDecision,
+        *,
+        own: Pose2D,
+        cube: CubeObservation,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        phase = dec.phase
+        cmd = dec.cmd
+        if phase == CarryPhase.SEAT:
+            if self._seat_started_s is None:
+                self._seat_started_s = inputs.now_s
+            self._carry_phase = CarryPhase.SEAT
+            self.state = PlannerState.PUSH
+            return self._emit(cmd, inputs.now_s)
+
+        self._seat_started_s = None
+        if phase == CarryPhase.PIVOT:
+            return self._apply_carry_pivot(own, cmd, inputs)
+
+        if phase in (CarryPhase.UNSTICK, CarryPhase.STRAFE):
+            self._pivot_started_s = None
+            if self._strafe_started_s is None:
+                self._strafe_started_s = inputs.now_s
+            if inputs.now_s - self._strafe_started_s < STRAFE_ALIGN_MAX_S:
+                self.state = PlannerState.STRAFE_ALIGN
+                self._carry_phase = phase
+                return self._emit(cmd, inputs.now_s)
+            if phase == CarryPhase.UNSTICK:
+                return self._start_recover(own, inputs.now_s)
+            phase = CarryPhase.PUSH
+            cmd = pure_straight(self._cfg.motion.push_speed_mps)
+
+        if self._carry_phase != CarryPhase.PUSH:
+            self._push_line_start = (cube.x_m, cube.y_m)
+            self._push_started_s = inputs.now_s
+        if self._push_started_s is None:
+            self._push_started_s = inputs.now_s
+        self._pivot_started_s = None
+        self._strafe_started_s = None
+        self._carry_phase = phase
+        self.state = PlannerState.PUSH
+        is_initial_engage = inputs.now_s - self._push_started_s <= FRONT_CAM_ENGAGE_MAX_S
+        if is_initial_engage and inputs.front_cube is not None:
             vy_mps = compute_front_alignment_vy(inputs.front_cube)
             if vy_mps != 0.0:
                 cmd = VelocityCmd(cmd.vx_mps, vy_mps, cmd.wz_radps)
         return self._emit(cmd, inputs.now_s)
 
-    def _handle_occluded_push(self, own: Pose2D, goal_xy: Point2D, now_s: float) -> CycleOutput:
-        if self._cube_occluded_since_s is None:
-            self._cube_occluded_since_s = now_s
-        if now_s - self._cube_occluded_since_s > self._cfg.scoop_occlusion_grace_s:
-            return self._start_recover(own, now_s)
-
+    def _handle_occluded_push(
+        self,
+        own: Pose2D,
+        goal_xy: Point2D,
+        inputs: CycleInputs,
+    ) -> CycleOutput:
+        now_s = inputs.now_s
         occluded_reach_m = self._cfg.pre_zone_arrival_m + self._cfg.recover_backup_m
         if math.hypot(goal_xy[0] - own.x_m, goal_xy[1] - own.y_m) <= occluded_reach_m:
             self.state = PlannerState.REQUEST_ZONE
             return self._emit(ZERO_VELOCITY_CMD, now_s, want_zone=True)
+
+        if inputs.front_cube is not None and inputs.front_cube.is_visible:
+            if self._front_occluded_since_s is None:
+                self._front_occluded_since_s = now_s
+            if now_s - self._front_occluded_since_s > FRONT_CAM_OCCLUDED_PUSH_MAX_S:
+                self._front_occluded_since_s = None
+                return self._start_recover(own, now_s, reason="front_occluded_timeout")
+            self._cube_occluded_since_s = None
+            vy_mps = compute_front_alignment_vy(inputs.front_cube)
+            self.state = PlannerState.PUSH
+            return self._emit(
+                VelocityCmd(self._cfg.motion.push_speed_mps, vy_mps, 0.0),
+                now_s,
+            )
+
+        self._front_occluded_since_s = None
+        if self._cube_occluded_since_s is None:
+            self._cube_occluded_since_s = now_s
+        if now_s - self._cube_occluded_since_s > self._cfg.scoop_occlusion_grace_s:
+            return self._start_recover(own, now_s, reason="push_occluded")
 
         return self._emit(pure_straight(self._cfg.motion.push_speed_mps), now_s)
 
@@ -518,17 +1322,32 @@ class CollectorStateMachine:
                 want_zone=False,
             )
 
+        arena = self._cfg.mission.planner.arena
+        min_safe_y_m = arena.zone_entry_min_y_m + DELIVER_ENTRY_Y_INSET_M
+        max_safe_y_m = arena.zone_entry_max_y_m - DELIVER_ENTRY_Y_INSET_M
+        is_at_entry_edge = (
+            own.x_m >= PRE_ZONE_X_M - self._cfg.pre_zone_arrival_m
+            and arena.zone_min_y_m <= own.y_m <= arena.zone_max_y_m
+            and (own.y_m < min_safe_y_m or own.y_m > max_safe_y_m)
+        )
+        if is_at_entry_edge:
+            center_cmd = self._safe_strafe_toward_y(own, target_slot[1])
+            if center_cmd is not None:
+                return self._emit(center_cmd, inputs.now_s, want_zone=False)
+
         return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, want_zone=True)
 
     def _step_deliver(self, world: WorldModel, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
         slot = self._delivery_slot
         self._path = ((own.x_m, own.y_m), slot)
         self._approach_pose = Pose2D(slot[0], slot[1], 0.0)
+        cubes = world.all_cubes(inputs.now_s)
         cube = find_tracked_cube(
-            world.all_cubes(inputs.now_s),
+            cubes,
             target_id=self.target_cube_id,
             target_color=self._cfg.mission.target_color,
             last_xy=self._last_cube_xy,
+            allow_in_zone=True,
         )
         commit_x_m = max(ZONE_GREEN_LINE_X_M + DELIVER_ZONE_COMMIT_DEPTH_M, slot[0])
         if cube is not None:
@@ -553,13 +1372,39 @@ class CollectorStateMachine:
                 self._deliver_saw_cube_in_scoop = False
                 return self._start_recover(own, inputs.now_s)
             self._deliver_saw_cube_in_scoop = True
+        elif inputs.front_cube is not None and inputs.front_cube.is_visible:
+            # Onboard front camera still sees the target cube inside the scoop.
+            self._cube_occluded_since_s = None
+            self._deliver_saw_cube_in_scoop = True
         else:
             if self._cube_occluded_since_s is None:
                 self._cube_occluded_since_s = inputs.now_s
-            if (
+            is_occlusion_timed_out = (
                 inputs.now_s - self._cube_occluded_since_s > DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S
                 and own.x_m < self._cfg.deliver_max_robot_x_m
-            ):
+            )
+            if is_occlusion_timed_out:
+                zone_cube = self._find_delivered_zone_cube(
+                    cubes,
+                    slot=slot,
+                    commit_x_m=commit_x_m,
+                )
+                if zone_cube is not None:
+                    self._deliver_cube_confirmed = True
+                    self.target_cube_id = zone_cube.cube_id
+                    self._last_cube_xy = (zone_cube.x_m, zone_cube.y_m)
+                    return self._enter_leave(
+                        own,
+                        inputs,
+                        world=world,
+                        cube=zone_cube,
+                        reason="zone_reid",
+                    )
+                LOGGER.warning(
+                    "DELIVER -> RECOVER (occluded): own_x=%.3fm cube_id=%d",
+                    own.x_m,
+                    self.target_cube_id,
+                )
                 self._deliver_cube_confirmed = False
                 out = self._start_recover(own, inputs.now_s)
                 return CycleOutput(
@@ -580,8 +1425,51 @@ class CollectorStateMachine:
                 reason="robot_max_x",
             )
 
+        return self._step_deliver_motion(
+            world,
+            own,
+            inputs,
+            cube=cube,
+            slot=slot,
+        )
+
+    def _step_deliver_motion(
+        self,
+        world: WorldModel,
+        own: Pose2D,
+        inputs: CycleInputs,
+        *,
+        cube: CubeObservation | None,
+        slot: Point2D,
+    ) -> CycleOutput:
         desired_rad = math.atan2(slot[1] - own.y_m, slot[0] - own.x_m)
         err_rad = wrap_angle(desired_rad - own.theta_rad)
+        arena = self._cfg.mission.planner.arena
+        if own.x_m >= DELIVER_NO_TURN_X_M and is_scoop_in_protected_zone(own, config=arena):
+            heading_err_rad = abs(wrap_angle(own.theta_rad))
+            is_outside_corridor_y = not (ZONE_MIN_Y_M <= own.y_m <= ZONE_MAX_Y_M)
+            is_severely_misaligned = heading_err_rad > DELIVER_ABORT_HEADING_ERR_RAD or (
+                is_outside_corridor_y and abs(err_rad) > DELIVER_ABORT_HEADING_ERR_RAD
+            )
+            if is_severely_misaligned:
+                self._deliver_cube_confirmed = False
+                return self._enter_leave(
+                    own,
+                    inputs,
+                    world=world,
+                    cube=cube,
+                    reason="heading_abort",
+                )
+            return self._emit(
+                pure_straight(self._cfg.motion.push_speed_mps),
+                inputs.now_s,
+                want_zone=True,
+            )
+
+        recenter_cmd = self._deliver_entry_recenter_cmd(own, slot)
+        if recenter_cmd is not None:
+            return self._emit(recenter_cmd, inputs.now_s, want_zone=True)
+
         if abs(err_rad) > self._cfg.deliver_align_tol_rad:
             return self._emit(
                 pure_turn(err_rad, DEFAULT_DELIVER_TURN_RADPS),
@@ -606,6 +1494,49 @@ class CollectorStateMachine:
             want_zone=True,
         )
 
+    def _safe_strafe_toward_y(self, own: Pose2D, target_y_m: float) -> VelocityCmd | None:
+        """Returns a footprint-safe lateral strafe command centering toward target_y_m."""
+        arena = self._cfg.mission.planner.arena
+        vy_dir = 1.0 if target_y_m >= own.y_m else -1.0
+        hold_strafe = VelocityCmd(
+            self._cfg.cube_strafe_hold_vx_mps,
+            vy_dir * self._cfg.cube_strafe_speed_mps,
+            0.0,
+        )
+        guarded_hold = guard_arena_footprint(hold_strafe, own, config=arena)
+        if guarded_hold != ZERO_VELOCITY_CMD:
+            return guarded_hold
+
+        bare_strafe = VelocityCmd(0.0, vy_dir * self._cfg.cube_strafe_speed_mps, 0.0)
+        guarded_bare = guard_arena_footprint(bare_strafe, own, config=arena)
+        if guarded_bare != ZERO_VELOCITY_CMD:
+            return guarded_bare
+        return None
+
+    def _deliver_entry_recenter_cmd(
+        self,
+        own: Pose2D,
+        slot: Point2D,
+    ) -> VelocityCmd | None:
+        """Aligns heading to +x and strafes into Perry's entry y-band near the notch."""
+        arena = self._cfg.mission.planner.arena
+        is_in_entry_y = arena.zone_entry_min_y_m <= own.y_m <= arena.zone_entry_max_y_m
+        if is_in_entry_y or own.x_m < PRE_ZONE_X_M:
+            return None
+
+        heading_err_rad = wrap_angle(-own.theta_rad)
+        is_turn_needed = (
+            abs(heading_err_rad) > self._cfg.deliver_align_tol_rad
+            and not is_scoop_in_protected_zone(own, config=arena)
+        )
+        if is_turn_needed:
+            turn_cmd = pure_turn(heading_err_rad, DEFAULT_DELIVER_TURN_RADPS)
+            guarded_turn = guard_arena_footprint(turn_cmd, own, config=arena)
+            if abs(guarded_turn.wz_radps) > POINT_EPSILON_M:
+                return guarded_turn
+
+        return self._safe_strafe_toward_y(own, slot[1])
+
     def _enter_leave(
         self,
         own: Pose2D,
@@ -627,13 +1558,18 @@ class CollectorStateMachine:
         return self._step_leave(world, own, inputs)
 
     def _step_leave(self, world: WorldModel, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
-        is_left_event = world.has_virtual_event(VirtualSensorEvent.LEFT_ZONE.value, inputs.now_s)
+        if self._leave_started_s is None:
+            self._leave_started_s = inputs.now_s
         is_clear = own.x_m <= self._cfg.leave_clear_x_m and not world.is_own_in_zone(inputs.now_s)
-        if is_clear or is_left_event:
+        is_timed_out = (inputs.now_s - self._leave_started_s) >= self._cfg.leave_max_s
+        if is_clear or is_timed_out:
             delivered = self._verify_delivery(world, own, inputs.now_s)
             color = self._cfg.mission.target_color if delivered else None
             if delivered:
                 self.delivered_count += 1
+            self._recover_retries.pop(self.target_cube_id, None)
+            self._line_escape_counts.pop(self.target_cube_id, None)
+            self._last_target_release_reason = "delivered" if delivered else "leave_unconfirmed"
             self.reset()
             return self._emit(
                 ZERO_VELOCITY_CMD,
@@ -642,8 +1578,6 @@ class CollectorStateMachine:
                 delivered_color=color,
             )
 
-        if self._leave_started_s is None:
-            self._leave_started_s = inputs.now_s
         if inputs.now_s - self._leave_started_s < self._cfg.leave_settle_s:
             return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, want_zone=True)
 
@@ -652,21 +1586,32 @@ class CollectorStateMachine:
     def _step_recover(self, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
         if self._recover_start_xy is None:
             self._recover_start_xy = (own.x_m, own.y_m)
+        if self._recover_started_s is None:
+            self._recover_started_s = inputs.now_s
         backed_m = math.hypot(
             own.x_m - self._recover_start_xy[0],
             own.y_m - self._recover_start_xy[1],
         )
-        is_done = backed_m >= self._cfg.recover_backup_m or not is_point_in_safe_arena(
+        is_timed_out = (inputs.now_s - self._recover_started_s) >= self._cfg.recover_timeout_s
+        is_outside_safe = not is_point_in_safe_arena(
             (own.x_m, own.y_m),
             config=self._cfg.mission.planner.arena,
         )
+        is_done = backed_m >= self._cfg.recover_backup_m or is_timed_out or is_outside_safe
         if is_done:
             self._recover_start_xy = None
+            self._recover_started_s = None
             retries = self._recover_retries.get(self.target_cube_id, 0) + 1
             self._recover_retries[self.target_cube_id] = retries
             if retries >= self._cfg.max_recover_retries:
-                self._exclude_target(inputs.now_s)
+                self._exclude_target(inputs.now_s, reason="recover_exhausted")
             else:
+                self._just_recovered = True
+                self._cube_occluded_since_s = None
+                self._approach_pose = None
+                self._approach_plan_cube_xy = None
+                self._path = ()
+                self._reset_approach_tracking()
                 self.state = PlannerState.GO_TO_APPROACH
             return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
 
@@ -690,13 +1635,63 @@ class CollectorStateMachine:
             self._line_turn_dir = 1.0 if wrap_angle(to_center - own.theta_rad) >= 0.0 else -1.0
         self._motion.reset()
 
+    def _resume_same_target_approach(self) -> None:
+        """Clears transient path/carry state while retaining target_cube_id."""
+        self._just_recovered = True
+        self._cube_occluded_since_s = None
+        self._front_occluded_since_s = None
+        self._approach_pose = None
+        self._approach_plan_cube_xy = None
+        self._path = ()
+        self._seat_started_s = None
+        self._strafe_started_s = None
+        self._pivot_started_s = None
+        self._carry_phase = CarryPhase.PUSH
+        self._approach_blocked_since_s = None
+        self._reset_approach_tracking()
+        self.state = PlannerState.GO_TO_APPROACH
+
     def _finish_line_escape(self, own: Pose2D | None, inputs: CycleInputs) -> CycleOutput:
         self._line_started_s = None
         self._line_backup_started_s = None
         self._line_white_since_s = None
         self._line_turn_started_s = None
-        if self.state != PlannerState.LEAVE:
-            self.reset()
+        if self.state == PlannerState.LEAVE:
+            if own is None:
+                self.state = PlannerState.STOPPED
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+
+        is_close_approach = (
+            own is not None
+            and self._approach_pose is not None
+            and math.hypot(
+                self._approach_pose.x_m - own.x_m,
+                self._approach_pose.y_m - own.y_m,
+            )
+            <= APPROACH_CLOSE_CAPTURE_DIST_M
+        )
+        is_committed_target = self.target_cube_id > 0 and (
+            self.state
+            in (
+                PlannerState.PUSH,
+                PlannerState.STRAFE_ALIGN,
+                PlannerState.PIVOT_ALIGN,
+                PlannerState.RECOVER,
+            )
+            or is_close_approach
+        )
+        if own is not None and is_committed_target:
+            escapes = self._line_escape_counts.get(self.target_cube_id, 0) + 1
+            self._line_escape_counts[self.target_cube_id] = escapes
+            if escapes < MAX_LINE_ESCAPES_PER_TARGET:
+                self._resume_same_target_approach()
+                return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+            self._exclude_target(inputs.now_s, reason="line_escape_limit")
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+
+        if self.target_cube_id > 0:
+            self._last_target_release_reason = "line_escape"
+        self.reset()
         if own is None:
             self.state = PlannerState.STOPPED
         return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
@@ -780,12 +1775,41 @@ class CollectorStateMachine:
             final_heading_rad=final_heading if is_final else None,
         )
 
+    def _find_delivered_zone_cube(
+        self,
+        cubes: tuple[CubeObservation, ...],
+        *,
+        slot: Point2D,
+        commit_x_m: float,
+    ) -> CubeObservation | None:
+        ref_xy = self._last_cube_xy or slot
+        for cube in cubes:
+            if cube.color != self._cfg.mission.target_color:
+                continue
+            is_committed = (
+                is_cube_in_delivery_zone((cube.x_m, cube.y_m))
+                and cube.x_m >= commit_x_m
+            )
+            if not is_committed:
+                continue
+            dist_slot_m = math.hypot(cube.x_m - slot[0], cube.y_m - slot[1])
+            dist_last_m = math.hypot(cube.x_m - ref_xy[0], cube.y_m - ref_xy[1])
+            is_near_target = (
+                dist_slot_m <= DEFAULT_RECOVER_REID_RADIUS_M
+                or dist_last_m <= DEFAULT_RECOVER_REID_RADIUS_M
+            )
+            if is_near_target:
+                return cube
+        return None
+
     def _verify_delivery(self, world: WorldModel, own: Pose2D, now_s: float) -> bool:
+        cubes = world.all_cubes(now_s)
         cube = find_tracked_cube(
-            world.all_cubes(now_s),
+            cubes,
             target_id=self.target_cube_id,
             target_color=self._cfg.mission.target_color,
             last_xy=self._last_cube_xy,
+            allow_in_zone=True,
         )
         if cube is not None:
             if (
@@ -793,8 +1817,19 @@ class CollectorStateMachine:
                 and cube.x_m >= ZONE_GREEN_LINE_X_M + DELIVER_ZONE_COMMIT_DEPTH_M
             ):
                 return True
-            if is_cube_in_scoop(own, (cube.x_m, cube.y_m), max_ahead_m=0.30):
+            if is_cube_in_scoop(
+                own,
+                (cube.x_m, cube.y_m),
+                max_ahead_m=ZONE_VERIFY_MAX_AHEAD_M,
+            ):
                 return False
+        zone_cube = self._find_delivered_zone_cube(
+            cubes,
+            slot=self._delivery_slot,
+            commit_x_m=ZONE_GREEN_LINE_X_M + DELIVER_ZONE_COMMIT_DEPTH_M,
+        )
+        if zone_cube is not None:
+            return True
         return self._deliver_cube_confirmed
 
     def _handle_blocked_approach(
@@ -805,9 +1840,15 @@ class CollectorStateMachine:
         red_xy: tuple[Point2D, ...],
         now_s: float,
     ) -> CycleOutput:
+        if self._approach_blocked_since_s is None:
+            self._approach_blocked_since_s = now_s
+        blocked_s = now_s - self._approach_blocked_since_s
+        if blocked_s < APPROACH_BLOCKED_DEBOUNCE_S:
+            return self._emit(ZERO_VELOCITY_CMD, now_s)
+
         cube_xy = (cube.x_m, cube.y_m)
         is_static_ok = (
-            compute_approach_pose(
+            select_omni_approach_pose(
                 cube_xy,
                 push_goal_xy,
                 red_cubes_xy=red_xy,
@@ -817,12 +1858,14 @@ class CollectorStateMachine:
         )
         if is_static_ok:
             LOGGER.info(
-                "Releasing cube #%d while peer blocks approach.",
+                "Releasing cube #%d after blocked approach (%.2fs).",
                 cube.cube_id,
+                blocked_s,
             )
+            self._last_target_release_reason = "blocked_timeout"
             self.reset()
         else:
-            self._exclude_target(now_s)
+            self._exclude_target(now_s, reason="blocked_static")
         return self._emit(ZERO_VELOCITY_CMD, now_s)
 
     def _reset_approach_tracking(self) -> None:
@@ -831,6 +1874,7 @@ class CollectorStateMachine:
         self._approach_ref_theta_rad = None
         self._approach_no_progress_s = 0.0
         self._last_approach_tick_s = None
+        self._approach_blocked_since_s = None
 
     def _check_approach_stalled(
         self,
@@ -867,21 +1911,34 @@ class CollectorStateMachine:
         is_close_stalled = (
             self._approach_started_s is not None
             and now_s - self._approach_started_s >= DEFAULT_APPROACH_STALL_TIMEOUT_S
+            and self._approach_no_progress_s >= DEFAULT_APPROACH_STALL_TIMEOUT_S / 2.0
             and dist_m <= 2.0 * self._cfg.motion.pos_tolerance_m
         )
         return is_close_stalled or self._approach_no_progress_s >= DEFAULT_APPROACH_STALL_TIMEOUT_S
 
-    def _start_recover(self, own: Pose2D, now_s: float) -> CycleOutput:
+    def _start_recover(
+        self,
+        own: Pose2D,
+        now_s: float,
+        *,
+        reason: str = "recover",
+    ) -> CycleOutput:
+        LOGGER.info("Entering RECOVER (%s): target_cube=%d", reason, self.target_cube_id)
         self.state = PlannerState.RECOVER
         self._recover_start_xy = (own.x_m, own.y_m)
+        self._recover_started_s = now_s
+        self._just_recovered = False
         self._cube_occluded_since_s = None
+        self._front_occluded_since_s = None
         self._motion.reset()
         return self._emit(pure_straight(-self._cfg.recover_speed_mps), now_s)
 
-    def _exclude_target(self, now_s: float) -> None:
+    def _exclude_target(self, now_s: float, *, reason: str = "excluded") -> None:
         if self.target_cube_id > 0:
             self._excluded_until_s[self.target_cube_id] = now_s + self._cfg.exclusion_ttl_s
             self._recover_retries.pop(self.target_cube_id, None)
+            self._line_escape_counts.pop(self.target_cube_id, None)
+            self._last_target_release_reason = reason
         self.reset()
 
     def _prune_exclusions(self, now_s: float) -> None:

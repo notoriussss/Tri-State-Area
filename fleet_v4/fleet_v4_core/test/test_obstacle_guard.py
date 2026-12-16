@@ -212,3 +212,61 @@ def test_should_ignore_zone_radar_obstacle_during_granted_deliver() -> None:
 
     assert decision.level == ObstacleLevel.CLEAR
     assert decision.cmd == VelocityCmd(0.12, 0.0, 0.0)
+
+
+def test_should_block_pivot_rotation_that_sweeps_scoop_into_adjacent_red_cube() -> None:
+    guard = ObstacleGuard(ObstacleGuardConfig(stop_radius_m=0.12))
+    pose = Pose2D(0.40, 0.35, 0.0)
+    reds = ((0.47, 0.42),)  # front-left (+45 deg, ~0.10 m)
+
+    decision = guard.filter(
+        VelocityCmd(0.0, 0.0, 0.75),
+        now_s=1.0,
+        own_pose=pose,
+        red_cubes_xy=reds,
+    )
+
+    assert decision.level == ObstacleLevel.STOP
+    assert decision.cmd == ZERO_VELOCITY_CMD
+
+
+def test_should_allow_pivot_rotation_away_from_adjacent_red_cube() -> None:
+    guard = ObstacleGuard(ObstacleGuardConfig(stop_radius_m=0.12))
+    pose = Pose2D(0.40, 0.35, 0.0)
+    reds = ((0.47, 0.42),)  # front-left
+    away_spin = VelocityCmd(0.0, 0.0, -0.75)
+
+    decision = guard.filter(away_spin, now_s=1.0, own_pose=pose, red_cubes_xy=reds)
+
+    assert decision.cmd == away_spin
+
+
+def test_should_block_lateral_strafe_toward_close_peer_robot() -> None:
+    guard = ObstacleGuard()
+    own = Pose2D(0.60, 0.30, 0.0)
+    peer_left = Pose2D(0.60, 0.50, 0.0)
+
+    decision = guard.filter(
+        VelocityCmd(0.0, 0.08, 0.0),
+        now_s=1.0,
+        own_pose=own,
+        peer_pose=peer_left,
+    )
+
+    assert decision.level == ObstacleLevel.STOP
+    assert decision.cmd == ZERO_VELOCITY_CMD
+
+
+def test_should_trigger_retreat_if_blocked_rotation_persists_past_stop_timeout() -> None:
+    cfg = ObstacleGuardConfig(stop_radius_m=0.12, stop_timeout_s=2.0, retreat_speed_mps=0.09)
+    guard = ObstacleGuard(cfg)
+    pose = Pose2D(0.50, 0.35, 0.0)
+    reds = ((0.57, 0.42),)
+    turn_cmd = VelocityCmd(0.0, 0.0, 0.75)
+
+    first = guard.filter(turn_cmd, now_s=10.0, own_pose=pose, red_cubes_xy=reds)
+    after_timeout = guard.filter(turn_cmd, now_s=12.1, own_pose=pose, red_cubes_xy=reds)
+
+    assert first.cmd == ZERO_VELOCITY_CMD and not first.is_retreating
+    assert after_timeout.is_retreating
+    assert after_timeout.cmd.vx_mps < 0.0

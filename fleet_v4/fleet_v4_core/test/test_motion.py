@@ -19,6 +19,7 @@ from fleet_v4_core.motion import (
     StarMotionController,
     compute_cube_guided_push,
     compute_star_step,
+    pure_diagonal,
     pure_strafe,
     pure_straight,
     pure_turn,
@@ -183,3 +184,54 @@ def test_should_produce_sufficient_wheel_ratio_for_mecanum_turn_floor() -> None:
 
     assert phase == StarMotionPhase.TURN
     assert max(abs(val) for val in ratios.values()) >= 0.23
+
+
+def test_should_return_pure_diagonal_command_without_rotation() -> None:
+    cmd = pure_diagonal(0.20, 0.20, 0.10)
+
+    assert cmd.vx_mps > 0.0
+    assert cmd.vy_mps > 0.0
+    assert cmd.wz_radps == 0.0
+    assert math.isclose(math.hypot(cmd.vx_mps, cmd.vy_mps), 0.10)
+
+
+def test_should_use_diagonal_without_rotating_for_short_aligned_offset() -> None:
+    cmd, phase = compute_star_step(
+        Pose2D(0.50, 0.30, 0.0),
+        (0.68, 0.44),
+        allow_strafe_align=False,
+        final_heading_rad=0.0,
+    )
+
+    assert phase == StarMotionPhase.DIAGONAL
+    assert cmd.vx_mps > 0.0
+    assert cmd.vy_mps > 0.0
+    assert cmd.wz_radps == 0.0
+
+
+def test_should_use_pure_strafe_without_rotating_for_pure_lateral_short_offset() -> None:
+    cmd, phase = compute_star_step(
+        Pose2D(0.50, 0.30, 0.0),
+        (0.51, 0.42),
+        allow_strafe_align=False,
+        final_heading_rad=0.0,
+    )
+
+    assert phase == StarMotionPhase.STRAFE
+    assert cmd.vx_mps == 0.0
+    assert cmd.vy_mps > 0.0
+    assert cmd.wz_radps == 0.0
+
+
+def test_should_keep_turn_then_straight_for_long_segment() -> None:
+    cmd, phase = compute_star_step(
+        Pose2D(0.20, 0.20, 0.0),
+        (0.85, 0.55),
+        allow_strafe_align=False,
+        final_heading_rad=0.0,
+    )
+
+    assert phase == StarMotionPhase.TURN
+    assert cmd.vx_mps == 0.0
+    assert cmd.vy_mps == 0.0
+    assert cmd.wz_radps > 0.0

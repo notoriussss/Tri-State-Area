@@ -10,7 +10,10 @@
     pre_zone_y_m: 0.40
     park_x_m: 0.26
     park_y_m: 0.48
-    red_transit_radius_m: 0.12
+    red_transit_radius_m: 0.06
+    cube_strafe_speed_mps: 0.06
+    cube_strafe_hold_vx_mps: 0.015
+    robot_rear_reach_m: 0.14
 
     control_rate_hz: 20.0
     plan_rate_hz: 5.0

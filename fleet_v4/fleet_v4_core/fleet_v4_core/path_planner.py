@@ -129,6 +129,27 @@ def plan_arena_path(
     )
 
 
+def plan_cube_push_waypoints(
+    cube_xy: Point2D,
+    push_goal_xy: Point2D,
+    *,
+    cubes: tuple[CubeObservation, ...] = (),
+    peer_pose: Pose2D | None = None,
+    excluded_cube_id: int = 0,
+    config: PathPlannerConfig | None = None,
+) -> PlannedPath:
+    """Plans A* extraction/push waypoints around red cubes and borders toward the goal."""
+    red_cubes = tuple(c for c in cubes if c.color == CubeColor.RED)
+    return plan_arena_path(
+        cube_xy,
+        push_goal_xy,
+        cubes=red_cubes,
+        peer_pose=None,
+        excluded_cube_id=excluded_cube_id,
+        config=config,
+    )
+
+
 def plan_preview_to_best_cube(
     own_pose: Pose2D,
     cubes: tuple[CubeObservation, ...],

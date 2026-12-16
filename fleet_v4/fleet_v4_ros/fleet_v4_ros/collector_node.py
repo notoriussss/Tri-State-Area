@@ -19,6 +19,7 @@ from fleet_v4_core.coordination import (
     CoordinationDecision,
     PeerCoordinator,
 )
+from fleet_v4_core.footprint_guard import guard_arena_footprint
 from fleet_v4_core.hal_line import adc_counts_to_mv
 from fleet_v4_core.hal_watchdog import HalWatchdog
 from fleet_v4_core.manual_control import ManualControlConfig, ManualControlState
@@ -29,6 +30,7 @@ from fleet_v4_core.state_machine import CollectorStateMachine, CycleInputs, Stat
 from fleet_v4_core.types import PlanSnapshot, Pose2D, RobotStatusSnapshot
 from fleet_v4_core.world_model import WorldModel, WorldModelConfig
 from fleet_v4_core.zone_client import select_free_delivery_slot
+from fleet_v4_core.zone_rotation_guard import guard_zone_rotation
 from multirobot_interfaces.msg import RobotState
 from rclpy.node import Node
 from std_msgs.msg import String
@@ -141,7 +143,17 @@ class CollectorNode(Node):
             ),
             planner=planner_cfg,
         )
-        return CollectorStateMachine(StateMachineConfig(mission=mission_cfg))
+        return CollectorStateMachine(
+            StateMachineConfig(
+                mission=mission_cfg,
+                cube_strafe_speed_mps=float(
+                    self.get_parameter("cube_strafe_speed_mps").value
+                ),
+                cube_strafe_hold_vx_mps=float(
+                    self.get_parameter("cube_strafe_hold_vx_mps").value
+                ),
+            )
+        )
 
     def _create_ros_interfaces(self) -> None:
         self._pub_plan = self.create_publisher(
@@ -223,8 +235,15 @@ class CollectorNode(Node):
         self._last_tick_s = now_s
         self._apply_mode_request(now_s)
         line_detected = self._hal.sample_line()
-        own_pose = self._world_model.own_pose(now_s)
+        world_age_s = self._world_model.world_age_s(now_s)
+        own_pose = self._world_model.own_pose(
+            now_s,
+            last_cmd=self._hal.last_motion_cmd,
+            latency_s=world_age_s if world_age_s is not None else 0.0,
+        )
         self._update_pose_lost(own_pose, now_s)
+        if own_pose is not None:
+            self._fsm.record_pose(own_pose, now_s)
 
         if not self._manual.auto_enabled:
             self._run_manual_cycle(now_s)
@@ -295,7 +314,9 @@ class CollectorNode(Node):
             self._last_guard = None
 
         if not out.allow_line_escape:
+            cmd = guard_zone_rotation(cmd, own_pose)
             cmd = limit_reverse_near_border(cmd, own_pose)
+            cmd = guard_arena_footprint(cmd, own_pose)
 
         self._hal.drive(cmd, now_s, allow_line_escape=out.allow_line_escape)
         self._zone_bridge.sync(
@@ -424,6 +445,10 @@ class CollectorNode(Node):
                 delivered_count=self._fsm.delivered_count,
                 front_camera_active=self._front_camera.is_active(now_s),
                 front_camera_text=self._front_camera.status_text(now_s),
+                pose_recovery_phase=self._fsm.pose_recovery_phase.value,
+                pose_recovery_attempts=self._fsm.pose_recovery_attempts,
+                pose_recovery_anchor_xy=self._fsm.pose_recovery_anchor_xy,
+                last_target_release_reason=self._fsm.last_target_release_reason,
             )
         )
 

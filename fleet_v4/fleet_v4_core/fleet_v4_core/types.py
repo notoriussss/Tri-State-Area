@@ -6,6 +6,21 @@ from dataclasses import (
 )
 
 from fleet_v4_core.constants import (
+    APPROACH_PEER_CLEARANCE_M,
+    ARENA_HEIGHT_M,
+    ARENA_WIDTH_M,
+    DEFAULT_APPROACH_STANDOFF_M,
+    NON_TARGET_CUBE_AVOID_RADIUS_M,
+    PEER_PLANNING_RADIUS_M,
+    RED_GUARD_CUBE_DIST_M,
+    RED_STOP_RADIUS_M,
+    SAFE_TRANSIT_MARGIN_M,
+    ZONE_ENTRY_MAX_Y_M,
+    ZONE_ENTRY_MIN_Y_M,
+    ZONE_GREEN_LINE_X_M,
+    ZONE_MAX_X_M,
+    ZONE_MAX_Y_M,
+    ZONE_MIN_Y_M,
     CubeColor,
     ObstacleLevel,
     PlannerState,
@@ -13,6 +28,27 @@ from fleet_v4_core.constants import (
 )
 
 Point2D = tuple[float, float]
+
+
+@dataclass(frozen=True)
+class ArenaMapConfig:
+    """Physical dimensions, safe border margins, and obstacle clearance radii."""
+
+    width_m: float = ARENA_WIDTH_M
+    height_m: float = ARENA_HEIGHT_M
+    safe_margin_m: float = SAFE_TRANSIT_MARGIN_M
+    zone_green_line_x_m: float = ZONE_GREEN_LINE_X_M
+    zone_max_x_m: float = ZONE_MAX_X_M
+    zone_min_y_m: float = ZONE_MIN_Y_M
+    zone_max_y_m: float = ZONE_MAX_Y_M
+    zone_entry_min_y_m: float = ZONE_ENTRY_MIN_Y_M
+    zone_entry_max_y_m: float = ZONE_ENTRY_MAX_Y_M
+    red_clearance_m: float = RED_STOP_RADIUS_M
+    non_target_clearance_m: float = NON_TARGET_CUBE_AVOID_RADIUS_M
+    peer_clearance_m: float = PEER_PLANNING_RADIUS_M
+    red_guard_dist_m: float = RED_GUARD_CUBE_DIST_M
+    approach_standoff_m: float = DEFAULT_APPROACH_STANDOFF_M
+    approach_peer_clearance_m: float = APPROACH_PEER_CLEARANCE_M
 
 
 @dataclass(frozen=True)

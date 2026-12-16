@@ -13,14 +13,17 @@ from dataclasses import dataclass
 from fleet_v4_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
+    CONTROL_RATE_HZ,
     DEFAULT_OBSTACLE_RETREAT_SPEED_MPS,
     DEFAULT_OBSTACLE_SLOW_SCALE,
     DEFAULT_OBSTACLE_STOP_TIMEOUT_S,
     DEFAULT_STAR_TURN_RADPS,
     HARDWARE_BORDER_MARGIN_M,
     OBSTACLE_HAZARD_CONE_RAD,
+    OBSTACLE_SWEEP_CONE_RAD,
     PEER_GUARD_SLOW_RADIUS_M,
     PEER_GUARD_STOP_RADIUS_M,
+    PIVOT_CLEARANCE_RADIUS_M,
     POINT_EPSILON_M,
     RED_SLOW_RADIUS_M,
     RED_STOP_RADIUS_M,
@@ -132,29 +135,91 @@ class ObstacleGuard:
             ignored_radar_kinds=ignored_kinds,
             config=self._config,
         )
-        if hazard.level == ObstacleLevel.CLEAR:
+        sweep_hazard = _resolve_sweep_hazard(
+            own_pose,
+            cmd,
+            red_cubes_xy=red_cubes_xy,
+            config=self._config,
+        )
+        if hazard.level == ObstacleLevel.CLEAR and sweep_hazard.level == ObstacleLevel.CLEAR:
             self.reset()
             return _decision_from(cmd, hazard, is_retreating=False)
 
-        if math.hypot(cmd.vx_mps, cmd.vy_mps) <= POINT_EPSILON_M:
-            self._stopped_since_s = None
-            return _decision_from(cmd, hazard, is_retreating=False)
+        safe_cmd = self._strip_unsafe_rotation(cmd, hazard, sweep_hazard=sweep_hazard)
+        active_hazard = hazard if hazard.level != ObstacleLevel.CLEAR else sweep_hazard
+        has_linear = math.hypot(safe_cmd.vx_mps, safe_cmd.vy_mps) > POINT_EPSILON_M
+        if not has_linear:
+            if safe_cmd != ZERO_VELOCITY_CMD:
+                self._stopped_since_s = None
+                return _decision_from(safe_cmd, active_hazard, is_retreating=False)
+            return self._handle_stop_level(
+                safe_cmd,
+                active_hazard,
+                now_s=now_s,
+                own_pose=own_pose,
+            )
 
-        if _is_moving_away_from_hazard(cmd, hazard.bearing_rad, self._config):
+        if hazard.level == ObstacleLevel.CLEAR or _is_moving_away_from_hazard(
+            safe_cmd,
+            hazard.bearing_rad,
+            self._config,
+        ):
             self._stopped_since_s = None
-            return _decision_from(cmd, hazard, is_retreating=False)
+            return _decision_from(safe_cmd, hazard, is_retreating=False)
 
         if hazard.level == ObstacleLevel.SLOW:
-            self._stopped_since_s = None
             scaled = VelocityCmd(
-                cmd.vx_mps * self._config.slow_scale,
-                cmd.vy_mps * self._config.slow_scale,
-                cmd.wz_radps,
+                safe_cmd.vx_mps * self._config.slow_scale,
+                safe_cmd.vy_mps * self._config.slow_scale,
+                safe_cmd.wz_radps,
             )
+            if _would_cross_stop_radius(scaled, hazard, stop_radius_m=self._config.stop_radius_m):
+                stop_hazard = HazardSummary(
+                    ObstacleLevel.STOP,
+                    hazard.kind,
+                    hazard.dist_m,
+                    hazard.bearing_rad,
+                )
+                return self._handle_stop_level(
+                    safe_cmd,
+                    stop_hazard,
+                    now_s=now_s,
+                    own_pose=own_pose,
+                )
+            self._stopped_since_s = None
             self._log_action(hazard, is_retreating=False)
             return _decision_from(scaled, hazard, is_retreating=False)
 
-        return self._handle_stop_level(cmd, hazard, now_s=now_s, own_pose=own_pose)
+        return self._handle_stop_level(safe_cmd, hazard, now_s=now_s, own_pose=own_pose)
+
+    def _strip_unsafe_rotation(
+        self,
+        cmd: VelocityCmd,
+        hazard: HazardSummary,
+        *,
+        sweep_hazard: HazardSummary,
+    ) -> VelocityCmd:
+        if abs(cmd.wz_radps) <= POINT_EPSILON_M:
+            return cmd
+
+        if sweep_hazard.level == ObstacleLevel.STOP:
+            return VelocityCmd(cmd.vx_mps, cmd.vy_mps, 0.0)
+
+        if hazard.level != ObstacleLevel.STOP:
+            return cmd
+
+        stop_radius_m = (
+            self._config.peer_stop_radius_m
+            if hazard.kind == ObstacleKind.ROBOT.value
+            else max(self._config.stop_radius_m, PIVOT_CLEARANCE_RADIUS_M)
+        )
+        is_within_scoop_sweep = hazard.dist_m <= PIVOT_CLEARANCE_RADIUS_M + stop_radius_m
+        if is_within_scoop_sweep and _does_rotation_sweep_hazard(
+            cmd.wz_radps,
+            hazard.bearing_rad,
+        ):
+            return VelocityCmd(cmd.vx_mps, cmd.vy_mps, 0.0)
+        return cmd
 
     def _handle_stop_level(
         self,
@@ -277,8 +342,9 @@ def _hazard_from_point(
         return CLEAR_HAZARD
 
     slow_radius_m, stop_radius_m = radii_m
+    effective_slow_m = max(slow_radius_m, stop_radius_m)
     dist_m = math.hypot(point_xy[0] - own_pose.x_m, point_xy[1] - own_pose.y_m)
-    if dist_m >= slow_radius_m:
+    if dist_m >= effective_slow_m:
         return CLEAR_HAZARD
 
     level = ObstacleLevel.STOP if dist_m < stop_radius_m else ObstacleLevel.SLOW
@@ -300,6 +366,41 @@ def _more_severe_hazard(first: HazardSummary, second: HazardSummary) -> HazardSu
         return CLEAR_HAZARD
 
     return first if first.dist_m <= second.dist_m else second
+
+
+def _resolve_sweep_hazard(
+    own_pose: Pose2D | None,
+    cmd: VelocityCmd,
+    *,
+    red_cubes_xy: tuple[Point2D, ...],
+    config: ObstacleGuardConfig,
+) -> HazardSummary:
+    if own_pose is None or not red_cubes_xy or abs(cmd.wz_radps) <= POINT_EPSILON_M:
+        return CLEAR_HAZARD
+
+    sweep_radius_m = max(config.stop_radius_m, PIVOT_CLEARANCE_RADIUS_M)
+    best_xy = min(
+        red_cubes_xy,
+        key=lambda xy: math.hypot(xy[0] - own_pose.x_m, xy[1] - own_pose.y_m),
+    )
+    candidate = _hazard_from_point(
+        own_pose,
+        best_xy,
+        radii_m=(sweep_radius_m, sweep_radius_m),
+        kind=ObstacleKind.RED_CUBE,
+    )
+    if candidate.level != ObstacleLevel.STOP:
+        return CLEAR_HAZARD
+    if _does_rotation_sweep_hazard(cmd.wz_radps, candidate.bearing_rad):
+        return candidate
+    return CLEAR_HAZARD
+
+
+def _does_rotation_sweep_hazard(wz_radps: float, bearing_rad: float) -> bool:
+    """Returns True when rotating by wz_radps swings the front scoop toward bearing_rad."""
+    if abs(bearing_rad) <= POINT_EPSILON_M or abs(bearing_rad) > OBSTACLE_SWEEP_CONE_RAD:
+        return False
+    return wz_radps * bearing_rad > 0.0
 
 
 def _is_moving_away_from_hazard(
@@ -362,6 +463,21 @@ def _clamp_retreat_axis(
     hits_low = next_m < margin_m and vel_mps < 0.0
     hits_high = next_m > max_m - margin_m and vel_mps > 0.0
     return 0.0 if (hits_low or hits_high) else vel_mps
+
+
+def _would_cross_stop_radius(
+    cmd: VelocityCmd,
+    hazard: HazardSummary,
+    *,
+    stop_radius_m: float,
+) -> bool:
+    """Returns True if one control tick of cmd enters stop_radius_m of a red cube."""
+    if hazard.kind != ObstacleKind.RED_CUBE.value or hazard.dist_m < 0.0:
+        return False
+    dt_s = 1.0 / CONTROL_RATE_HZ
+    rel_x_m = hazard.dist_m * math.cos(hazard.bearing_rad) - cmd.vx_mps * dt_s
+    rel_y_m = hazard.dist_m * math.sin(hazard.bearing_rad) - cmd.vy_mps * dt_s
+    return math.hypot(rel_x_m, rel_y_m) < stop_radius_m
 
 
 def _decision_from(

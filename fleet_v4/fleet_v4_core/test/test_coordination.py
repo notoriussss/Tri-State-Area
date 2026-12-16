@@ -153,7 +153,7 @@ def test_should_clear_zone_with_any_safe_step_when_sidestep_and_reverse_are_bloc
         peer,
         own_state=PlannerState.IDLE,
         now_s=2.0,
-        red_cubes_xy=((0.95, 0.53),),
+        red_cubes_xy=((0.95, 0.46),),
         peer_plan=peer_plan,
     )
 
@@ -229,3 +229,38 @@ def test_should_allow_idle_robot_to_retreat_home_past_notch_clear_x_when_perry_h
 
     assert dec.situation == TrafficSituation.CLEAR
     assert dec.must_wait is False
+
+
+def test_should_use_world_step_or_creep_clear_zone_when_pinned_diagonal_near_wall() -> None:
+    coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.PHINEAS.value))
+    own = Pose2D(0.931, 0.520, -2.557)
+    peer = Pose2D(0.678, 0.361, 0.01)
+    peer_plan = PlanSnapshot("ferb", PlannerState.DELIVER, 4, None, (), 2.0)
+
+    dec = coord.evaluate(
+        own,
+        peer,
+        own_state=PlannerState.IDLE,
+        now_s=2.0,
+        red_cubes_xy=((0.38, 0.35), (0.82, 0.56)),
+        peer_plan=peer_plan,
+    )
+
+    assert dec.action == TrafficAction.CLEAR_ZONE
+    assert dec.evasion_cmd is not None
+    assert math.hypot(dec.evasion_cmd.vx_mps, dec.evasion_cmd.vy_mps) > 0.0
+
+
+def test_should_pick_safe_deadlock_escape_when_straight_reverse_hits_wall_limit() -> None:
+    coord = PeerCoordinator(
+        CoordinationConfig(robot_name=RobotName.PHINEAS.value, deadlock_timeout_s=2.5)
+    )
+    own = Pose2D(0.742, 0.519, -0.64)
+    peer = Pose2D(0.601, 0.256, 0.27)
+
+    coord.evaluate(own, peer, own_state=PlannerState.IDLE, now_s=10.0)
+    after = coord.evaluate(own, peer, own_state=PlannerState.IDLE, now_s=12.6)
+
+    assert after.action == TrafficAction.DEADLOCK_REVERSE
+    assert after.evasion_cmd is not None
+    assert abs(after.evasion_cmd.vy_mps) > 0.0 or after.evasion_cmd.vx_mps != 0.0

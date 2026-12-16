@@ -14,6 +14,7 @@ from fleet_v4_core.constants import (
 )
 from fleet_v4_core.path_planner import (
     plan_arena_path,
+    plan_cube_push_waypoints,
     plan_preview_to_best_cube,
 )
 from fleet_v4_core.types import (
@@ -124,3 +125,27 @@ def test_should_select_lowest_cost_reachable_cube_and_skip_peer_claimed_cube() -
     assert cube_id == 2
     assert approach is not None
     assert planned.is_valid is True
+
+
+def test_should_plan_two_stage_cube_push_waypoints_around_red_obstacle() -> None:
+    cubes = (
+        CubeObservation(1, CubeColor.YELLOW, 0.42, 0.31, 0.95),
+        CubeObservation(2, CubeColor.RED, 0.62, 0.31, 0.95),
+    )
+
+    path = plan_cube_push_waypoints(
+        (0.42, 0.31),
+        (0.85, 0.31),
+        cubes=cubes,
+        excluded_cube_id=1,
+    )
+
+    assert path.is_valid is True
+    assert len(path.waypoints) >= 3
+    for idx in range(1, len(path.waypoints)):
+        seg_dist_m = distance_point_to_segment(
+            (0.62, 0.31),
+            path.waypoints[idx - 1],
+            path.waypoints[idx],
+        )
+        assert seg_dist_m >= RED_STOP_RADIUS_M

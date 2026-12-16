@@ -4,11 +4,12 @@ import math
 from dataclasses import dataclass, field
 
 from fleet_v4_core.arena_map import (
+    PushPlan,
     classify_cube_for_map,
-    compute_approach_pose,
     default_pre_zone_xy,
     is_cube_in_delivery_zone,
     resolve_push_goal_xy,
+    select_omni_approach_candidates,
 )
 from fleet_v4_core.constants import (
     DEFAULT_CLUTTER_PENALTY_M,
@@ -20,6 +21,7 @@ from fleet_v4_core.constants import (
     DEFAULT_SCOOP_MAX_LATERAL_M,
     DEFAULT_SCOOP_MIN_AHEAD_M,
     DEFAULT_TARGET_HYSTERESIS_M,
+    OMNI_APPROACH_TOP_K,
     CubeColor,
     CubeTag,
     RobotName,
@@ -28,6 +30,7 @@ from fleet_v4_core.path_planner import (
     PathPlannerConfig,
     PlannedPath,
     plan_arena_path,
+    plan_cube_push_waypoints,
 )
 from fleet_v4_core.types import (
     CubeObservation,
@@ -59,6 +62,7 @@ class MissionTarget:
     approach_pose: Pose2D
     approach_path: PlannedPath
     score_m: float
+    push_plan: PushPlan | None = None
 
 
 def default_mission_config(robot_name: str) -> MissionConfig:
@@ -94,7 +98,7 @@ def select_mission_target(
             continue
         candidate = _evaluate_candidate(
             cube,
-            own_xy,
+            own_pose,
             cubes=cubes,
             red_xy=red_xy,
             peer_pose=peer_pose,
@@ -108,9 +112,58 @@ def select_mission_target(
     return best
 
 
+def plan_omni_target_approach(
+    own_pose: Pose2D,
+    cube: CubeObservation,
+    push_goal_xy: Point2D,
+    *,
+    cubes: tuple[CubeObservation, ...],
+    red_xy: tuple[Point2D, ...],
+    peer_pose: Pose2D | None,
+    peer_path: tuple[Point2D, ...],
+    planner_cfg: PathPlannerConfig,
+    preferred_theta_rad: float | None = None,
+) -> tuple[PushPlan, PlannedPath] | None:
+    """Selects the lowest-cost 360-degree contact PushPlan with a valid A* path."""
+    cube_xy = (cube.x_m, cube.y_m)
+    cube_push_path = plan_cube_push_waypoints(
+        cube_xy,
+        push_goal_xy,
+        cubes=cubes,
+        peer_pose=peer_pose,
+        excluded_cube_id=cube.cube_id,
+        config=planner_cfg,
+    )
+    candidates = select_omni_approach_candidates(
+        cube_xy,
+        push_goal_xy,
+        own_pose=own_pose,
+        red_cubes_xy=red_xy,
+        peer_pose=peer_pose,
+        extract_waypoints=cube_push_path.waypoints if cube_push_path.is_valid else (),
+        preferred_theta_rad=preferred_theta_rad,
+        config=planner_cfg.arena,
+    )
+    own_xy = (own_pose.x_m, own_pose.y_m)
+    for push_plan in candidates[:OMNI_APPROACH_TOP_K]:
+        approach = push_plan.approach_pose
+        path = plan_arena_path(
+            own_xy,
+            (approach.x_m, approach.y_m),
+            cubes=cubes,
+            peer_pose=peer_pose,
+            peer_path=peer_path,
+            excluded_cube_id=cube.cube_id,
+            config=planner_cfg,
+        )
+        if path.is_valid:
+            return push_plan, path
+    return None
+
+
 def _evaluate_candidate(
     cube: CubeObservation,
-    own_xy: Point2D,
+    own_pose: Pose2D,
     *,
     cubes: tuple[CubeObservation, ...],
     red_xy: tuple[Point2D, ...],
@@ -136,26 +189,20 @@ def _evaluate_candidate(
         (cube.x_m, cube.y_m),
         pre_zone_xy=config.pre_zone_xy,
     )
-    approach = compute_approach_pose(
-        (cube.x_m, cube.y_m),
+    planned = plan_omni_target_approach(
+        own_pose,
+        cube,
         push_goal_xy,
-        red_cubes_xy=red_xy,
-        peer_pose=peer_pose,
-        config=config.planner.arena,
-    )
-    if approach is None:
-        return None
-    path = plan_arena_path(
-        own_xy,
-        (approach.x_m, approach.y_m),
         cubes=cubes,
+        red_xy=red_xy,
         peer_pose=peer_pose,
         peer_path=peer_path,
-        excluded_cube_id=cube.cube_id,
-        config=config.planner,
+        planner_cfg=config.planner,
     )
-    if not path.is_valid:
+    if planned is None:
         return None
+    push_plan, path = planned
+    approach = push_plan.approach_pose
     score_m = _score_candidate(
         cube,
         path.length_m,
@@ -163,7 +210,13 @@ def _evaluate_candidate(
         config=config,
         is_current=cube.cube_id == current_target_id,
     )
-    return MissionTarget(cube, approach, path, score_m)
+    return MissionTarget(
+        cube,
+        approach,
+        path,
+        score_m,
+        push_plan=push_plan,
+    )
 
 
 def find_tracked_cube(
@@ -173,6 +226,7 @@ def find_tracked_cube(
     target_color: CubeColor,
     last_xy: Point2D | None = None,
     reid_radius_m: float = DEFAULT_CUBE_REID_RADIUS_M,
+    allow_in_zone: bool = False,
 ) -> CubeObservation | None:
     """Finds a tracked cube by ID, falling back to nearest same-color cube near last_xy."""
     for cube in cubes:
@@ -187,7 +241,7 @@ def find_tracked_cube(
     for cube in cubes:
         if cube.color != target_color:
             continue
-        if is_cube_in_delivery_zone((cube.x_m, cube.y_m)):
+        if not allow_in_zone and is_cube_in_delivery_zone((cube.x_m, cube.y_m)):
             continue
         dist_m = math.hypot(cube.x_m - last_xy[0], cube.y_m - last_xy[1])
         if dist_m <= best_dist_m:

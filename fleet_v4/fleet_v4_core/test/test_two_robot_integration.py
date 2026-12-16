@@ -265,3 +265,136 @@ def test_should_complete_three_consecutive_deliveries_avoiding_red_cubes() -> No
     assert sim.delivered[CubeColor.YELLOW.value] == 3
     remaining_reds = [c for c in sim.cubes if c[1] == CubeColor.RED]
     assert len(remaining_reds) == 2
+
+
+class _ScoopCarrySim(_MiniSim):
+    """Simulator variant modeling front scoop side-wings that carry a cube during strafe."""
+
+    def step(self, cmds: dict[str, VelocityCmd], dt_s: float) -> None:
+        for name, cmd in cmds.items():
+            p = self.robots[name]
+            ct, st = math.cos(p.theta_rad), math.sin(p.theta_rad)
+            nx = p.x_m + (cmd.vx_mps * ct - cmd.vy_mps * st) * dt_s
+            ny = p.y_m + (cmd.vx_mps * st + cmd.vy_mps * ct) * dt_s
+            nt = wrap_angle(p.theta_rad + cmd.wz_radps * dt_s)
+            self.robots[name] = Pose2D(nx, ny, nt)
+            if cmd.vx_mps >= 0.0:
+                self._push_scoop_cubes(self.robots[name])
+
+    def _push_scoop_cubes(self, pose: Pose2D) -> None:
+        ct, st = math.cos(pose.theta_rad), math.sin(pose.theta_rad)
+        for cube in self.cubes:
+            dx, dy = cube[2] - pose.x_m, cube[3] - pose.y_m
+            ahead = ct * dx + st * dy
+            lat = -st * dx + ct * dy
+            if 0.04 <= ahead <= 0.120 and abs(lat) <= 0.065:
+                lat_clamped = max(-0.025, min(0.025, lat))
+                cube[2] = pose.x_m + 0.095 * ct - lat_clamped * st
+                cube[3] = pose.y_m + 0.095 * st + lat_clamped * ct
+
+
+def test_should_deliver_diagonal_cubes_using_strafe_to_lane_without_collision() -> None:
+    sim = _ScoopCarrySim()
+    sim.robots = {
+        RobotName.PHINEAS.value: Pose2D(0.24, 0.52, 0.0),
+        RobotName.FERB.value: Pose2D(0.24, 0.18, 0.0),
+    }
+    sim.cubes = [
+        [1, CubeColor.BLUE, 0.72, 0.53],
+        [2, CubeColor.YELLOW, 0.56, 0.17],
+    ]
+    names = (RobotName.PHINEAS.value, RobotName.FERB.value)
+    world_models = {
+        RobotName.PHINEAS.value: WorldModel(
+            WorldModelConfig(RobotName.PHINEAS.value, RobotName.FERB.value)
+        ),
+        RobotName.FERB.value: WorldModel(
+            WorldModelConfig(RobotName.FERB.value, RobotName.PHINEAS.value)
+        ),
+    }
+    coordinators = {
+        n: PeerCoordinator(CoordinationConfig(robot_name=n))
+        for n in names
+    }
+    guards = {n: ObstacleGuard() for n in names}
+    heartbeats = {n: ZoneHeartbeat() for n in names}
+    zone_clients = {n: ZoneClient(n) for n in names}
+    fsms = {n: CollectorStateMachine(default_state_machine_config(n)) for n in names}
+    plans: dict[str, PlanSnapshot | None] = {n: None for n in names}
+    saw_strafe_align = False
+    min_robot_dist_m = math.inf
+    dt_s = 1.0 / CONTROL_RATE_HZ
+
+    for tick in range(2000):
+        now_s = tick * dt_s
+        world, sensors = sim.snapshot(now_s)
+        min_robot_dist_m = min(min_robot_dist_m, sensors.robot_distance_m)
+        cmds: dict[str, VelocityCmd] = {}
+        for name in names:
+            peer_name = RobotName.FERB.value if name == "phineas" else RobotName.PHINEAS.value
+            wm = world_models[name]
+            wm.update_world(world)
+            wm.update_sensors(sensors)
+            heartbeats[name].beat(now_s)
+            zone_clients[name].update(occupant=sim.zone_holder)
+            own_pose = wm.own_pose(now_s)
+            assert own_pose is not None
+            c_dec = coordinators[name].evaluate(
+                own_pose,
+                wm.peer_pose(now_s),
+                own_state=fsms[name].state,
+                now_s=now_s,
+                red_cubes_xy=(),
+                peer_plan=plans[peer_name],
+                zone_occupant=sim.zone_holder,
+            )
+            out = fsms[name].step(
+                wm,
+                CycleInputs(
+                    now_s=now_s,
+                    dt_s=dt_s,
+                    line_detected=False,
+                    peer_plan=plans[peer_name],
+                    zone_granted=zone_clients[name].is_granted(heartbeats[name], now_s),
+                    zone_ready=zone_clients[name].is_ready_to_enter(heartbeats[name], now_s),
+                    delivery_slot_xy=select_free_delivery_slot(wm.all_cubes(now_s)),
+                    traffic_must_wait=c_dec.must_wait,
+                    traffic_evasion_cmd=c_dec.evasion_cmd,
+                ),
+            )
+            if out.state == PlannerState.STRAFE_ALIGN:
+                saw_strafe_align = True
+            plans[name] = out.plan
+            cmd = out.cmd
+            if not out.allow_line_escape and out.state != PlannerState.LEAVE:
+                cmd = guards[name].filter(
+                    cmd,
+                    now_s=now_s,
+                    own_pose=own_pose,
+                    red_cubes_xy=(),
+                ).cmd
+            cmds[name] = cmd
+            if out.release_zone:
+                zone_clients[name].request_release(out.delivered_color)
+            else:
+                zone_clients[name].update(want=out.want_zone)
+            if zone_clients[name].should_release():
+                delivered, color = zone_clients[name].pop_release()
+                if sim.zone_holder == name:
+                    sim.zone_holder = ""
+                if delivered and color in sim.delivered:
+                    sim.delivered[color] += 1
+            elif zone_clients[name].should_request(now_s):
+                zone_clients[name].note_requested(now_s)
+                if sim.zone_holder in ("", name):
+                    sim.zone_holder = name
+                    zone_clients[name].update(occupant=name)
+
+        sim.step(cmds, dt_s)
+        if sim.delivered[CubeColor.BLUE.value] >= 1 and sim.delivered[CubeColor.YELLOW.value] >= 1:
+            break
+
+    assert saw_strafe_align is True
+    assert sim.delivered[CubeColor.BLUE.value] == 1
+    assert sim.delivered[CubeColor.YELLOW.value] == 1
+    assert min_robot_dist_m >= 0.16

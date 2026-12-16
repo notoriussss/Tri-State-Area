@@ -9,6 +9,10 @@ import math
 from dataclasses import dataclass
 
 from fleet_v4_core.constants import (
+    DEFAULT_DIAGONAL_HEADING_TOL_RAD,
+    DEFAULT_DIAGONAL_LATERAL_MIN_M,
+    DEFAULT_DIAGONAL_MAX_DIST_M,
+    DEFAULT_DIAGONAL_SPEED_MPS,
     DEFAULT_POS_TOLERANCE_M,
     DEFAULT_PUSH_CTE_GAIN_RAD_PER_M,
     DEFAULT_PUSH_KP_ANGULAR,
@@ -70,6 +74,9 @@ class MotionConfig:
     close_align_factor: float = DEFAULT_STAR_CLOSE_ALIGN_FACTOR
     strafe_align_distance_m: float = DEFAULT_STAR_STRAFE_ALIGN_DIST_M
     strafe_lateral_tolerance_m: float = DEFAULT_STAR_STRAFE_TOL_M
+    diagonal_speed_mps: float = DEFAULT_DIAGONAL_SPEED_MPS
+    diagonal_max_dist_m: float = DEFAULT_DIAGONAL_MAX_DIST_M
+    diagonal_heading_tol_rad: float = DEFAULT_DIAGONAL_HEADING_TOL_RAD
     push_speed_mps: float = DEFAULT_PUSH_SPEED_MPS
     push_kp_angular: float = DEFAULT_PUSH_KP_ANGULAR
     push_max_angular_radps: float = DEFAULT_PUSH_MAX_ANGULAR_RADPS
@@ -109,6 +116,23 @@ def pure_straight(speed_mps: float) -> VelocityCmd:
         return ZERO_VELOCITY_CMD
 
     return VelocityCmd(speed_mps, 0.0, 0.0)
+
+
+def pure_diagonal(
+    vx_body_m: float,
+    vy_body_m: float,
+    speed_mps: float,
+) -> VelocityCmd:
+    """Returns a pure translational mecanum command (vx, vy, 0) without rotation."""
+    norm_m = math.hypot(vx_body_m, vy_body_m)
+    if norm_m <= POINT_EPSILON_M or speed_mps <= 0.0:
+        return ZERO_VELOCITY_CMD
+
+    return VelocityCmd(
+        speed_mps * (vx_body_m / norm_m),
+        speed_mps * (vy_body_m / norm_m),
+        0.0,
+    )
 
 
 def compute_star_step(
@@ -151,6 +175,24 @@ def compute_star_step(
             lat_tol_m *= cfg.align_exit_fraction
         if abs(ey_body_m) > lat_tol_m:
             return pure_strafe(ey_body_m, cfg.strafe_speed_mps), StarMotionPhase.STRAFE
+
+    can_mecanum_translate = (
+        final_heading_rad is not None
+        and dist_m <= cfg.diagonal_max_dist_m
+        and abs(wrap_angle(final_heading_rad - current.theta_rad)) <= cfg.diagonal_heading_tol_rad
+    )
+    if can_mecanum_translate:
+        if (
+            abs(ex_body_m) <= cfg.pos_tolerance_m
+            and abs(ey_body_m) > cfg.strafe_lateral_tolerance_m
+        ):
+            return pure_strafe(ey_body_m, cfg.strafe_speed_mps), StarMotionPhase.STRAFE
+        if ex_body_m >= 0.0 and abs(ey_body_m) > DEFAULT_DIAGONAL_LATERAL_MIN_M:
+            diag_speed_mps = min(cfg.diagonal_speed_mps, _linear_approach_speed(dist_m, cfg))
+            return (
+                pure_diagonal(ex_body_m, ey_body_m, diag_speed_mps),
+                StarMotionPhase.DIAGONAL,
+            )
 
     tol_rad = _effective_align_tolerance(
         dist_m,
