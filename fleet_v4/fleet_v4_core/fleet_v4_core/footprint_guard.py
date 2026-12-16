@@ -1,22 +1,23 @@
-"""Full-footprint border guard protecting forward, lateral, and pivot motion."""
+"""Full-footprint border and red cube guards for forward, lateral, and pivot motion."""
 
 import math
 
 from fleet_v4_core.constants import (
+    CUBE_SIZE_M,
     FOOTPRINT_BORDER_SLOW_M,
-    FOOTPRINT_BORDER_STOP_M,
     FOOTPRINT_LOOKAHEAD_S,
     FOOTPRINT_SLOW_MIN_SCALE,
     FOOTPRINT_UNSTICK_SPEED_MPS,
     PIVOT_ARC_STEP_RAD,
-    PIVOT_CLEARANCE_RADIUS_M,
     POINT_EPSILON_M,
-    ROBOT_CHASSIS_LENGTH_M,
-    ROBOT_CHASSIS_WIDTH_M,
-    ROBOT_REAR_REACH_M,
-    ROBOT_SCOOP_REACH_M,
+    RED_FOOTPRINT_LOOKAHEAD_S,
+    RED_FOOTPRINT_STOP_GAP_M,
 )
 from fleet_v4_core.math_utils import wrap_angle
+from fleet_v4_core.robot_geometry import (
+    MODEL_GEOMETRY,
+    RobotGeometry,
+)
 from fleet_v4_core.types import (
     ZERO_VELOCITY_CMD,
     ArenaMapConfig,
@@ -27,25 +28,30 @@ from fleet_v4_core.types import (
 from fleet_v4_core.zone_rotation_guard import is_scoop_in_protected_zone
 
 
-def robot_footprint_points(pose: Pose2D) -> tuple[Point2D, ...]:
+def robot_footprint_points(
+    pose: Pose2D,
+    *,
+    geometry: RobotGeometry = MODEL_GEOMETRY,
+) -> tuple[Point2D, ...]:
     """Returns arena-frame (x_m, y_m) corners of the chassis and front scoop envelope.
 
     Args:
         pose: Robot center pose in the arena frame (meters, radians).
+        geometry: Body and scoop dimensions of the robot.
 
     Returns:
         Tuple of 7 boundary points covering rear corners, body corners, and scoop tips.
     """
-    half_width_m = ROBOT_CHASSIS_WIDTH_M / 2.0
-    front_body_x_m = ROBOT_CHASSIS_LENGTH_M - ROBOT_REAR_REACH_M
+    half_width_m = geometry.body_width_m / 2.0
+    scoop_half_width_m = geometry.scoop_width_m / 2.0
     body_points = (
-        (-ROBOT_REAR_REACH_M, half_width_m),
-        (-ROBOT_REAR_REACH_M, -half_width_m),
-        (front_body_x_m, half_width_m),
-        (front_body_x_m, -half_width_m),
-        (ROBOT_SCOOP_REACH_M, half_width_m),
-        (ROBOT_SCOOP_REACH_M, 0.0),
-        (ROBOT_SCOOP_REACH_M, -half_width_m),
+        (-geometry.rear_reach_m, half_width_m),
+        (-geometry.rear_reach_m, -half_width_m),
+        (geometry.body_front_x_m, half_width_m),
+        (geometry.body_front_x_m, -half_width_m),
+        (geometry.scoop_tip_x_m, scoop_half_width_m),
+        (geometry.scoop_tip_x_m, 0.0),
+        (geometry.scoop_tip_x_m, -scoop_half_width_m),
     )
     cos_t = math.cos(pose.theta_rad)
     sin_t = math.sin(pose.theta_rad)
@@ -85,8 +91,182 @@ def min_border_gap_m(
             is_center_in_entry_y=is_center_in_entry_y,
             config=cfg,
         )
-        for px, py in robot_footprint_points(pose)
+        for px, py in robot_footprint_points(pose, geometry=cfg.geometry)
     )
+
+
+def red_footprint_gap_m(
+    pose: Pose2D,
+    red_cubes_xy: tuple[Point2D, ...],
+    *,
+    geometry: RobotGeometry = MODEL_GEOMETRY,
+) -> float:
+    """Returns the smallest gap between the robot outline and a red cube face.
+
+    The space between the scoop wings counts as part of the outline, because a red cube that
+    enters it ends up being pushed.
+
+    Args:
+        pose: Robot pose in the arena frame (meters, radians).
+        red_cubes_xy: Red cube centers in the arena frame (meters).
+        geometry: Body and scoop dimensions of the robot.
+
+    Returns:
+        Gap in meters, negative on contact, or infinity without red cubes.
+    """
+    cos_t = math.cos(pose.theta_rad)
+    sin_t = math.sin(pose.theta_rad)
+    front_x_m = geometry.body_front_x_m
+    gap_m = math.inf
+    for red_x_m, red_y_m in red_cubes_xy:
+        dx_m = red_x_m - pose.x_m
+        dy_m = red_y_m - pose.y_m
+        ahead_m = cos_t * dx_m + sin_t * dy_m
+        lateral_m = abs(-sin_t * dx_m + cos_t * dy_m)
+        # The body front is shared by both rectangles, so a cube inside one of them cannot leave
+        # through it: driving on with a red cube in the scoop must not look like an exit.
+        is_past_front = ahead_m > front_x_m
+        body_gap_m = _rectangle_distance_m(
+            ahead_m - front_x_m if is_past_front else -geometry.rear_reach_m - ahead_m,
+            lateral_m - geometry.body_width_m / 2.0,
+        )
+        scoop_gap_m = _rectangle_distance_m(
+            ahead_m - geometry.scoop_tip_x_m if is_past_front else front_x_m - ahead_m,
+            lateral_m - geometry.scoop_width_m / 2.0,
+        )
+        gap_m = min(gap_m, body_gap_m, scoop_gap_m)
+    return gap_m - CUBE_SIZE_M / 2.0
+
+
+def _rectangle_distance_m(outside_x_m: float, outside_y_m: float) -> float:
+    """Returns the signed distance to a rectangle from the signed excess along each axis."""
+    if outside_x_m <= 0.0 and outside_y_m <= 0.0:
+        return max(outside_x_m, outside_y_m)
+    return math.hypot(
+        max(outside_x_m, 0.0),
+        max(outside_y_m, 0.0),
+    )
+
+
+def _is_inside_scoop(
+    pose: Pose2D,
+    cube_xy: Point2D,
+    *,
+    geometry: RobotGeometry,
+) -> bool:
+    """Returns True when a cube center lies between the scoop wings."""
+    dx_m = cube_xy[0] - pose.x_m
+    dy_m = cube_xy[1] - pose.y_m
+    ahead_m = math.cos(pose.theta_rad) * dx_m + math.sin(pose.theta_rad) * dy_m
+    left_m = -math.sin(pose.theta_rad) * dx_m + math.cos(pose.theta_rad) * dy_m
+    is_between_wings = abs(left_m) < geometry.scoop_width_m / 2.0
+    return is_between_wings and geometry.body_front_x_m < ahead_m < geometry.scoop_tip_x_m
+
+
+def guard_red_footprint(
+    cmd: VelocityCmd,
+    own_pose: Pose2D | None,
+    *,
+    red_cubes_xy: tuple[Point2D, ...],
+    geometry: RobotGeometry = MODEL_GEOMETRY,
+) -> VelocityCmd:
+    """Drops the velocity axes that would push the robot outline into a red cube.
+
+    A red cube already inside the scoop only blocks driving forward: turning, strafing, or backing
+    up sets it aside, which is all that rare case needs.
+
+    Args:
+        cmd: Body-frame velocity command (m/s, rad/s).
+        own_pose: Robot pose in the arena frame, or ``None`` if unavailable.
+        red_cubes_xy: Red cube centers in the arena frame (meters).
+        geometry: Body and scoop dimensions of the robot.
+
+    Returns:
+        The command unchanged when it keeps the gap or widens it, the best single-axis part of
+        it that does, or zero velocity when every axis closes in on the cube.
+    """
+    if own_pose is None or not red_cubes_xy or cmd == ZERO_VELOCITY_CMD:
+        return cmd
+
+    free_cubes_xy = tuple(
+        red_xy
+        for red_xy in red_cubes_xy
+        if not _is_inside_scoop(own_pose, red_xy, geometry=geometry)
+    )
+    is_holding_red = len(free_cubes_xy) < len(red_cubes_xy)
+    if is_holding_red and cmd.vx_mps > 0.0:
+        cmd = VelocityCmd(0.0, cmd.vy_mps, cmd.wz_radps)
+    if not free_cubes_xy or cmd == ZERO_VELOCITY_CMD:
+        return cmd
+    red_cubes_xy = free_cubes_xy
+
+    min_gap_m = min(
+        RED_FOOTPRINT_STOP_GAP_M,
+        red_footprint_gap_m(own_pose, red_cubes_xy, geometry=geometry),
+    )
+
+    def predict_gap_m(candidate: VelocityCmd) -> float:
+        return red_footprint_gap_m(
+            predict_pose_after(own_pose, candidate, RED_FOOTPRINT_LOOKAHEAD_S),
+            red_cubes_xy,
+            geometry=geometry,
+        )
+
+    if predict_gap_m(cmd) >= min_gap_m:
+        return cmd
+
+    parts = (
+        VelocityCmd(cmd.vx_mps, 0.0, 0.0),
+        VelocityCmd(0.0, cmd.vy_mps, 0.0),
+        VelocityCmd(0.0, 0.0, cmd.wz_radps),
+    )
+    moving_parts = tuple(part for part in parts if part != ZERO_VELOCITY_CMD)
+    best = max(moving_parts, key=predict_gap_m)
+    return best if predict_gap_m(best) >= min_gap_m else ZERO_VELOCITY_CMD
+
+
+def red_retreat_cmd(
+    own_pose: Pose2D,
+    *,
+    red_cubes_xy: tuple[Point2D, ...],
+    speed_mps: float,
+    config: ArenaMapConfig | None = None,
+) -> VelocityCmd:
+    """Returns the straight or sideways step that best widens the gap to the red cubes.
+
+    Args:
+        own_pose: Robot pose in the arena frame (meters, radians).
+        red_cubes_xy: Red cube centers in the arena frame (meters).
+        speed_mps: Retreat speed (m/s).
+        config: Arena bounds and robot geometry.
+
+    Returns:
+        Body-frame command that stays inside the border tape, or zero velocity if none helps.
+    """
+    cfg = config or ArenaMapConfig()
+    border_gap_m = min_border_gap_m(own_pose, config=cfg)
+    best_cmd = ZERO_VELOCITY_CMD
+    best_gap_m = red_footprint_gap_m(own_pose, red_cubes_xy, geometry=cfg.geometry)
+    for cmd in (
+        VelocityCmd(-speed_mps, 0.0, 0.0),
+        VelocityCmd(speed_mps, 0.0, 0.0),
+        VelocityCmd(0.0, speed_mps, 0.0),
+        VelocityCmd(0.0, -speed_mps, 0.0),
+    ):
+        next_pose = predict_pose_after(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S)
+        next_border_gap_m = min_border_gap_m(next_pose, config=cfg)
+        if next_border_gap_m < min(cfg.border_stop_m, border_gap_m):
+            continue
+        gap_m = red_footprint_gap_m(next_pose, red_cubes_xy, geometry=cfg.geometry)
+        if gap_m > best_gap_m:
+            best_gap_m = gap_m
+            best_cmd = cmd
+    return best_cmd
+
+
+def pivot_red_radius_m(config: ArenaMapConfig) -> float:
+    """Returns the pose-to-red-cube distance that clears a full turn of the scoop, in meters."""
+    return config.geometry.scoop_sweep_radius_m + CUBE_SIZE_M / 2.0 + config.red_gap_m
 
 
 def can_pivot_safely(
@@ -130,7 +310,7 @@ def can_pivot_safely(
             config=cfg,
         )
 
-    border_req_m = PIVOT_CLEARANCE_RADIUS_M + FOOTPRINT_BORDER_STOP_M
+    border_req_m = cfg.geometry.scoop_sweep_radius_m + cfg.border_stop_m
     is_border_ok = (
         pose.x_m >= border_req_m
         and pose.x_m <= cfg.width_m - border_req_m
@@ -140,7 +320,7 @@ def can_pivot_safely(
     if not is_border_ok:
         return False
 
-    red_req_m = PIVOT_CLEARANCE_RADIUS_M + cfg.red_clearance_m
+    red_req_m = pivot_red_radius_m(cfg)
     return not any(
         math.hypot(pose.x_m - rx, pose.y_m - ry) < red_req_m
         for rx, ry in red_cubes_xy
@@ -165,31 +345,16 @@ def _is_arc_pivot_clear(
         )
         if is_scoop_in_protected_zone(sample_pose, config=config):
             return False
-        if min_border_gap_m(sample_pose, config=config) < FOOTPRINT_BORDER_STOP_M:
+        if min_border_gap_m(sample_pose, config=config) < config.border_stop_m:
             return False
-        if _is_footprint_near_red(
+        red_gap_m = red_footprint_gap_m(
             sample_pose,
-            red_cubes_xy=red_cubes_xy,
-            red_clearance_m=config.red_clearance_m,
-        ):
+            red_cubes_xy,
+            geometry=config.geometry,
+        )
+        if red_gap_m < RED_FOOTPRINT_STOP_GAP_M:
             return False
     return True
-
-
-def _is_footprint_near_red(
-    pose: Pose2D,
-    *,
-    red_cubes_xy: tuple[Point2D, ...],
-    red_clearance_m: float,
-) -> bool:
-    """Returns True if robot center or any footprint corner enters red cube clearance."""
-    for rx, ry in red_cubes_xy:
-        if math.hypot(pose.x_m - rx, pose.y_m - ry) < red_clearance_m:
-            return True
-        for px, py in robot_footprint_points(pose):
-            if math.hypot(px - rx, py - ry) < red_clearance_m:
-                return True
-    return False
 
 
 def guard_arena_footprint(
@@ -214,23 +379,23 @@ def guard_arena_footprint(
     cfg = config or ArenaMapConfig()
     curr_gap_m = min_border_gap_m(own_pose, config=cfg)
     next_gap_m = min_border_gap_m(
-        _predict_pose(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S),
+        predict_pose_after(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S),
         config=cfg,
     )
     if next_gap_m >= curr_gap_m or next_gap_m >= FOOTPRINT_BORDER_SLOW_M:
         return cmd
 
-    if next_gap_m >= FOOTPRINT_BORDER_STOP_M:
+    if next_gap_m >= cfg.border_stop_m:
         is_pure_turn = (
             abs(cmd.vx_mps) <= POINT_EPSILON_M
             and abs(cmd.vy_mps) <= POINT_EPSILON_M
         )
         if is_pure_turn:
             return cmd
-        span_m = FOOTPRINT_BORDER_SLOW_M - FOOTPRINT_BORDER_STOP_M
+        span_m = FOOTPRINT_BORDER_SLOW_M - cfg.border_stop_m
         if span_m <= 0.0:
             return _filter_worsening_axes(cmd, own_pose, curr_gap_m=curr_gap_m, config=cfg)
-        raw_scale = (next_gap_m - FOOTPRINT_BORDER_STOP_M) / span_m
+        raw_scale = (next_gap_m - cfg.border_stop_m) / span_m
         scale = FOOTPRINT_SLOW_MIN_SCALE + (1.0 - FOOTPRINT_SLOW_MIN_SCALE) * raw_scale
         return VelocityCmd(
             cmd.vx_mps * scale,
@@ -248,7 +413,7 @@ def _filter_worsening_axes(
     curr_gap_m: float,
     config: ArenaMapConfig,
 ) -> VelocityCmd:
-    min_safe_gap_m = min(curr_gap_m, FOOTPRINT_BORDER_STOP_M)
+    min_safe_gap_m = min(curr_gap_m, config.border_stop_m)
     vx_mps = (
         cmd.vx_mps
         if abs(cmd.vx_mps) > POINT_EPSILON_M
@@ -333,12 +498,13 @@ def _axis_gap_m(
     config: ArenaMapConfig,
 ) -> float:
     return min_border_gap_m(
-        _predict_pose(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S),
+        predict_pose_after(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S),
         config=config,
     )
 
 
-def _predict_pose(pose: Pose2D, cmd: VelocityCmd, dt_s: float) -> Pose2D:
+def predict_pose_after(pose: Pose2D, cmd: VelocityCmd, dt_s: float) -> Pose2D:
+    """Returns the pose reached by holding a body-frame command for ``dt_s`` seconds."""
     cos_t = math.cos(pose.theta_rad)
     sin_t = math.sin(pose.theta_rad)
     next_x_m = pose.x_m + (cmd.vx_mps * cos_t - cmd.vy_mps * sin_t) * dt_s

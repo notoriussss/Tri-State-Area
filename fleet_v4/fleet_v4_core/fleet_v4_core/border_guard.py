@@ -6,7 +6,6 @@ from fleet_v4_core.arena_map import ArenaMapConfig
 from fleet_v4_core.constants import (
     REVERSE_BORDER_SLOW_M,
     REVERSE_BORDER_STOP_M,
-    ROBOT_REAR_REACH_M,
 )
 from fleet_v4_core.types import (
     Pose2D,
@@ -41,8 +40,9 @@ def limit_reverse_near_border(
         return cmd
 
     cfg = config or ArenaMapConfig()
-    rear_x_m = own_pose.x_m - ROBOT_REAR_REACH_M * math.cos(own_pose.theta_rad)
-    rear_y_m = own_pose.y_m - ROBOT_REAR_REACH_M * math.sin(own_pose.theta_rad)
+    rear_reach_m = cfg.geometry.rear_reach_m
+    rear_x_m = own_pose.x_m - rear_reach_m * math.cos(own_pose.theta_rad)
+    rear_y_m = own_pose.y_m - rear_reach_m * math.sin(own_pose.theta_rad)
     gap_m = _rear_border_gap_m(
         rear_x_m,
         rear_y_m,

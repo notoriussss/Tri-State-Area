@@ -2,22 +2,23 @@
 
 Centralizes all physical dimensions from docs/arena.md and enforces the 0.15 m
 virtual border margin, in-zone pre-zone lanes (Ferb y=0.31, Phineas y=0.40),
-and >= 0.12 m red-cube clearance circles.
+and the red-cube clearance circles.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from fleet_v4_core.constants import (
     APPROACH_ANGLE_HYSTERESIS_M,
     APPROACH_ANGLE_OFFSETS_RAD,
     APPROACH_CONTACT_STANDOFF_M,
     APPROACH_TURN_COST_M_PER_RAD,
+    CLOSE_APPROACH_PENALTY_M,
+    CUBE_SIZE_M,
     DEFAULT_DELIVER_SLOT_X_M,
     DEFAULT_DELIVER_SLOT_Y_M,
     DEFAULT_PRE_ZONE_DIRECT_SLOT_MARGIN_M,
     DIRECT_PUSH_MAX_ANGLE_RAD,
-    FOOTPRINT_BORDER_STOP_M,
     FULL_CIRCLE_DEG,
     IN_ZONE_LANE_LOWER_Y_M,
     IN_ZONE_LANE_UPPER_Y_M,
@@ -27,8 +28,10 @@ from fleet_v4_core.constants import (
     POINT_EPSILON_M,
     PRE_ZONE_X_M,
     REAR_VISIBILITY_MARGIN_M,
-    ROBOT_REAR_REACH_M,
+    SEAT_ENTRY_MAX_AHEAD_M,
+    SEAT_LATERAL_STRAFE_TOL_M,
     SEGMENT_SAMPLE_STEP_M,
+    STANDOFF_TURN_GAP_M,
     STRAFE_APPROACH_MAX_HEADING_RAD,
     TWO_STAGE_MIN_WAYPOINTS,
     CubeColor,
@@ -37,7 +40,10 @@ from fleet_v4_core.constants import (
     PushStrategy,
     RobotName,
 )
-from fleet_v4_core.footprint_guard import min_border_gap_m
+from fleet_v4_core.footprint_guard import (
+    min_border_gap_m,
+    red_footprint_gap_m,
+)
 from fleet_v4_core.math_utils import clamp, wrap_angle
 from fleet_v4_core.types import (
     ArenaMapConfig,
@@ -194,8 +200,9 @@ def is_robot_pose_visible(
     if not is_point_in_safe_arena((pose.x_m, pose.y_m), config=cfg):
         return False
 
-    rear_x_m = pose.x_m - ROBOT_REAR_REACH_M * math.cos(pose.theta_rad)
-    rear_y_m = pose.y_m - ROBOT_REAR_REACH_M * math.sin(pose.theta_rad)
+    rear_reach_m = cfg.geometry.rear_reach_m
+    rear_x_m = pose.x_m - rear_reach_m * math.cos(pose.theta_rad)
+    rear_y_m = pose.y_m - rear_reach_m * math.sin(pose.theta_rad)
     is_rear_x_ok = REAR_VISIBILITY_MARGIN_M <= rear_x_m <= (cfg.width_m - REAR_VISIBILITY_MARGIN_M)
     is_rear_y_ok = REAR_VISIBILITY_MARGIN_M <= rear_y_m <= (
         cfg.height_m - REAR_VISIBILITY_MARGIN_M
@@ -213,11 +220,12 @@ def _is_approach_clear(
     if not is_robot_pose_visible(pose, config=config):
         return False
 
-    is_clear_of_red = all(
-        math.hypot(pose.x_m - rx, pose.y_m - ry) >= config.red_clearance_m
-        for rx, ry in red_cubes_xy
+    red_gap_m = red_footprint_gap_m(
+        pose,
+        red_cubes_xy,
+        geometry=config.geometry,
     )
-    if not is_clear_of_red:
+    if red_gap_m < config.red_gap_m:
         return False
 
     if peer_pose is None:
@@ -235,9 +243,14 @@ def build_transit_obstacles(
     red_radius_m: float | None = None,
     peer_radius_m: float | None = None,
     include_non_target_cubes: bool = True,
+    target_cube_id: int = 0,
     config: ArenaMapConfig | None = None,
 ) -> tuple[CircularObstacle, ...]:
-    """Builds circular keep-out regions for red cubes, loose cubes, and the peer robot."""
+    """Builds circular keep-out regions for red cubes, loose cubes, and the peer robot.
+
+    The target cube gets the wider circle in which the robot can also turn, because the route
+    ends with a turn beside it.
+    """
     cfg = config or ArenaMapConfig()
     eff_red_m = cfg.red_clearance_m if red_radius_m is None else red_radius_m
     eff_peer_m = cfg.peer_clearance_m if peer_radius_m is None else peer_radius_m
@@ -251,8 +264,11 @@ def build_transit_obstacles(
             include_non_target_cubes=include_non_target_cubes,
             cfg=cfg,
         )
-        if obs is not None:
-            obstacles.append(obs)
+        if obs is None:
+            continue
+        if target_cube_id > 0 and cube.cube_id == target_cube_id:
+            obs = replace(obs, radius_m=turn_clearance_m(cfg))
+        obstacles.append(obs)
 
     if peer_pose is not None:
         obstacles.append(
@@ -304,6 +320,58 @@ class PushPlan:
     push_goal_xy: Point2D
     lane_y_m: float
     waypoints: tuple[Point2D, ...] = ()
+    is_standoff: bool = False
+    """Whether approach_pose leaves room to turn without sweeping the cube."""
+
+
+def turn_clearance_m(config: ArenaMapConfig) -> float:
+    """Returns the pose-to-cube distance at which turning cannot hit the cube, in meters."""
+    cube_half_diagonal_m = math.hypot(CUBE_SIZE_M, CUBE_SIZE_M) / 2.0
+    return config.geometry.scoop_sweep_radius_m + cube_half_diagonal_m
+
+
+def is_straight_entry_clear(
+    pose: Pose2D,
+    cube_xy: Point2D,
+    *,
+    red_cubes_xy: tuple[Point2D, ...] = (),
+    peer_pose: Pose2D | None = None,
+    config: ArenaMapConfig | None = None,
+) -> bool:
+    """Returns True when driving straight from pose seats the cube without touching anything.
+
+    Args:
+        pose: Current robot pose (meters, radians).
+        cube_xy: Target cube coordinates in the arena frame (meters).
+        red_cubes_xy: Red obstacle cube positions (meters).
+        peer_pose: Peer robot pose (meters, radians), or ``None``.
+        config: Arena dimensions, clearances, and robot geometry.
+
+    Returns:
+        ``True`` if the cube is centered ahead and the contact pose is free.
+    """
+    cfg = config or ArenaMapConfig()
+    cos_t = math.cos(pose.theta_rad)
+    sin_t = math.sin(pose.theta_rad)
+    dx_m = cube_xy[0] - pose.x_m
+    dy_m = cube_xy[1] - pose.y_m
+    ahead_m = cos_t * dx_m + sin_t * dy_m
+    lateral_m = -sin_t * dx_m + cos_t * dy_m
+    is_in_reach = cfg.geometry.body_front_x_m <= ahead_m <= SEAT_ENTRY_MAX_AHEAD_M
+    if not is_in_reach or abs(lateral_m) > SEAT_LATERAL_STRAFE_TOL_M:
+        return False
+    travel_m = max(0.0, ahead_m - cfg.geometry.contact_x_m)
+    contact = Pose2D(
+        pose.x_m + travel_m * cos_t,
+        pose.y_m + travel_m * sin_t,
+        pose.theta_rad,
+    )
+    return _is_omni_approach_clear(
+        contact,
+        red_cubes_xy=red_cubes_xy,
+        peer_pose=peer_pose,
+        config=cfg,
+    )
 
 
 def select_omni_approach_candidates(
@@ -371,6 +439,29 @@ def select_omni_approach_candidates(
             config=cfg,
         ):
             continue
+        if not _is_contact_clear(
+            cube_xy,
+            angle_rad,
+            red_cubes_xy=red_cubes_xy,
+            config=cfg,
+        ):
+            continue
+
+        # The close pose must be free in both cases: the straight entry passes through it.
+        standoff = _candidate_approach_pose(
+            cube_xy,
+            base_angle_rad=angle_rad,
+            angle_offset_rad=0.0,
+            standoff_m=turn_clearance_m(cfg) + STANDOFF_TURN_GAP_M,
+        )
+        is_standoff = standoff_m is None and _is_omni_approach_clear(
+            standoff,
+            red_cubes_xy=red_cubes_xy,
+            peer_pose=peer_pose,
+            config=cfg,
+        )
+        if is_standoff:
+            candidate = standoff
 
         turn_err_rad = abs(wrap_angle(goal_angle_rad - candidate.theta_rad))
         travel_m = (
@@ -385,8 +476,14 @@ def select_omni_approach_candidates(
             <= DIRECT_PUSH_MAX_ANGLE_RAD
             else 0.0
         )
-        cost_m = travel_m + APPROACH_TURN_COST_M_PER_RAD * turn_err_rad - hysteresis_bonus_m
-        strategy = _strategy_for_approach_angle(
+        close_penalty_m = 0.0 if is_standoff else CLOSE_APPROACH_PENALTY_M
+        cost_m = (
+            travel_m
+            + APPROACH_TURN_COST_M_PER_RAD * turn_err_rad
+            + close_penalty_m
+            - hysteresis_bonus_m
+        )
+        strategy = strategy_for_approach_angle(
             candidate.theta_rad,
             goal_angle_rad=goal_angle_rad,
         )
@@ -398,6 +495,7 @@ def select_omni_approach_candidates(
                     approach_pose=candidate,
                     push_goal_xy=push_goal_xy,
                     lane_y_m=push_goal_xy[1],
+                    is_standoff=is_standoff,
                 ),
             )
         )
@@ -455,6 +553,31 @@ def _collect_360_angles(
     return tuple(deduped)
 
 
+def _is_contact_clear(
+    cube_xy: Point2D,
+    theta_rad: float,
+    *,
+    red_cubes_xy: tuple[Point2D, ...],
+    config: ArenaMapConfig,
+) -> bool:
+    """Returns True when the robot fits where the cube finally touches the blade."""
+    contact = _candidate_approach_pose(
+        cube_xy,
+        base_angle_rad=theta_rad,
+        angle_offset_rad=0.0,
+        standoff_m=config.geometry.contact_x_m,
+    )
+    red_gap_m = red_footprint_gap_m(
+        contact,
+        red_cubes_xy,
+        geometry=config.geometry,
+    )
+    return (
+        red_gap_m >= config.red_gap_m
+        and min_border_gap_m(contact, config=config) >= config.border_stop_m
+    )
+
+
 def _is_omni_approach_clear(
     pose: Pose2D,
     *,
@@ -462,7 +585,7 @@ def _is_omni_approach_clear(
     peer_pose: Pose2D | None,
     config: ArenaMapConfig,
 ) -> bool:
-    if min_border_gap_m(pose, config=config) < FOOTPRINT_BORDER_STOP_M:
+    if min_border_gap_m(pose, config=config) < config.border_stop_m:
         return False
     if is_scoop_in_protected_zone(pose, config=config):
         return False
@@ -474,11 +597,12 @@ def _is_omni_approach_clear(
     )
 
 
-def _strategy_for_approach_angle(
+def strategy_for_approach_angle(
     theta_rad: float,
     *,
     goal_angle_rad: float,
 ) -> PushStrategy:
+    """Returns how a cube captured at heading theta_rad is brought toward the goal."""
     is_direct = (
         abs(wrap_angle(goal_angle_rad - theta_rad)) <= DIRECT_PUSH_MAX_ANGLE_RAD
         and abs(theta_rad) <= DIRECT_PUSH_MAX_ANGLE_RAD
@@ -602,7 +726,7 @@ def _find_pivot_approach(
     peer_pose: Pose2D | None,
     config: ArenaMapConfig,
 ) -> Pose2D | None:
-    if cube_xy[0] < ROBOT_REAR_REACH_M + REAR_VISIBILITY_MARGIN_M:
+    if cube_xy[0] < config.geometry.rear_reach_m + REAR_VISIBILITY_MARGIN_M:
         return None
 
     base_angle_rad = math.atan2(push_goal_xy[1] - cube_xy[1], push_goal_xy[0] - cube_xy[0])

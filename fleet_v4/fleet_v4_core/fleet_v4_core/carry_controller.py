@@ -16,13 +16,11 @@ from fleet_v4_core.constants import (
     DEFAULT_CUBE_STRAFE_SPEED_MPS,
     DEFAULT_DELIVER_SLOT_Y_M,
     DEFAULT_SCOOP_MAX_LATERAL_M,
-    FOOTPRINT_BORDER_STOP_M,
     FOOTPRINT_LOOKAHEAD_S,
     FOOTPRINT_SLOW_MIN_SCALE,
     FOOTPRINT_UNSTICK_SPEED_MPS,
     FULL_TURN_RAD,
     PINCH_OPPOSE_DOT_THRESHOLD,
-    PIVOT_CLEARANCE_RADIUS_M,
     POINT_EPSILON_M,
     PRE_ZONE_X_M,
     QUARTER_TURN_RAD,
@@ -32,7 +30,11 @@ from fleet_v4_core.constants import (
     STRAFE_LANE_ARRIVAL_Y_TOL_M,
     CarryPhase,
 )
-from fleet_v4_core.footprint_guard import can_pivot_safely, guard_arena_footprint
+from fleet_v4_core.footprint_guard import (
+    can_pivot_safely,
+    guard_arena_footprint,
+    pivot_red_radius_m,
+)
 from fleet_v4_core.math_utils import wrap_angle
 from fleet_v4_core.motion import (
     MotionConfig,
@@ -57,6 +59,7 @@ class CarryConfig:
     allow_lane_strafe: bool = True
     strafe_speed_mps: float = DEFAULT_CUBE_STRAFE_SPEED_MPS
     strafe_hold_vx_mps: float = DEFAULT_CUBE_STRAFE_HOLD_VX_MPS
+    contact_max_ahead_m: float = SCOOP_CONTACT_MAX_AHEAD_M
     motion_cfg: MotionConfig = field(default_factory=MotionConfig)
     arena_cfg: ArenaMapConfig = field(default_factory=ArenaMapConfig)
 
@@ -127,7 +130,7 @@ def compute_carry_cmd(
         or will_pivot_or_unstick
         or needs_lateral_center
     )
-    if ahead_m > SCOOP_CONTACT_MAX_AHEAD_M and needs_seat_before_maneuver:
+    if ahead_m > cfg.contact_max_ahead_m and needs_seat_before_maneuver:
         return _compute_seat_cmd(
             own_pose,
             lateral_m=lateral_m,
@@ -286,7 +289,7 @@ def _pinched_wall_normal(
     arena_cfg: ArenaMapConfig,
 ) -> Point2D:
     """Returns inward normal of walls within pivot margin that a hazard pushes toward."""
-    pinch_req_m = PIVOT_CLEARANCE_RADIUS_M + 2.0 * FOOTPRINT_BORDER_STOP_M
+    pinch_req_m = arena_cfg.geometry.scoop_sweep_radius_m + 2.0 * arena_cfg.border_stop_m
     bx = 0.0
     by = 0.0
     if own_pose.x_m < pinch_req_m and hazard_xy[0] < -POINT_EPSILON_M:
@@ -311,7 +314,7 @@ def _pinch_tangent_escape(
     arena_cfg: ArenaMapConfig,
 ) -> Point2D | None:
     """Returns wall-parallel escape along heading when pinched between wall and obstacle."""
-    if wall_clear_m < PIVOT_CLEARANCE_RADIUS_M:
+    if wall_clear_m < arena_cfg.geometry.scoop_sweep_radius_m:
         return None
     h_norm = math.hypot(hazard_xy[0], hazard_xy[1])
     if h_norm <= POINT_EPSILON_M:
@@ -328,8 +331,8 @@ def _pinch_tangent_escape(
         return None
     sign = 1.0 if fwd_dot > 0.0 else -1.0
     tan_x, tan_y = perp_x * sign, perp_y * sign
-    probe_x = own_pose.x_m + tan_x * FOOTPRINT_BORDER_STOP_M
-    probe_y = own_pose.y_m + tan_y * FOOTPRINT_BORDER_STOP_M
+    probe_x = own_pose.x_m + tan_x * arena_cfg.border_stop_m
+    probe_y = own_pose.y_m + tan_y * arena_cfg.border_stop_m
     next_clear_m = min(
         probe_x,
         arena_cfg.width_m - probe_x,
@@ -351,7 +354,7 @@ def _pivot_escape_vector(
     """Computes an escape vector away from borders, red cubes, or peer blocking pivot."""
     border_x_m = 0.0
     border_y_m = 0.0
-    border_req_m = PIVOT_CLEARANCE_RADIUS_M + FOOTPRINT_BORDER_STOP_M
+    border_req_m = arena_cfg.geometry.scoop_sweep_radius_m + arena_cfg.border_stop_m
     wall_clear_m = min(
         own_pose.x_m,
         arena_cfg.width_m - own_pose.x_m,
@@ -360,7 +363,7 @@ def _pivot_escape_vector(
     )
     if wall_clear_m < border_req_m:
         border_weight = (border_req_m - wall_clear_m) / max(
-            FOOTPRINT_BORDER_STOP_M,
+            arena_cfg.border_stop_m,
             POINT_EPSILON_M,
         )
         inward_x_m = ARENA_CENTER_X_M - own_pose.x_m
@@ -372,7 +375,7 @@ def _pivot_escape_vector(
 
     hazard_x_m = 0.0
     hazard_y_m = 0.0
-    red_req_m = PIVOT_CLEARANCE_RADIUS_M + arena_cfg.red_clearance_m
+    red_req_m = pivot_red_radius_m(arena_cfg)
     red_scale_m = max(arena_cfg.red_clearance_m, POINT_EPSILON_M)
     for rx, ry in red_cubes_xy:
         dx_m = own_pose.x_m - rx

@@ -8,12 +8,11 @@ border-safe retreat opposite to the hazard bearing.
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fleet_v4_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
-    CONTROL_RATE_HZ,
     DEFAULT_OBSTACLE_RETREAT_SPEED_MPS,
     DEFAULT_OBSTACLE_SLOW_SCALE,
     DEFAULT_OBSTACLE_STOP_TIMEOUT_S,
@@ -21,18 +20,21 @@ from fleet_v4_core.constants import (
     HARDWARE_BORDER_MARGIN_M,
     OBSTACLE_HAZARD_CONE_RAD,
     OBSTACLE_SWEEP_CONE_RAD,
-    PEER_GUARD_SLOW_RADIUS_M,
     PEER_GUARD_STOP_RADIUS_M,
-    PIVOT_CLEARANCE_RADIUS_M,
     POINT_EPSILON_M,
-    RED_SLOW_RADIUS_M,
-    RED_STOP_RADIUS_M,
     ObstacleKind,
     ObstacleLevel,
 )
+from fleet_v4_core.footprint_guard import (
+    guard_red_footprint,
+    red_footprint_gap_m,
+    red_retreat_cmd,
+)
 from fleet_v4_core.math_utils import wrap_angle
+from fleet_v4_core.robot_geometry import RobotGeometry
 from fleet_v4_core.types import (
     ZERO_VELOCITY_CMD,
+    ArenaMapConfig,
     Point2D,
     Pose2D,
     RobotObstacles,
@@ -42,7 +44,7 @@ from fleet_v4_core.types import (
 LOGGER = logging.getLogger(__name__)
 RETREAT_LOOKAHEAD_S: float = 1.0
 # Blue and yellow cubes are pushed on purpose (the carried cube sits in the scoop), and the
-# overhead radar reports them as CUBE; red cubes are checked here from their positions.
+# overhead radar reports them as CUBE; visible red cubes are checked against the robot outline.
 DEFAULT_IGNORED_RADAR_KINDS: frozenset[str] = frozenset({ObstacleKind.CUBE.value})
 
 
@@ -50,8 +52,6 @@ DEFAULT_IGNORED_RADAR_KINDS: frozenset[str] = frozenset({ObstacleKind.CUBE.value
 class ObstacleGuardConfig:
     """Thresholds, scaling, and freeze-escape settings for ObstacleGuard."""
 
-    slow_radius_m: float = RED_SLOW_RADIUS_M
-    stop_radius_m: float = RED_STOP_RADIUS_M
     slow_scale: float = DEFAULT_OBSTACLE_SLOW_SCALE
     hazard_cone_rad: float = OBSTACLE_HAZARD_CONE_RAD
     stop_timeout_s: float = DEFAULT_OBSTACLE_STOP_TIMEOUT_S
@@ -61,8 +61,7 @@ class ObstacleGuardConfig:
     arena_width_m: float = ARENA_WIDTH_M
     arena_height_m: float = ARENA_HEIGHT_M
     ignored_radar_kinds: frozenset[str] = DEFAULT_IGNORED_RADAR_KINDS
-    peer_slow_radius_m: float = PEER_GUARD_SLOW_RADIUS_M
-    peer_stop_radius_m: float = PEER_GUARD_STOP_RADIUS_M
+    arena: ArenaMapConfig = field(default_factory=ArenaMapConfig)
 
 
 @dataclass(frozen=True)
@@ -97,10 +96,15 @@ class ObstacleGuard:
         """Initializes with no active stop timer."""
         self._config = config or ObstacleGuardConfig()
         self._stopped_since_s: float | None = None
+        self._red_blocked_since_s: float | None = None
         self._last_logged_action: tuple[ObstacleLevel, str, bool] | None = None
 
     def reset(self) -> None:
-        """Clears the stop-freeze timer and log deduplication state."""
+        """Clears the stop-freeze timers and log deduplication state."""
+        self._red_blocked_since_s = None
+        self._clear_hazard_stop()
+
+    def _clear_hazard_stop(self) -> None:
         self._stopped_since_s = None
         self._last_logged_action = None
 
@@ -112,58 +116,122 @@ class ObstacleGuard:
         own_pose: Pose2D | None = None,
         radar: RobotObstacles | None = None,
         red_cubes_xy: tuple[Point2D, ...] = (),
-        peer_pose: Pose2D | None = None,
         ignore_zone: bool = False,
+        ignore_robot: bool = False,
     ) -> GuardDecision:
         """Filters cmd so motion toward a close hazard slows, stops, or retreats.
 
-        The peer robot is checked from its overhead pose as well as through the radar:
-        the coordinator lets a higher-priority robot hold its course, and the radar may
-        only rate a slow approach as SLOW, so without this a robot could push into a
-        peer that has no room to step aside.
+        ``ignore_robot`` drops the radar reading of the peer robot while its pose is known,
+        because ``PeerFootprintGuard`` then checks the real outlines of both robots.
         """
-        ignored_kinds = (
-            self._config.ignored_radar_kinds | frozenset({ObstacleKind.ZONE.value})
-            if ignore_zone
-            else self._config.ignored_radar_kinds
-        )
-        hazard = resolve_nearest_hazard(
-            own_pose,
-            radar=radar,
-            red_cubes_xy=red_cubes_xy,
-            peer_pose=peer_pose,
-            ignored_radar_kinds=ignored_kinds,
-            config=self._config,
-        )
-        sweep_hazard = _resolve_sweep_hazard(
-            own_pose,
+        decision = self._filter_hazards(
             cmd,
-            red_cubes_xy=red_cubes_xy,
-            config=self._config,
+            now_s=now_s,
+            own_pose=own_pose,
+            radar=radar,
+            ignored_radar_kinds=self._ignored_radar_kinds(
+                ignore_zone=ignore_zone,
+                ignore_robot=ignore_robot,
+                # The radar rates any red cube inside its cone, even beside the driven corridor.
+                # With the cubes in view the outline check is exact and takes over.
+                ignore_red_cubes=own_pose is not None and bool(red_cubes_xy),
+            ),
         )
-        if hazard.level == ObstacleLevel.CLEAR and sweep_hazard.level == ObstacleLevel.CLEAR:
-            self.reset()
+        if own_pose is None or not red_cubes_xy:
+            self._red_blocked_since_s = None
+            return decision
+        return self._filter_red_cubes(
+            decision,
+            now_s=now_s,
+            own_pose=own_pose,
+            red_cubes_xy=red_cubes_xy,
+        )
+
+    def _ignored_radar_kinds(
+        self,
+        *,
+        ignore_zone: bool,
+        ignore_robot: bool,
+        ignore_red_cubes: bool,
+    ) -> frozenset[str]:
+        ignored_kinds = self._config.ignored_radar_kinds
+        if ignore_zone:
+            ignored_kinds = ignored_kinds | {ObstacleKind.ZONE.value}
+        if ignore_robot:
+            ignored_kinds = ignored_kinds | {ObstacleKind.ROBOT.value}
+        if ignore_red_cubes:
+            ignored_kinds = ignored_kinds | {ObstacleKind.RED_CUBE.value}
+        return ignored_kinds
+
+    def _filter_red_cubes(
+        self,
+        decision: GuardDecision,
+        *,
+        now_s: float,
+        own_pose: Pose2D,
+        red_cubes_xy: tuple[Point2D, ...],
+    ) -> GuardDecision:
+        """Keeps the robot outline off red cubes and backs away when that blocks every axis."""
+        geometry = self._config.arena.geometry
+        safe_cmd = guard_red_footprint(
+            decision.cmd,
+            own_pose,
+            red_cubes_xy=red_cubes_xy,
+            geometry=geometry,
+        )
+        if safe_cmd == decision.cmd:
+            self._red_blocked_since_s = None
+            return decision
+
+        hazard = _nearest_red_hazard(own_pose, red_cubes_xy, geometry=geometry)
+        if safe_cmd != ZERO_VELOCITY_CMD:
+            self._red_blocked_since_s = None
+            return _decision_from(safe_cmd, hazard, is_retreating=False)
+
+        if self._red_blocked_since_s is None:
+            self._red_blocked_since_s = now_s
+        is_retreating = now_s - self._red_blocked_since_s >= self._config.stop_timeout_s
+        if is_retreating:
+            safe_cmd = red_retreat_cmd(
+                own_pose,
+                red_cubes_xy=red_cubes_xy,
+                speed_mps=self._config.retreat_speed_mps,
+                config=self._config.arena,
+            )
+        self._log_action(hazard, is_retreating=is_retreating)
+        return _decision_from(safe_cmd, hazard, is_retreating=is_retreating)
+
+    def _filter_hazards(
+        self,
+        cmd: VelocityCmd,
+        *,
+        now_s: float,
+        own_pose: Pose2D | None,
+        radar: RobotObstacles | None,
+        ignored_radar_kinds: frozenset[str],
+    ) -> GuardDecision:
+        """Slows, stops, or retreats from the overhead radar hazards."""
+        hazard = _hazard_from_radar(radar, ignored_radar_kinds)
+        if hazard.level == ObstacleLevel.CLEAR:
+            self._clear_hazard_stop()
             return _decision_from(cmd, hazard, is_retreating=False)
 
-        safe_cmd = self._strip_unsafe_rotation(cmd, hazard, sweep_hazard=sweep_hazard)
-        active_hazard = hazard if hazard.level != ObstacleLevel.CLEAR else sweep_hazard
+        safe_cmd = self._strip_unsafe_rotation(cmd, hazard)
         has_linear = math.hypot(safe_cmd.vx_mps, safe_cmd.vy_mps) > POINT_EPSILON_M
-        if not has_linear:
-            if safe_cmd != ZERO_VELOCITY_CMD:
-                self._stopped_since_s = None
-                return _decision_from(safe_cmd, active_hazard, is_retreating=False)
+        if not has_linear and safe_cmd == ZERO_VELOCITY_CMD:
             return self._handle_stop_level(
                 safe_cmd,
-                active_hazard,
+                hazard,
                 now_s=now_s,
                 own_pose=own_pose,
             )
 
-        if hazard.level == ObstacleLevel.CLEAR or _is_moving_away_from_hazard(
+        is_safe_motion = not has_linear or _is_moving_away_from_hazard(
             safe_cmd,
             hazard.bearing_rad,
             self._config,
-        ):
+        )
+        if is_safe_motion:
             self._stopped_since_s = None
             return _decision_from(safe_cmd, hazard, is_retreating=False)
 
@@ -173,19 +241,6 @@ class ObstacleGuard:
                 safe_cmd.vy_mps * self._config.slow_scale,
                 safe_cmd.wz_radps,
             )
-            if _would_cross_stop_radius(scaled, hazard, stop_radius_m=self._config.stop_radius_m):
-                stop_hazard = HazardSummary(
-                    ObstacleLevel.STOP,
-                    hazard.kind,
-                    hazard.dist_m,
-                    hazard.bearing_rad,
-                )
-                return self._handle_stop_level(
-                    safe_cmd,
-                    stop_hazard,
-                    now_s=now_s,
-                    own_pose=own_pose,
-                )
             self._stopped_since_s = None
             self._log_action(hazard, is_retreating=False)
             return _decision_from(scaled, hazard, is_retreating=False)
@@ -196,24 +251,20 @@ class ObstacleGuard:
         self,
         cmd: VelocityCmd,
         hazard: HazardSummary,
-        *,
-        sweep_hazard: HazardSummary,
     ) -> VelocityCmd:
         if abs(cmd.wz_radps) <= POINT_EPSILON_M:
             return cmd
 
-        if sweep_hazard.level == ObstacleLevel.STOP:
-            return VelocityCmd(cmd.vx_mps, cmd.vy_mps, 0.0)
-
         if hazard.level != ObstacleLevel.STOP:
             return cmd
 
+        sweep_radius_m = self._config.arena.geometry.scoop_sweep_radius_m
         stop_radius_m = (
-            self._config.peer_stop_radius_m
+            PEER_GUARD_STOP_RADIUS_M
             if hazard.kind == ObstacleKind.ROBOT.value
-            else max(self._config.stop_radius_m, PIVOT_CLEARANCE_RADIUS_M)
+            else sweep_radius_m
         )
-        is_within_scoop_sweep = hazard.dist_m <= PIVOT_CLEARANCE_RADIUS_M + stop_radius_m
+        is_within_scoop_sweep = hazard.dist_m <= sweep_radius_m + stop_radius_m
         if is_within_scoop_sweep and _does_rotation_sweep_hazard(
             cmd.wz_radps,
             hazard.bearing_rad,
@@ -263,33 +314,6 @@ class ObstacleGuard:
         )
 
 
-def resolve_nearest_hazard(
-    own_pose: Pose2D | None,
-    *,
-    radar: RobotObstacles | None,
-    red_cubes_xy: tuple[Point2D, ...],
-    config: ObstacleGuardConfig,
-    peer_pose: Pose2D | None = None,
-    ignored_radar_kinds: frozenset[str] | None = None,
-) -> HazardSummary:
-    """Combines overhead radar, visible red cubes and the peer into the most severe hazard."""
-    radar_hazard = _hazard_from_radar(
-        radar,
-        config.ignored_radar_kinds if ignored_radar_kinds is None else ignored_radar_kinds,
-    )
-    red_hazard = _hazard_from_red_cubes(own_pose, red_cubes_xy, config)
-    peer_hazard = _hazard_from_point(
-        own_pose,
-        None if peer_pose is None else (peer_pose.x_m, peer_pose.y_m),
-        radii_m=(config.peer_slow_radius_m, config.peer_stop_radius_m),
-        kind=ObstacleKind.ROBOT,
-    )
-    return _more_severe_hazard(
-        _more_severe_hazard(radar_hazard, red_hazard),
-        peer_hazard,
-    )
-
-
 def _hazard_from_radar(
     radar: RobotObstacles | None,
     ignored_kinds: frozenset[str],
@@ -309,91 +333,25 @@ def _hazard_from_radar(
     )
 
 
-def _hazard_from_red_cubes(
-    own_pose: Pose2D | None,
+def _nearest_red_hazard(
+    own_pose: Pose2D,
     red_cubes_xy: tuple[Point2D, ...],
-    config: ObstacleGuardConfig,
-) -> HazardSummary:
-    """Finds the closest red cube within slow_radius_m or stop_radius_m."""
-    if own_pose is None or not red_cubes_xy:
-        return CLEAR_HAZARD
-
-    best_xy = min(
-        red_cubes_xy,
-        key=lambda xy: math.hypot(xy[0] - own_pose.x_m, xy[1] - own_pose.y_m),
-    )
-    return _hazard_from_point(
-        own_pose,
-        best_xy,
-        radii_m=(config.slow_radius_m, config.stop_radius_m),
-        kind=ObstacleKind.RED_CUBE,
-    )
-
-
-def _hazard_from_point(
-    own_pose: Pose2D | None,
-    point_xy: Point2D | None,
     *,
-    radii_m: tuple[float, float],
-    kind: ObstacleKind,
+    geometry: RobotGeometry,
 ) -> HazardSummary:
-    """Rates one point hazard as SLOW or STOP from its (slow, stop) center radii."""
-    if own_pose is None or point_xy is None:
-        return CLEAR_HAZARD
-
-    slow_radius_m, stop_radius_m = radii_m
-    effective_slow_m = max(slow_radius_m, stop_radius_m)
-    dist_m = math.hypot(point_xy[0] - own_pose.x_m, point_xy[1] - own_pose.y_m)
-    if dist_m >= effective_slow_m:
-        return CLEAR_HAZARD
-
-    level = ObstacleLevel.STOP if dist_m < stop_radius_m else ObstacleLevel.SLOW
-    world_angle_rad = math.atan2(point_xy[1] - own_pose.y_m, point_xy[0] - own_pose.x_m)
+    """Describes the red cube with the smallest gap to the robot outline."""
+    nearest_xy = min(
+        red_cubes_xy,
+        key=lambda xy: red_footprint_gap_m(own_pose, (xy,), geometry=geometry),
+    )
+    dx_m = nearest_xy[0] - own_pose.x_m
+    dy_m = nearest_xy[1] - own_pose.y_m
     return HazardSummary(
-        level=level,
-        kind=kind.value,
-        dist_m=dist_m,
-        bearing_rad=wrap_angle(world_angle_rad - own_pose.theta_rad),
+        level=ObstacleLevel.STOP,
+        kind=ObstacleKind.RED_CUBE.value,
+        dist_m=math.hypot(dx_m, dy_m),
+        bearing_rad=wrap_angle(math.atan2(dy_m, dx_m) - own_pose.theta_rad),
     )
-
-
-def _more_severe_hazard(first: HazardSummary, second: HazardSummary) -> HazardSummary:
-    """Selects the hazard with higher ObstacleLevel severity, breaking ties by distance."""
-    rank = {ObstacleLevel.CLEAR: 0, ObstacleLevel.SLOW: 1, ObstacleLevel.STOP: 2}
-    if rank[first.level] != rank[second.level]:
-        return first if rank[first.level] > rank[second.level] else second
-    if rank[first.level] == 0:
-        return CLEAR_HAZARD
-
-    return first if first.dist_m <= second.dist_m else second
-
-
-def _resolve_sweep_hazard(
-    own_pose: Pose2D | None,
-    cmd: VelocityCmd,
-    *,
-    red_cubes_xy: tuple[Point2D, ...],
-    config: ObstacleGuardConfig,
-) -> HazardSummary:
-    if own_pose is None or not red_cubes_xy or abs(cmd.wz_radps) <= POINT_EPSILON_M:
-        return CLEAR_HAZARD
-
-    sweep_radius_m = max(config.stop_radius_m, PIVOT_CLEARANCE_RADIUS_M)
-    best_xy = min(
-        red_cubes_xy,
-        key=lambda xy: math.hypot(xy[0] - own_pose.x_m, xy[1] - own_pose.y_m),
-    )
-    candidate = _hazard_from_point(
-        own_pose,
-        best_xy,
-        radii_m=(sweep_radius_m, sweep_radius_m),
-        kind=ObstacleKind.RED_CUBE,
-    )
-    if candidate.level != ObstacleLevel.STOP:
-        return CLEAR_HAZARD
-    if _does_rotation_sweep_hazard(cmd.wz_radps, candidate.bearing_rad):
-        return candidate
-    return CLEAR_HAZARD
 
 
 def _does_rotation_sweep_hazard(wz_radps: float, bearing_rad: float) -> bool:
@@ -463,21 +421,6 @@ def _clamp_retreat_axis(
     hits_low = next_m < margin_m and vel_mps < 0.0
     hits_high = next_m > max_m - margin_m and vel_mps > 0.0
     return 0.0 if (hits_low or hits_high) else vel_mps
-
-
-def _would_cross_stop_radius(
-    cmd: VelocityCmd,
-    hazard: HazardSummary,
-    *,
-    stop_radius_m: float,
-) -> bool:
-    """Returns True if one control tick of cmd enters stop_radius_m of a red cube."""
-    if hazard.kind != ObstacleKind.RED_CUBE.value or hazard.dist_m < 0.0:
-        return False
-    dt_s = 1.0 / CONTROL_RATE_HZ
-    rel_x_m = hazard.dist_m * math.cos(hazard.bearing_rad) - cmd.vx_mps * dt_s
-    rel_y_m = hazard.dist_m * math.sin(hazard.bearing_rad) - cmd.vy_mps * dt_s
-    return math.hypot(rel_x_m, rel_y_m) < stop_radius_m
 
 
 def _decision_from(

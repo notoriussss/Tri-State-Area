@@ -114,3 +114,8 @@ def test_should_tag_blocked_by_peer_and_slot_near_cube_in_payload() -> None:
     assert payload["front_camera_active"] is True
     assert payload["front_camera_text"] == "picamera2 | cube err=+0.15 area=2.4%"
     assert payload["last_target_release_reason"] == "delivered"
+    # Each robot is drawn with its own scoop: Phineas's wings are 3.5 cm longer than Ferb's.
+    own_geometry = payload["own_geometry"]
+    peer_geometry = payload["peer_geometry"]
+    assert round(own_geometry["tip_x_m"] - peer_geometry["tip_x_m"], 3) == 0.035
+    assert own_geometry["rear_x_m"] < 0.0 < own_geometry["blade_x_m"] < own_geometry["tip_x_m"]

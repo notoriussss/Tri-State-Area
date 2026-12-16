@@ -29,8 +29,10 @@ from fleet_v4_core.constants import (
     FOOTPRINT_UNSTICK_SPEED_MPS,
     PEER_COLLISION_ALERT_M,
     PEER_GUARD_STOP_RADIUS_M,
+    PEER_MIN_USEFUL_SPEED_MPS,
     PEER_PLAN_TIMEOUT_S,
     POINT_EPSILON_M,
+    RED_FOOTPRINT_STOP_GAP_M,
     SEGMENT_SAMPLE_STEP_M,
     TRAFFIC_CROSSING_MAX_BEARING_RAD,
     TRAFFIC_HEAD_ON_CONE_RAD,
@@ -51,6 +53,7 @@ from fleet_v4_core.footprint_guard import (
     guard_arena_footprint,
     is_scoop_in_protected_zone,
     min_border_gap_m,
+    red_footprint_gap_m,
 )
 from fleet_v4_core.math_utils import wrap_angle
 from fleet_v4_core.motion import pure_strafe, pure_straight, pure_turn
@@ -516,7 +519,7 @@ def _pick_deadlock_escape(
         peer_pose=peer_pose,
     ):
         safe_reverse = _guard_clear_cmd(reverse_cmd, own_pose, arena=cfg.arena)
-        if safe_reverse is not None:
+        if safe_reverse is not None and _is_useful_step(safe_reverse):
             return safe_reverse
 
     best_cmd: VelocityCmd | None = None
@@ -527,7 +530,7 @@ def _pick_deadlock_escape(
         speed_mps=cfg.deadlock_reverse_speed_mps,
     ):
         safe_cmd = _guard_clear_cmd(cmd, own_pose, arena=cfg.arena)
-        if safe_cmd is None:
+        if safe_cmd is None or not _is_useful_step(safe_cmd):
             continue
         is_safe = _is_body_step_safe(
             own_pose,
@@ -548,6 +551,11 @@ def _pick_deadlock_escape(
             best_dist = peer_d
             best_cmd = safe_cmd
     return best_cmd
+
+
+def _is_useful_step(cmd: VelocityCmd) -> bool:
+    """Returns False when the border guards left a yielding robot almost standing still."""
+    return math.hypot(cmd.vx_mps, cmd.vy_mps) >= PEER_MIN_USEFUL_SPEED_MPS
 
 
 def _escape_step_candidates(
@@ -811,13 +819,22 @@ def _is_body_step_safe(
 
     step_len_m = math.hypot(end_x - own_pose.x_m, end_y - own_pose.y_m)
     samples = max(1, math.ceil(step_len_m / SEGMENT_SAMPLE_STEP_M))
+    # A robot already beside a red cube may still step away from it.
+    min_red_gap_m = min(
+        RED_FOOTPRINT_STOP_GAP_M,
+        red_footprint_gap_m(own_pose, red_cubes_xy, geometry=arena.geometry),
+    )
     for sample_idx in range(1, samples + 1):
         frac = sample_idx / samples
         sx_m = own_pose.x_m + (end_x - own_pose.x_m) * frac
         sy_m = own_pose.y_m + (end_y - own_pose.y_m) * frac
-        for rx, ry in red_cubes_xy:
-            if math.hypot(sx_m - rx, sy_m - ry) < arena.red_clearance_m:
-                return False
+        sample_gap_m = red_footprint_gap_m(
+            Pose2D(sx_m, sy_m, own_pose.theta_rad),
+            red_cubes_xy,
+            geometry=arena.geometry,
+        )
+        if sample_gap_m < min_red_gap_m:
+            return False
     return True
 
 

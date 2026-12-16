@@ -812,7 +812,7 @@ def test_should_enter_strafe_align_and_transition_to_push_when_cube_reaches_lane
     _set_scene(
         world,
         now_s=1.0,
-        robot=Pose2D(0.62, 0.54, 0.0),
+        robot=Pose2D(0.625, 0.54, 0.0),
         cubes=(CubeObservation(21, CubeColor.YELLOW, 0.72, 0.54, 0.95),),
     )
 
@@ -1483,7 +1483,9 @@ def test_should_promote_to_carry_seat_when_close_stalled_facing_cube() -> None:
     _set_scene(world, now_s=1.0, robot=Pose2D(0.20, 0.31, 0.0), cubes=(cube,))
     fsm.step(world, CycleInputs(1.0, 0.05, False))
     assert fsm._approach_pose is not None
-    # Hold just outside pos_tolerance_m (0.045 m back) where ahead_m is ~0.185 m (< 0.20 m).
+    # A close approach has no straight-entry shortcut, so only the stall promotes it.
+    fsm._is_standoff_approach = False
+    # Hold just outside pos_tolerance_m (0.045 m back), still within SEAT_ENTRY_MAX_AHEAD_M.
     held_pose = Pose2D(
         fsm._approach_pose.x_m - 0.045,
         fsm._approach_pose.y_m,

@@ -10,16 +10,13 @@ from fleet_v4_core.constants import (
     RED_STOP_RADIUS_M,
     ROBOT_SAFETY_RADIUS_M,
     CubeColor,
-    PlannerState,
 )
 from fleet_v4_core.path_planner import (
     plan_arena_path,
     plan_cube_push_waypoints,
-    plan_preview_to_best_cube,
 )
 from fleet_v4_core.types import (
     CubeObservation,
-    PlanSnapshot,
     Pose2D,
 )
 
@@ -96,35 +93,6 @@ def test_should_escape_into_safe_arena_when_robot_starts_slightly_outside_margin
     assert path.is_valid is True
     assert path.waypoints[-1] == (0.60, 0.35)
     assert is_point_in_safe_arena(path.waypoints[-1]) is True
-
-
-def test_should_select_lowest_cost_reachable_cube_and_skip_peer_claimed_cube() -> None:
-    own_pose = Pose2D(0.22, 0.31, 0.0)
-    cubes = (
-        CubeObservation(1, CubeColor.YELLOW, 0.45, 0.31, 0.95),
-        CubeObservation(2, CubeColor.YELLOW, 0.62, 0.35, 0.95),
-        CubeObservation(3, CubeColor.RED, 0.45, 0.50, 0.95),
-    )
-    peer_plan = PlanSnapshot(
-        name="phineas",
-        state=PlannerState.GO_TO_APPROACH,
-        target_cube_id=1,
-        target_pose=Pose2D(0.31, 0.31, 0.0),
-        path=((0.25, 0.40), (0.31, 0.31)),
-        received_at_s=1.0,
-    )
-
-    cube_id, approach, planned = plan_preview_to_best_cube(
-        own_pose,
-        cubes,
-        target_color=CubeColor.YELLOW,
-        pre_zone_xy=(0.85, 0.31),
-        peer_plan=peer_plan,
-    )
-
-    assert cube_id == 2
-    assert approach is not None
-    assert planned.is_valid is True
 
 
 def test_should_plan_two_stage_cube_push_waypoints_around_red_obstacle() -> None:

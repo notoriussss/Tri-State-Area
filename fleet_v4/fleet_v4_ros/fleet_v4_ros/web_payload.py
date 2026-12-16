@@ -1,7 +1,7 @@
 """Pure JSON payload builder for the :8081 live arena map and telemetry UI."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from fleet_v4_core.arena_map import (
     ArenaMapConfig,
@@ -12,7 +12,6 @@ from fleet_v4_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
     PEER_PLAN_TIMEOUT_S,
-    RED_STOP_RADIUS_M,
     SAFE_TRANSIT_MARGIN_M,
     ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
@@ -23,11 +22,18 @@ from fleet_v4_core.constants import (
     PoseRecoveryPhase,
 )
 from fleet_v4_core.coordination import CoordinationDecision
+from fleet_v4_core.mission import (
+    default_mission_config,
+    select_mission_target,
+)
 from fleet_v4_core.obstacle_guard import GuardDecision
 from fleet_v4_core.path_planner import (
     PathPlannerConfig,
     plan_cube_push_waypoints,
-    plan_preview_to_best_cube,
+)
+from fleet_v4_core.robot_geometry import (
+    RobotGeometry,
+    measured_geometry_for,
 )
 from fleet_v4_core.types import (
     CubeObservation,
@@ -63,7 +69,7 @@ class WebPayloadInputs:
     peer_plan: PlanSnapshot | None
     last_guard: GuardDecision | None
     last_coord: CoordinationDecision | None = None
-    red_radius_m: float = RED_STOP_RADIUS_M
+    arena_cfg: ArenaMapConfig = field(default_factory=ArenaMapConfig)
     delivered_count: int = 0
     front_camera_active: bool = False
     front_camera_text: str = "unavailable"
@@ -71,15 +77,16 @@ class WebPayloadInputs:
     pose_recovery_attempts: int = 0
     pose_recovery_anchor_xy: Point2D | None = None
     last_target_release_reason: str = ""
+    excluded_cubes_s: dict[int, float] = field(default_factory=dict)
 
 
 def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
     """Builds the complete /api/status dictionary for the :8081 dashboard."""
     fresh_peer = _fresh_peer_plan(inputs.peer_plan, inputs.now_s)
     peer_target_id = fresh_peer.target_cube_id if fresh_peer is not None else 0
-    arena_cfg = ArenaMapConfig(red_clearance_m=inputs.red_radius_m)
+    arena_cfg = inputs.arena_cfg
     planner_cfg = PathPlannerConfig(
-        min_red_radius_m=inputs.red_radius_m,
+        preferred_red_radius_m=arena_cfg.red_clearance_m,
         arena=arena_cfg,
     )
 
@@ -129,6 +136,8 @@ def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
         "peer_target_id": peer_target_id,
         "own_pose": _pose_dict(inputs.own_pose),
         "peer_pose": _pose_dict(inputs.peer_pose),
+        "own_geometry": _geometry_dict(measured_geometry_for(inputs.robot_name)),
+        "peer_geometry": _geometry_dict(measured_geometry_for(inputs.peer_name)),
         "target_pose": _pose_dict(target_pose),
         "pre_zone_xy": _point_list(inputs.pre_zone_xy),
         "delivery_slot_xy": _point_list(slot_xy) if slot_xy is not None else None,
@@ -144,7 +153,7 @@ def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
             "zone_min_y_m": ZONE_MIN_Y_M,
             "zone_max_y_m": ZONE_MAX_Y_M,
             "safe_margin_m": SAFE_TRANSIT_MARGIN_M,
-            "red_radius_m": inputs.red_radius_m,
+            "red_radius_m": arena_cfg.red_clearance_m,
         },
     }
 
@@ -171,6 +180,7 @@ def _build_cubes_payload(
                 peer_pose=inputs.peer_pose,
                 config=arena_cfg,
             ).value,
+            "excluded_s": round(inputs.excluded_cubes_s.get(cube.cube_id, 0.0), 1),
         }
         for cube in inputs.cubes
     ]
@@ -203,22 +213,24 @@ def _resolve_display_plan(
     if inputs.own_pose is None or not inputs.cubes:
         return 0, None, (), ()
 
-    cube_id, approach, planned = plan_preview_to_best_cube(
+    # The mission picks the preview too, so the map shows the pose the robot would really take.
+    target = select_mission_target(
         inputs.own_pose,
         inputs.cubes,
-        target_color=inputs.target_color,
-        pre_zone_xy=inputs.pre_zone_xy,
+        config=replace(
+            default_mission_config(inputs.robot_name),
+            target_color=inputs.target_color,
+            pre_zone_xy=inputs.pre_zone_xy,
+            planner=planner_cfg,
+        ),
         peer_pose=inputs.peer_pose,
         peer_plan=fresh_peer,
-        config=planner_cfg,
     )
-    if cube_id == 0 or approach is None:
+    if target is None:
         return 0, None, (), ()
 
-    cube = next((c for c in inputs.cubes if c.cube_id == cube_id), None)
-    if cube is None:
-        return cube_id, approach, planned.waypoints, ()
-
+    cube = target.cube
+    approach = target.approach_pose
     push_goal_xy = resolve_push_goal_xy(
         (cube.x_m, cube.y_m),
         pre_zone_xy=inputs.pre_zone_xy,
@@ -239,7 +251,7 @@ def _resolve_display_plan(
             (cube.x_m, cube.y_m),
             push_goal_xy,
         )
-    return cube_id, approach, planned.waypoints, push_pts
+    return cube.cube_id, approach, target.approach_path.waypoints, push_pts
 
 
 def _fresh_peer_plan(peer_plan: PlanSnapshot | None, now_s: float) -> PlanSnapshot | None:
@@ -260,6 +272,17 @@ def _pose_dict(pose: Pose2D | None) -> dict[str, float] | None:
         "y": round(pose.y_m, 3),
         "theta_rad": round(pose.theta_rad, 3),
         "theta_deg": round(math.degrees(pose.theta_rad), 1),
+    }
+
+
+def _geometry_dict(geometry: RobotGeometry) -> dict[str, float]:
+    return {
+        "rear_x_m": round(-geometry.rear_reach_m, 4),
+        "front_x_m": round(geometry.body_front_x_m, 4),
+        "blade_x_m": round(geometry.blade_x_m, 4),
+        "tip_x_m": round(geometry.scoop_tip_x_m, 4),
+        "body_half_width_m": round(geometry.body_width_m / 2.0, 4),
+        "scoop_half_width_m": round(geometry.scoop_width_m / 2.0, 4),
     }
 
 

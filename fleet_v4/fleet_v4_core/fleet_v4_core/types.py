@@ -10,8 +10,10 @@ from fleet_v4_core.constants import (
     ARENA_HEIGHT_M,
     ARENA_WIDTH_M,
     DEFAULT_APPROACH_STANDOFF_M,
+    FOOTPRINT_BORDER_STOP_M,
     NON_TARGET_CUBE_AVOID_RADIUS_M,
     PEER_PLANNING_RADIUS_M,
+    RED_FOOTPRINT_PLAN_GAP_M,
     RED_GUARD_CUBE_DIST_M,
     RED_STOP_RADIUS_M,
     SAFE_TRANSIT_MARGIN_M,
@@ -26,16 +28,21 @@ from fleet_v4_core.constants import (
     PlannerState,
     RobotMode,
 )
+from fleet_v4_core.robot_geometry import (
+    MODEL_GEOMETRY,
+    RobotGeometry,
+)
 
 Point2D = tuple[float, float]
 
 
 @dataclass(frozen=True)
 class ArenaMapConfig:
-    """Physical dimensions, safe border margins, and obstacle clearance radii."""
+    """Arena dimensions, border margins, clearance radii, and own robot geometry."""
 
     width_m: float = ARENA_WIDTH_M
     height_m: float = ARENA_HEIGHT_M
+    border_stop_m: float = FOOTPRINT_BORDER_STOP_M
     safe_margin_m: float = SAFE_TRANSIT_MARGIN_M
     zone_green_line_x_m: float = ZONE_GREEN_LINE_X_M
     zone_max_x_m: float = ZONE_MAX_X_M
@@ -44,11 +51,13 @@ class ArenaMapConfig:
     zone_entry_min_y_m: float = ZONE_ENTRY_MIN_Y_M
     zone_entry_max_y_m: float = ZONE_ENTRY_MAX_Y_M
     red_clearance_m: float = RED_STOP_RADIUS_M
+    red_gap_m: float = RED_FOOTPRINT_PLAN_GAP_M
     non_target_clearance_m: float = NON_TARGET_CUBE_AVOID_RADIUS_M
     peer_clearance_m: float = PEER_PLANNING_RADIUS_M
     red_guard_dist_m: float = RED_GUARD_CUBE_DIST_M
     approach_standoff_m: float = DEFAULT_APPROACH_STANDOFF_M
     approach_peer_clearance_m: float = APPROACH_PEER_CLEARANCE_M
+    geometry: RobotGeometry = MODEL_GEOMETRY
 
 
 @dataclass(frozen=True)

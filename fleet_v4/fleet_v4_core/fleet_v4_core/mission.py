@@ -153,7 +153,9 @@ def plan_omni_target_approach(
             cubes=cubes,
             peer_pose=peer_pose,
             peer_path=peer_path,
-            excluded_cube_id=cube.cube_id,
+            # A stand-off pose lies outside the cube's keep-out, so the route can go around it.
+            excluded_cube_id=0 if push_plan.is_standoff else cube.cube_id,
+            target_cube_id=cube.cube_id if push_plan.is_standoff else 0,
             config=planner_cfg,
         )
         if path.is_valid:

@@ -1,25 +1,22 @@
 """Grid-based 2D A* trajectory planner with line-of-sight string-pulling.
 
 Plans collision-free waypoint trajectories on a 2.5 cm arena grid (52 x 28 cells)
-around red cubes (>= 0.12 m clearance), loose cubes, virtual border margins
-(0.15 m), and the peer robot's pose and planned path corridor.
+around red cubes (0.10 m, or 0.0925 m when nothing else fits), loose cubes, virtual
+border margins, and the peer robot's pose and planned path corridor.
 """
 
 import heapq
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from fleet_v4_core.arena_map import (
     ArenaMapConfig,
     CircularObstacle,
     build_transit_obstacles,
     clamp_to_safe_arena,
-    classify_cube_for_map,
-    compute_approach_pose,
     distance_point_to_segment,
     is_point_in_safe_arena,
     is_segment_clear,
-    resolve_push_goal_xy,
 )
 from fleet_v4_core.constants import (
     GRID_CELL_SIZE_M,
@@ -29,11 +26,12 @@ from fleet_v4_core.constants import (
     RED_PREFERRED_RADIUS_M,
     RED_STOP_RADIUS_M,
     ROBOT_SAFETY_RADIUS_M,
+    START_RELEASE_SLACK_M,
     CubeColor,
-    CubeTag,
+    ObstacleKind,
 )
 from fleet_v4_core.math_utils import clamp
-from fleet_v4_core.types import CubeObservation, PlanSnapshot, Point2D, Pose2D
+from fleet_v4_core.types import CubeObservation, Point2D, Pose2D
 
 GridCell = tuple[int, int]
 DIAG_COST: float = math.sqrt(2.0)
@@ -83,32 +81,39 @@ def plan_arena_path(
     peer_pose: Pose2D | None = None,
     peer_path: tuple[Point2D, ...] = (),
     excluded_cube_id: int = 0,
+    target_cube_id: int = 0,
     allow_zone_notch: bool = False,
     config: PathPlannerConfig | None = None,
 ) -> PlannedPath:
-    """Plans a collision-free smoothed waypoint path from start_xy to goal_xy."""
+    """Plans a collision-free smoothed waypoint path from start_xy to goal_xy.
+
+    With ``target_cube_id`` the route first tries to leave room to turn around that cube.
+    """
     cfg = config or PathPlannerConfig()
     if not is_point_in_safe_arena(goal_xy, allow_zone_notch=allow_zone_notch, config=cfg.arena):
         return EMPTY_PATH
 
-    pref_obs = build_transit_obstacles(
-        cubes,
-        peer_pose=peer_pose,
-        excluded_cube_id=excluded_cube_id,
-        red_radius_m=cfg.preferred_red_radius_m,
-        include_non_target_cubes=True,
-        config=cfg.arena,
-    )
-    path = _plan_with_obstacles(
-        start_xy,
-        goal_xy,
-        pref_obs,
-        peer_path=peer_path,
-        allow_zone_notch=allow_zone_notch,
-        config=cfg,
-    )
-    if path.is_valid:
-        return path
+    wide_target_ids = (target_cube_id, 0) if target_cube_id > 0 else (0,)
+    for wide_target_id in wide_target_ids:
+        pref_obs = build_transit_obstacles(
+            cubes,
+            peer_pose=peer_pose,
+            excluded_cube_id=excluded_cube_id,
+            red_radius_m=cfg.preferred_red_radius_m,
+            include_non_target_cubes=True,
+            target_cube_id=wide_target_id,
+            config=cfg.arena,
+        )
+        path = _plan_with_obstacles(
+            start_xy,
+            goal_xy,
+            pref_obs,
+            peer_path=peer_path,
+            allow_zone_notch=allow_zone_notch,
+            config=cfg,
+        )
+        if path.is_valid:
+            return path
 
     strict_obs = build_transit_obstacles(
         cubes,
@@ -150,67 +155,6 @@ def plan_cube_push_waypoints(
     )
 
 
-def plan_preview_to_best_cube(
-    own_pose: Pose2D,
-    cubes: tuple[CubeObservation, ...],
-    *,
-    target_color: CubeColor,
-    pre_zone_xy: Point2D,
-    peer_pose: Pose2D | None = None,
-    peer_plan: PlanSnapshot | None = None,
-    config: PathPlannerConfig | None = None,
-) -> tuple[int, Pose2D | None, PlannedPath]:
-    """Selects the lowest-cost reachable target cube and returns its planned approach path."""
-    cfg = config or PathPlannerConfig()
-    red_xy = tuple((c.x_m, c.y_m) for c in cubes if c.color == CubeColor.RED)
-    peer_target_id = peer_plan.target_cube_id if peer_plan is not None else 0
-    peer_path = peer_plan.path if peer_plan is not None else ()
-    own_xy = (own_pose.x_m, own_pose.y_m)
-    best: tuple[float, int, Pose2D | None, PlannedPath] = (math.inf, 0, None, EMPTY_PATH)
-
-    for cube in cubes:
-        tag = classify_cube_for_map(
-            cube,
-            target_color=target_color,
-            pre_zone_xy=pre_zone_xy,
-            red_cubes_xy=red_xy,
-            peer_target_id=peer_target_id,
-            peer_pose=peer_pose,
-            config=cfg.arena,
-        )
-        if tag != CubeTag.REACHABLE:
-            continue
-        push_goal_xy = resolve_push_goal_xy(
-            (cube.x_m, cube.y_m),
-            pre_zone_xy=pre_zone_xy,
-        )
-        approach = compute_approach_pose(
-            (cube.x_m, cube.y_m),
-            push_goal_xy,
-            red_cubes_xy=red_xy,
-            peer_pose=peer_pose,
-            config=cfg.arena,
-        )
-        if approach is None:
-            continue
-        cand = plan_arena_path(
-            own_xy,
-            (approach.x_m, approach.y_m),
-            cubes=cubes,
-            peer_pose=peer_pose,
-            peer_path=peer_path,
-            excluded_cube_id=cube.cube_id,
-            config=cfg,
-        )
-        if not cand.is_valid:
-            continue
-        cost = cand.length_m + math.hypot(pre_zone_xy[0] - cube.x_m, pre_zone_xy[1] - cube.y_m)
-        if cost < best[0]:
-            best = (cost, cube.cube_id, approach, cand)
-
-    return best[1], best[2], best[3]
-
-
 def polyline_length(waypoints: tuple[Point2D, ...]) -> float:
     """Computes total Euclidean arc length of a waypoint sequence in meters."""
     if len(waypoints) < 2:
@@ -232,6 +176,7 @@ def _plan_with_obstacles(
 ) -> PlannedPath:
     if _point_inside_obstacle(goal_xy, obstacles):
         return EMPTY_PATH
+    obstacles = _release_start(start_xy, obstacles)
     if math.hypot(goal_xy[0] - start_xy[0], goal_xy[1] - start_xy[1]) <= POINT_EPSILON_M:
         return PlannedPath(waypoints=(start_xy,), length_m=0.0, is_valid=True)
 
@@ -275,6 +220,24 @@ def _plan_with_obstacles(
     if not is_start_safe and start_xy != smoothed[0]:
         smoothed = (start_xy, *smoothed)
     return PlannedPath(waypoints=smoothed, length_m=polyline_length(smoothed), is_valid=True)
+
+
+def _release_start(
+    start_xy: Point2D,
+    obstacles: tuple[CircularObstacle, ...],
+) -> tuple[CircularObstacle, ...]:
+    """Shrinks cube circles that already contain the start, so the robot can drive away.
+
+    The path may then run as close to that cube as the robot already is, but never closer.
+    """
+    released = []
+    for obstacle in obstacles:
+        dist_m = math.hypot(obstacle.x_m - start_xy[0], obstacle.y_m - start_xy[1])
+        is_cube = obstacle.kind in (ObstacleKind.RED_CUBE, ObstacleKind.CUBE)
+        if is_cube and dist_m < obstacle.radius_m:
+            obstacle = replace(obstacle, radius_m=max(0.0, dist_m - START_RELEASE_SLACK_M))
+        released.append(obstacle)
+    return tuple(released)
 
 
 def _astar_grid(

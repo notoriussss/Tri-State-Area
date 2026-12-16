@@ -31,10 +31,10 @@ from fleet_v4_core.constants import (
     HALF_TRACK_M,
     HALF_WHEELBASE_M,
     IN_ZONE_LANE_UPPER_Y_M,
+    MEASURED_BORDER_STOP_M,
     PLAN_RATE_HZ,
     PRE_ZONE_X_M,
-    RED_STOP_RADIUS_M,
-    ROBOT_REAR_REACH_M,
+    RED_PREFERRED_RADIUS_M,
     STATUS_RATE_HZ,
     WHEEL_RADIUS_M,
     ZONE_CALL_TIMEOUT_S,
@@ -117,10 +117,10 @@ def _declare_mission_parameters(node: Node) -> None:
     node.declare_parameter("pre_zone_y_m", IN_ZONE_LANE_UPPER_Y_M)
     node.declare_parameter("park_x_m", DEFAULT_PARK_UPPER_XY[0])
     node.declare_parameter("park_y_m", DEFAULT_PARK_UPPER_XY[1])
-    node.declare_parameter("red_transit_radius_m", RED_STOP_RADIUS_M)
+    node.declare_parameter("red_transit_radius_m", RED_PREFERRED_RADIUS_M)
+    node.declare_parameter("border_stop_m", MEASURED_BORDER_STOP_M)
     node.declare_parameter("cube_strafe_speed_mps", DEFAULT_CUBE_STRAFE_SPEED_MPS)
     node.declare_parameter("cube_strafe_hold_vx_mps", DEFAULT_CUBE_STRAFE_HOLD_VX_MPS)
-    node.declare_parameter("robot_rear_reach_m", ROBOT_REAR_REACH_M)
     node.declare_parameter("control_rate_hz", CONTROL_RATE_HZ)
     node.declare_parameter("plan_rate_hz", PLAN_RATE_HZ)
     node.declare_parameter("status_rate_hz", STATUS_RATE_HZ)

@@ -334,44 +334,45 @@ function drawArena(s) {
     ctx.fillText('#' + c.id, cx + 7, cy + 3);
   });
 
-  function drawBot(p, color, label) {
-    if (!p) return;
+  function drawBot(p, color, label, g) {
+    if (!p || !g) return;
     const rx = toX(p.x), ry = toY(p.y);
-    const rPx = Math.max(10, 0.093 * scale);
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
     ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(rx, ry, rPx, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // Front scoop U-bracket in arena orientation
     const c = Math.cos(p.theta_rad), sn = Math.sin(p.theta_rad);
     const toPt = (fwdM, leftM) => [
       toX(p.x + fwdM * c - leftM * sn),
       toY(p.y + fwdM * sn + leftM * c),
     ];
-    const [p1x, p1y] = toPt(0.120, 0.065);
-    const [p2x, p2y] = toPt(0.075, 0.065);
-    const [p3x, p3y] = toPt(0.075, -0.065);
-    const [p4x, p4y] = toPt(0.120, -0.065);
-    ctx.beginPath();
-    ctx.moveTo(p1x, p1y);
-    ctx.lineTo(p2x, p2y);
-    ctx.lineTo(p3x, p3y);
-    ctx.lineTo(p4x, p4y);
+    const trace = (pts) => {
+      ctx.beginPath();
+      pts.forEach(([fwdM, leftM], i) => {
+        const [x, y] = toPt(fwdM, leftM);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+    };
+    const bodyW = g.body_half_width_m, scoopW = g.scoop_half_width_m;
+    const body = [[g.rear_x_m, bodyW], [g.front_x_m, bodyW],
+                  [g.front_x_m, -bodyW], [g.rear_x_m, -bodyW]];
+    trace(body);
+    ctx.closePath();
     ctx.stroke();
-
-    const ax = rx + c * (rPx + 6), ay = ry - sn * (rPx + 6);
-    ctx.beginPath();
-    ctx.moveTo(rx, ry);
-    ctx.lineTo(ax, ay);
+    trace([[g.tip_x_m, scoopW], [g.blade_x_m, scoopW],
+           [g.blade_x_m, -scoopW], [g.tip_x_m, -scoopW]]);
     ctx.stroke();
+    trace([[0, 0], [g.blade_x_m, 0]]);
+    ctx.stroke();
+    // The dot marks the pose sent by the overhead camera, which is not the body center.
+    ctx.beginPath();
+    ctx.arc(rx, ry, 3, 0, Math.PI * 2);
+    ctx.fill();
+    const topPx = Math.min(...body.map(([fwdM, leftM]) => toPt(fwdM, leftM)[1]));
     ctx.font = '10px sans-serif';
-    ctx.fillText(label, rx - 14, ry - rPx - 4);
+    ctx.fillText(label, rx - 14, topPx - 4);
   }
-  drawBot(s.peer_pose, '#a855f7', s.peer_name || 'peer');
-  drawBot(s.own_pose, '#22c55e', s.robot_name);
+  drawBot(s.peer_pose, '#a855f7', s.peer_name || 'peer', s.peer_geometry);
+  drawBot(s.own_pose, '#22c55e', s.robot_name, s.own_geometry);
 }
 
 function tagBadge(tag) {
@@ -397,7 +398,9 @@ function renderCubesList(cubes, targetId) {
     const star = (c.id === targetId && targetId > 0) ? ' *' : '';
     return '<div class="cube-row">'
       + '<span><i class="dot" style="background:' + col + '"></i>#' + c.id
-      + ' ' + c.color + star + tagBadge(c.tag) + '</span>'
+      + ' ' + c.color + star + tagBadge(c.tag)
+      + (c.excluded_s > 0 ? '<span class="tag" style="color:#fbbf24">retry in '
+        + Math.ceil(c.excluded_s) + ' s</span>' : '') + '</span>'
       + '<span>(' + c.x.toFixed(2) + ' m, ' + c.y.toFixed(2) + ' m)</span></div>';
   }).join('');
 }

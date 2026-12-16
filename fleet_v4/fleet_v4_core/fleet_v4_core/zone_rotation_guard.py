@@ -5,7 +5,6 @@ import math
 from fleet_v4_core.types import ArenaMapConfig
 from fleet_v4_core.constants import (
     POINT_EPSILON_M,
-    ROBOT_SCOOP_REACH_M,
     ZONE_NO_ROTATE_MARGIN_M,
     ZONE_NO_ROTATE_NOTCH_MARGIN_M,
     ZONE_NO_ROTATE_Y_PAD_M,
@@ -32,8 +31,9 @@ def is_scoop_in_protected_zone(
         True when rotating at ``own_pose`` could sweep cubes inside Perry's zone.
     """
     cfg = config or ArenaMapConfig()
-    scoop_x_m = own_pose.x_m + ROBOT_SCOOP_REACH_M * math.cos(own_pose.theta_rad)
-    scoop_y_m = own_pose.y_m + ROBOT_SCOOP_REACH_M * math.sin(own_pose.theta_rad)
+    scoop_tip_x_m = cfg.geometry.scoop_tip_x_m
+    scoop_x_m = own_pose.x_m + scoop_tip_x_m * math.cos(own_pose.theta_rad)
+    scoop_y_m = own_pose.y_m + scoop_tip_x_m * math.sin(own_pose.theta_rad)
     min_y_m = cfg.zone_min_y_m - ZONE_NO_ROTATE_Y_PAD_M
     max_y_m = cfg.zone_max_y_m + ZONE_NO_ROTATE_Y_PAD_M
     is_scoop_in_zone = (

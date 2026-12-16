@@ -9,6 +9,7 @@ from fleet_v4_core.border_guard import limit_reverse_near_border
 from fleet_v4_core.constants import (
     PEER_PLAN_TIMEOUT_S,
     POSE_LOST_REPORT_S,
+    RED_STOP_RADIUS_M,
     CubeColor,
     PlannerState,
     RobotMode,
@@ -26,6 +27,8 @@ from fleet_v4_core.manual_control import ManualControlConfig, ManualControlState
 from fleet_v4_core.mission import MissionConfig
 from fleet_v4_core.obstacle_guard import GuardDecision, ObstacleGuard, ObstacleGuardConfig
 from fleet_v4_core.path_planner import PathPlannerConfig
+from fleet_v4_core.peer_footprint_guard import PeerFootprintGuard, PeerFootprintGuardConfig
+from fleet_v4_core.robot_geometry import measured_geometry_for
 from fleet_v4_core.state_machine import CollectorStateMachine, CycleInputs, StateMachineConfig
 from fleet_v4_core.types import PlanSnapshot, Pose2D, RobotStatusSnapshot
 from fleet_v4_core.world_model import WorldModel, WorldModelConfig
@@ -82,6 +85,12 @@ class CollectorNode(Node):
             float(self.get_parameter("pre_zone_y_m").value or default_lane[1]),
         )
         self._red_radius_m = float(self.get_parameter("red_transit_radius_m").value)
+        # One arena config feeds the planner and every guard, so they share one robot geometry.
+        self._arena_cfg = ArenaMapConfig(
+            red_clearance_m=self._red_radius_m,
+            border_stop_m=float(self.get_parameter("border_stop_m").value),
+            geometry=measured_geometry_for(self._robot_name),
+        )
         self._world_model = WorldModel(
             WorldModelConfig(robot_name=self._robot_name, peer_name=self._peer_name)
         )
@@ -103,11 +112,15 @@ class CollectorNode(Node):
         self._coordinator = PeerCoordinator(
             CoordinationConfig(
                 robot_name=self._robot_name,
-                arena=ArenaMapConfig(red_clearance_m=self._red_radius_m),
+                arena=self._arena_cfg,
             )
         )
-        self._obstacle_guard = ObstacleGuard(
-            ObstacleGuardConfig(stop_radius_m=self._red_radius_m)
+        self._obstacle_guard = ObstacleGuard(ObstacleGuardConfig(arena=self._arena_cfg))
+        self._peer_guard = PeerFootprintGuard(
+            PeerFootprintGuardConfig(
+                peer_geometry=measured_geometry_for(self._peer_name),
+                arena=self._arena_cfg,
+            )
         )
         self._hal, self._line_sensor = build_node_hal(self)
         self._watchdog = HalWatchdog(self._hal)
@@ -130,8 +143,11 @@ class CollectorNode(Node):
         self.get_logger().info(f"fleet_v4 CollectorNode up for {self._robot_name}.")
 
     def _build_fsm(self) -> CollectorStateMachine:
-        arena_cfg = ArenaMapConfig(red_clearance_m=self._red_radius_m)
-        planner_cfg = PathPlannerConfig(min_red_radius_m=self._red_radius_m, arena=arena_cfg)
+        planner_cfg = PathPlannerConfig(
+            preferred_red_radius_m=self._red_radius_m,
+            min_red_radius_m=min(RED_STOP_RADIUS_M, self._red_radius_m),
+            arena=self._arena_cfg,
+        )
         mission_cfg = MissionConfig(
             robot_name=self._robot_name,
             target_color=self._target_color,
@@ -260,6 +276,7 @@ class CollectorNode(Node):
         self._active_plan = None
         self._coordinator.reset()
         self._obstacle_guard.reset()
+        self._peer_guard.reset()
         self._last_guard = None
         self._last_coord = None
         # The HAL accepts only motion opposite to the one that reached the line.
@@ -297,6 +314,7 @@ class CollectorNode(Node):
         out = self._fsm.step(self._world_model, inputs)
         self._active_plan = out.plan
         cmd = out.cmd
+        peer_pose = self._world_model.peer_pose(now_s)
         if not out.allow_line_escape and out.state != PlannerState.LEAVE:
             decision = self._obstacle_guard.filter(
                 cmd,
@@ -304,8 +322,8 @@ class CollectorNode(Node):
                 own_pose=own_pose,
                 radar=self._world_model.own_obstacles(now_s),
                 red_cubes_xy=red_xy,
-                peer_pose=self._world_model.peer_pose(now_s),
                 ignore_zone=(out.state == PlannerState.DELIVER and inputs.zone_granted),
+                ignore_robot=own_pose is not None and peer_pose is not None,
             )
             self._last_guard = decision
             cmd = decision.cmd
@@ -314,9 +332,23 @@ class CollectorNode(Node):
             self._last_guard = None
 
         if not out.allow_line_escape:
-            cmd = guard_zone_rotation(cmd, own_pose)
-            cmd = limit_reverse_near_border(cmd, own_pose)
-            cmd = guard_arena_footprint(cmd, own_pose)
+            cmd = guard_zone_rotation(cmd, own_pose, config=self._arena_cfg)
+            cmd = limit_reverse_near_border(cmd, own_pose, config=self._arena_cfg)
+            cmd = guard_arena_footprint(cmd, own_pose, config=self._arena_cfg)
+
+        # Runs last and in every state: no other rule may drive a scoop into the peer robot.
+        peer_decision = self._peer_guard.filter(
+            cmd,
+            now_s=now_s,
+            own_pose=own_pose,
+            peer_pose=peer_pose,
+            own_state=out.state,
+            red_cubes_xy=red_xy,
+            can_step_away=not out.allow_line_escape,
+        )
+        if peer_decision is not None:
+            self._last_guard = peer_decision
+            cmd = peer_decision.cmd
 
         self._hal.drive(cmd, now_s, allow_line_escape=out.allow_line_escape)
         self._zone_bridge.sync(
@@ -441,7 +473,7 @@ class CollectorNode(Node):
                 peer_plan=self._peer_plan,
                 last_guard=self._last_guard,
                 last_coord=self._last_coord,
-                red_radius_m=self._red_radius_m,
+                arena_cfg=self._arena_cfg,
                 delivered_count=self._fsm.delivered_count,
                 front_camera_active=self._front_camera.is_active(now_s),
                 front_camera_text=self._front_camera.status_text(now_s),
@@ -449,6 +481,7 @@ class CollectorNode(Node):
                 pose_recovery_attempts=self._fsm.pose_recovery_attempts,
                 pose_recovery_anchor_xy=self._fsm.pose_recovery_anchor_xy,
                 last_target_release_reason=self._fsm.last_target_release_reason,
+                excluded_cubes_s=self._fsm.excluded_cubes_s(now_s),
             )
         )
 

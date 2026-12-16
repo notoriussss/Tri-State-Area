@@ -30,15 +30,23 @@ ZONE_SLOT_Y_CANDIDATES_M: tuple[float, ...] = (0.355, 0.310, 0.400)
 
 # Grid planner, approach, and obstacle radii (meters)
 GRID_CELL_SIZE_M: float = 0.025
+# Keeps a start on the rim of a shrunk red circle strictly outside it despite rounding.
+START_RELEASE_SLACK_M: float = 0.002
 DEFAULT_APPROACH_STANDOFF_M: float = 0.14
 APPROACH_CONTACT_STANDOFF_M: float = 0.115
+# Gap between the swept wing tips and the cube while turning at the stand-off pose. It absorbs
+# most of the arrival tolerance without using more of the narrow arena.
+STANDOFF_TURN_GAP_M: float = 0.015
+# Ranks a close approach behind a stand-off one unless the detour is longer than this.
+CLOSE_APPROACH_PENALTY_M: float = 0.15
 OMNI_APPROACH_STEP_DEG: int = 30
 OMNI_APPROACH_TOP_K: int = 3
 TWO_STAGE_MIN_WAYPOINTS: int = 3
 OMNI_ANGLE_DEDUP_RAD: float = math.radians(5.0)
 STRAFE_APPROACH_MAX_HEADING_RAD: float = math.radians(15.0)
 APPROACH_TURN_COST_M_PER_RAD: float = 0.25
-RED_PREFERRED_RADIUS_M: float = 0.07
+# Red cubes while driving around: ~1.2 cm between the body side and the cube face.
+RED_PREFERRED_RADIUS_M: float = 0.10
 NON_TARGET_CUBE_AVOID_RADIUS_M: float = 0.10
 RED_GUARD_CUBE_DIST_M: float = 0.045
 PEER_PLANNING_RADIUS_M: float = 0.24
@@ -55,9 +63,31 @@ ROBOT_REAR_REACH_M: float = 0.14
 REAR_VISIBILITY_MARGIN_M: float = 0.03
 # Front scoop tip reach ahead of the roof-arrow centroid (calibrated on Phineas: 0.088 m contact).
 ROBOT_SCOOP_REACH_M: float = 0.12
+# Scoop blade position the web map was drawn with before each robot was measured.
+MODEL_BLADE_X_M: float = 0.075
+
+# Ruler measurements of 2026-12-15 (docs/robot-geometry-phase-1.md), assembled per robot in
+# robot_geometry.py. The ROBOT_* values above are the shared model the guards were tuned with.
+ROBOT_BODY_LENGTH_M: float = 0.19
+ROBOT_BODY_WIDTH_M: float = 0.15
+FERB_BLADE_GAP_M: float = 0.015
+FERB_SCOOP_REACH_M: float = 0.04
+# Estimated from the photo scale, not measured with a ruler yet.
+FERB_SCOOP_WIDTH_M: float = 0.14
+PHINEAS_BLADE_GAP_M: float = 0.02
+PHINEAS_SCOOP_REACH_M: float = 0.075
+PHINEAS_SCOOP_WIDTH_M: float = 0.15
+# Pose origin: must match overhead_core ROBOT_ARROW_LENGTH_M and
+# DEFAULT_ROBOT_POSITION_OFFSETS_M; change both groups together.
+ROOF_ARROW_LENGTH_M: float = 0.185
+ARROW_CENTROID_FROM_BASE_RATIO: float = 1.0 / 3.0
+POSE_OFFSET_FROM_ARROW_M: float = 0.08
 # Full-footprint border lookahead and margins preventing any chassis/scoop exit.
 FOOTPRINT_LOOKAHEAD_S: float = 0.25
 FOOTPRINT_BORDER_STOP_M: float = 0.025
+# With the measured outline the guard can work closer. At 0.010 m the simulated wing tips crossed
+# the tape by 2-3 mm with a 12 mm pose offset error, so do not go below this value.
+MEASURED_BORDER_STOP_M: float = 0.015
 FOOTPRINT_BORDER_SLOW_M: float = 0.08
 FOOTPRINT_SLOW_MIN_SCALE: float = 0.65
 FOOTPRINT_UNSTICK_SPEED_MPS: float = 0.06
@@ -83,14 +113,41 @@ PEER_COLLISION_ALERT_M: float = 0.34
 # the notch to leave_clear_x 0.80 m (rear at ~0.71 m): the two pre-zone lanes are only 0.09 m
 # apart and each chassis is 0.161 m wide. 0.55 m let them overlap by 2-3 cm in simulation.
 ZONE_EXCLUSION_RADIUS_M: float = 0.65
-RED_STOP_RADIUS_M: float = 0.06
-RED_SLOW_RADIUS_M: float = 0.085
+# Gaps between the real robot outline and a red cube face: the motion guard never goes below the
+# first one, and planned poses keep the second so their arrival error does not trip the guard.
+RED_FOOTPRINT_STOP_GAP_M: float = 0.005
+RED_FOOTPRINT_PLAN_GAP_M: float = 0.015
+# Covers overhead latency plus one control tick; longer would stop the robot far from the cube.
+RED_FOOTPRINT_LOOKAHEAD_S: float = 0.15
+# Free lane needed ahead of the scoop tip before a carried cube starts going around a red one.
+RED_BYPASS_LOOKAHEAD_M: float = 0.12
+# Heading error below which turning no longer helps to get around a red cube.
+DETOUR_TURN_TOL_RAD: float = math.radians(8.0)
+# Closest a path may pass a red cube when the preferred radius leaves no route: half the body, half
+# the cube, and the guard gap.
+RED_STOP_RADIUS_M: float = 0.0925
 # Center-to-center distances to the peer robot. The overhead team measured the scoop tip 0.145 m
 # ahead of the robot center (overhead_core ROBOT_SCOOP_REACH_M, 2026-12-10), so two scoops facing
 # each other touch at ~0.29 m.
 PEER_GUARD_STOP_RADIUS_M: float = 0.30
-PEER_GUARD_SLOW_RADIUS_M: float = 0.38
 APPROACH_PEER_CLEARANCE_M: float = PEER_GUARD_STOP_RADIUS_M
+# Gaps between both real robot outlines, scoops included. The stop gap absorbs the pose error of two
+# robots seen by the same camera plus the distance the peer covers until this robot sees it move.
+PEER_FOOTPRINT_STOP_GAP_M: float = 0.025
+PEER_FOOTPRINT_SLOW_GAP_M: float = 0.05
+PEER_FOOTPRINT_SLOW_SCALE: float = 0.5
+PEER_FOOTPRINT_LOOKAHEAD_S: float = 0.25
+# Smallest predicted widening that counts as separating instead of pose noise.
+PEER_GAP_IMPROVEMENT_M: float = 0.0005
+# Slower leftovers of a blocked command do not count as moving on, or the robot would never
+# step away.
+PEER_MIN_USEFUL_SPEED_MPS: float = 0.02
+# A robot with a cube waits longer, so the empty one makes room first.
+PEER_STEP_AWAY_DELAY_S: float = 1.0
+PEER_STEP_AWAY_CARRYING_DELAY_S: float = 4.0
+PEER_STEP_AWAY_SPEED_MPS: float = 0.08
+PEER_STEP_AWAY_LOOKAHEAD_S: float = 0.6
+PEER_STEP_AWAY_MIN_GAIN_M: float = 0.002
 APPROACH_ANGLE_OFFSETS_RAD: tuple[float, ...] = (
     0.0,
     math.radians(25.0),
@@ -173,7 +230,10 @@ DEFAULT_CLUTTER_PENALTY_M: float = 0.12
 DEFAULT_SCOOP_MIN_AHEAD_M: float = 0.02
 DEFAULT_SCOOP_MAX_AHEAD_M: float = 0.18
 DEFAULT_SCOOP_MAX_LATERAL_M: float = 0.11
-APPROACH_CAPTURE_MAX_AHEAD_M: float = 0.20
+# Reaches a cube from the stand-off pose plus its arrival tolerance (0.177 + 0.035 m).
+SEAT_ENTRY_MAX_AHEAD_M: float = 0.225
+# Wider than the entry limit, so overhead jitter cannot abort an entry that just started.
+SEAT_CAPTURE_MAX_AHEAD_M: float = 0.26
 SEAT_MAX_DURATION_S: float = 2.5
 SEAT_LATERAL_STRAFE_TOL_M: float = 0.03
 DEFAULT_SCOOP_OCCLUSION_GRACE_S: float = 0.80
@@ -210,6 +270,12 @@ STRAFE_SEAT_MAX_AHEAD_M: float = 0.145
 SCOOP_WING_DEPTH_M: float = 0.02
 SCOOP_CONTACT_MAX_AHEAD_M: float = 0.110
 SCOOP_CONTACT_MAX_LATERAL_M: float = 0.045
+# A cube displaced this far while the robot drives into it is touching the blade, whatever the
+# pose offset says. Above overhead jitter (~0.015 m).
+SEAT_CONTACT_SHIFT_M: float = 0.025
+# Slack over the measured contact distance, and the largest distance accepted as contact.
+SEAT_CONTACT_SLACK_M: float = 0.015
+SEAT_CONTACT_LIMIT_M: float = 0.15
 DELIVER_ENTRY_Y_INSET_M: float = 0.01
 # Slow pivot-with-hold parameters when capturing border cubes from the side.
 CUBE_PIVOT_TURN_RADPS: float = 0.65
@@ -217,6 +283,25 @@ CUBE_PIVOT_HOLD_VX_MPS: float = 0.025
 CUBE_PIVOT_EXIT_TOL_RAD: float = math.radians(20.0)
 CUBE_PIVOT_MAX_S: float = 6.0
 CUBE_PIVOT_STRAFE_HANDOFF_Y_M: float = 0.08
+# Touch-and-turn maneuver for cubes next to the border, tuned in a contact simulation. Closer
+# than the minimum gap no pose reaches the cube without a wing over the tape.
+BORDER_DRAG_MIN_CUBE_GAP_M: float = 0.028
+BORDER_DRAG_MAX_CUBE_GAP_M: float = 0.08
+BORDER_DRAG_START_TILT_RAD: float = math.radians(12.0)
+BORDER_DRAG_FINAL_TILT_RAD: float = math.radians(10.0)
+BORDER_DRAG_CUBE_OFFSET_M: float = 0.03
+BORDER_DRAG_PIVOT_SLACK_M: float = 0.004
+BORDER_DRAG_MIN_ENTRY_M: float = 0.04
+BORDER_DRAG_ENTRY_TOL_M: float = 0.004
+# Distance to the pivot pose at which a stop by the border guard still counts as arrived.
+BORDER_DRAG_BLOCKED_TOL_M: float = 0.015
+BORDER_DRAG_LATERAL_TOL_M: float = 0.008
+BORDER_DRAG_HEADING_TOL_RAD: float = math.radians(4.0)
+BORDER_DRAG_SPEED_MPS: float = 0.06
+BORDER_DRAG_TURN_RADPS: float = 0.5
+BORDER_DRAG_ARRIVAL_M: float = 0.035
+# Whole maneuver, including the drive to the entry pose.
+BORDER_DRAG_MAX_S: float = 25.0
 # Unified carry controller tolerances and lane-strafe engagement span.
 CUBE_CARRY_ALIGN_TOL_RAD: float = math.radians(22.0)
 CUBE_CARRY_EXIT_TOL_RAD: float = math.radians(14.0)
@@ -272,6 +357,10 @@ DEFAULT_RECOVER_TIMEOUT_S: float = 2.5
 DEFAULT_MAX_RECOVER_RETRIES: int = 3
 MAX_LINE_ESCAPES_PER_TARGET: int = 2
 DEFAULT_EXCLUSION_TTL_S: float = 15.0
+# Waits after consecutive capture failures on one cube; the last one repeats.
+EXCLUSION_BACKOFF_S: tuple[float, ...] = (3.0, 6.0, 12.0)
+# Above overhead jitter (~0.015 m), so only a cube that really moved is released early.
+EXCLUSION_MOVED_M: float = 0.04
 DEFAULT_LINE_STOP_S: float = 0.20
 DEFAULT_LINE_BACKUP_S: float = 0.50
 # Upper bound on black-line reverse so a stuck sensor cannot back up forever.
@@ -385,6 +474,15 @@ class ObstacleKind(StrEnum):
     CUBE = "CUBE"
     WALL = "WALL"
     ZONE = "ZONE"
+
+
+class BorderDragPhase(StrEnum):
+    """Phases of the touch-and-turn maneuver for cubes next to the border."""
+
+    TRANSIT = "TRANSIT"
+    ENTER = "ENTER"
+    TURN = "TURN"
+    DONE = "DONE"
 
 
 class CubeColor(StrEnum):

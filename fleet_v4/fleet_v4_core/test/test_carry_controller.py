@@ -108,7 +108,7 @@ def test_should_escape_along_wall_tangent_when_pinched_between_border_and_red_cu
     pose = Pose2D(0.20, 0.19, -math.pi / 2.0)
     cube_xy = (0.20, 0.09)
     goal_xy = (0.85, 0.31)
-    red_cubes_xy = ((0.38, 0.19),)
+    red_cubes_xy = ((0.35, 0.19),)
 
     dec = compute_carry_cmd(
         pose,

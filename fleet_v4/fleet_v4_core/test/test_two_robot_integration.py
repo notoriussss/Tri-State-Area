@@ -190,7 +190,7 @@ def test_should_deliver_blue_and_yellow_cubes_with_two_coordinated_robots() -> N
 
 
 def test_should_complete_three_consecutive_deliveries_avoiding_red_cubes() -> None:
-    sim = _MiniSim()
+    sim = _ScoopCarrySim()
     sim.robots = {RobotName.FERB.value: Pose2D(0.24, 0.24, 0.0)}
     sim.cubes = [
         [1, CubeColor.YELLOW, 0.68, 0.22],
