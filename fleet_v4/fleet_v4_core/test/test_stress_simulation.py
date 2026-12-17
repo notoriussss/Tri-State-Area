@@ -14,11 +14,16 @@ from fleet_v4_core.border_guard import limit_reverse_near_border
 from fleet_v4_core.constants import (
     CONTROL_RATE_HZ,
     DEFAULT_LEAVE_CLEAR_X_M,
+    HAL_LINE_POLL_PERIOD_S,
+    HAL_WATCHDOG_TIMEOUT_S,
+    MEASURED_BORDER_STOP_M,
     POINT_EPSILON_M,
     REAR_VISIBILITY_MARGIN_M,
     ROBOT_REAR_REACH_M,
     CubeColor,
+    MotorDriverType,
     PlannerState,
+    RobotMode,
     RobotName,
     VirtualSensorEvent,
 )
@@ -29,16 +34,22 @@ from fleet_v4_core.footprint_guard import (
     red_footprint_gap_m,
 )
 from fleet_v4_core.front_camera import FrontCubeDetection
+from fleet_v4_core.hal_guard import HalGuard, HalGuardConfig
+from fleet_v4_core.hal_line import FakeLineSensor, LineSensorConfig
+from fleet_v4_core.hal_motors import FakeMotors, MotorHardwareConfig
+from fleet_v4_core.hal_watchdog import HalWatchdog
 from fleet_v4_core.math_utils import wrap_angle
 from fleet_v4_core.obstacle_guard import ObstacleGuard
 from fleet_v4_core.peer_footprint_guard import PeerFootprintGuard, peer_footprint_gap_m
-from fleet_v4_core.robot_geometry import MODEL_GEOMETRY
+from fleet_v4_core.robot_geometry import MODEL_GEOMETRY, measured_geometry_for
 from fleet_v4_core.state_machine import (
     CollectorStateMachine,
     CycleInputs,
     default_state_machine_config,
 )
 from fleet_v4_core.types import (
+    ZERO_VELOCITY_CMD,
+    ArenaMapConfig,
     CubeObservation,
     PlanSnapshot,
     Pose2D,
@@ -238,9 +249,7 @@ def test_should_complete_full_two_robot_six_cube_match_without_loops_or_deadlock
                     for c in sim.cubes:
                         if is_cube_in_delivery_zone((c[2], c[3])) and c[1].value in sim.delivered:
                             sim.delivered[c[1].value] += 1
-                    sim.cubes = [
-                        c for c in sim.cubes if not is_cube_in_delivery_zone((c[2], c[3]))
-                    ]
+                    sim.cubes = [c for c in sim.cubes if not is_cube_in_delivery_zone((c[2], c[3]))]
             elif zc.should_request(now_s):
                 zc.note_requested(now_s)
                 if sim.zone_holder in ("", name):
@@ -647,9 +656,7 @@ def test_should_never_rotate_in_protected_zone_or_sweep_delivered_cubes_during_r
                     now_s=now_s,
                     own_pose=own_pose,
                     red_cubes_xy=(),
-                    ignore_zone=(
-                        out.state == PlannerState.DELIVER and zc.is_granted(hb, now_s)
-                    ),
+                    ignore_zone=(out.state == PlannerState.DELIVER and zc.is_granted(hb, now_s)),
                 ).cmd
             if not out.allow_line_escape:
                 cmd = guard_zone_rotation(cmd, own_pose)
@@ -820,8 +827,7 @@ class _PivotScoopSim(_ArenaSim):
                     ahead = ct * dx + st * dy
                     lat = -st * dx + ct * dy
                     is_turning_away = (
-                        abs(rcmd.vy_mps) <= POINT_EPSILON_M
-                        and rcmd.wz_radps * lat <= 0.0
+                        abs(rcmd.vy_mps) <= POINT_EPSILON_M and rcmd.wz_radps * lat <= 0.0
                     )
                     if cube[1] == CubeColor.RED and is_turning_away:
                         continue
@@ -1017,9 +1023,7 @@ def test_should_satisfy_four_global_invariants_in_two_robot_full_pipeline_match(
                     for cube in sim.cubes:
                         if is_cube_in_delivery_zone((cube[2], cube[3])):
                             sim.delivered[cube[1].value] += 1
-                    sim.cubes = [
-                        c for c in sim.cubes if not is_cube_in_delivery_zone((c[2], c[3]))
-                    ]
+                    sim.cubes = [c for c in sim.cubes if not is_cube_in_delivery_zone((c[2], c[3]))]
             elif zc.should_request(now_s):
                 zc.note_requested(now_s)
                 if sim.zone_holder in ("", name):
@@ -1073,12 +1077,8 @@ def test_should_deliver_same_committed_cube_despite_contact_occlusion_and_noise(
         if cube_10 is not None and math.hypot(cube_10[2] - pose.x_m, cube_10[3] - pose.y_m) < 0.16:
             if occlusion_start_s is None:
                 occlusion_start_s = now_s
-        is_occluded = (
-            occlusion_start_s is not None and 0.0 <= (now_s - occlusion_start_s) < 1.0
-        )
-        visible_cubes = tuple(
-            c for c in world.cubes if not (is_occluded and c.cube_id == 10)
-        )
+        is_occluded = occlusion_start_s is not None and 0.0 <= (now_s - occlusion_start_s) < 1.0
+        visible_cubes = tuple(c for c in world.cubes if not (is_occluded and c.cube_id == 10))
         if is_occluded and cube_10 is not None:
             front_det = FrontCubeDetection(is_visible=True, lateral_error_norm=0.0, area_ratio=0.07)
 
@@ -1123,9 +1123,7 @@ def test_should_deliver_same_committed_cube_despite_contact_occlusion_and_noise(
                 for cube in sim.cubes:
                     if is_cube_in_delivery_zone((cube[2], cube[3])):
                         sim.delivered[cube[1].value] += 1
-                sim.cubes = [
-                    c for c in sim.cubes if not is_cube_in_delivery_zone((c[2], c[3]))
-                ]
+                sim.cubes = [c for c in sim.cubes if not is_cube_in_delivery_zone((c[2], c[3]))]
                 break
         elif zc.should_request(now_s):
             zc.note_requested(now_s)
@@ -1135,3 +1133,121 @@ def test_should_deliver_same_committed_cube_despite_contact_occlusion_and_noise(
     assert committed_id == 10
     assert switched_after_push is False
     assert sim.delivered[CubeColor.YELLOW.value] == 1
+
+
+def test_should_escape_physical_black_tape_via_hal_guard_and_watchdog_without_crossing() -> None:
+    clock_now_s = 0.0
+
+    def _clock() -> float:
+        return clock_now_s
+
+    arena = ArenaMapConfig(
+        border_stop_m=MEASURED_BORDER_STOP_M,
+        geometry=measured_geometry_for(RobotName.FERB.value),
+    )
+    motors = FakeMotors(MotorHardwareConfig(driver=MotorDriverType.FAKE, max_duty_ratio=1.0))
+    sensor = FakeLineSensor(LineSensorConfig(confirm_reads=1, black_mv=900))
+    guard = HalGuard(
+        motors,
+        sensor,
+        HalGuardConfig(watchdog_timeout_s=HAL_WATCHDOG_TIMEOUT_S),
+    )
+    watchdog = HalWatchdog(
+        guard,
+        period_s=HAL_LINE_POLL_PERIOD_S,
+        clock=_clock,
+        poll_line=True,
+    )
+    wm = WorldModel(WorldModelConfig(RobotName.FERB.value, RobotName.PHINEAS.value))
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    pose = Pose2D(1.01, 0.16, 0.0)
+    cubes = (CubeObservation(21, CubeColor.YELLOW, 0.55, 0.35, 0.95),)
+    dt_s = 1.0 / CONTROL_RATE_HZ
+    substeps = int(round(dt_s / HAL_LINE_POLL_PERIOD_S))
+    tape_trigger_m = 0.022
+    tape_clear_m = 0.026
+    seen_line_latch = False
+    resumed_after_escape = False
+    min_gap_m = math.inf
+    applied_cmd = ZERO_VELOCITY_CMD
+
+    # Simulate physical approach into right border black tape outside [0.27, 0.44].
+    for tick in range(160):
+        clock_now_s = tick * dt_s
+        wm.update_world(
+            WorldSnapshot(
+                clock_now_s,
+                cubes,
+                (RobotObservation(RobotName.FERB.value, pose.x_m, pose.y_m, pose.theta_rad, 0.95),),
+            )
+        )
+        line_trip = guard.consume_line_state()
+        if tick < 20 and not seen_line_latch:
+            # Simulates an unguarded fast surge before the next planner/guard cycle.
+            cmd = VelocityCmd(0.22, 0.0, 0.0)
+            allow_escape = False
+        else:
+            out = fsm.step(
+                wm,
+                CycleInputs(
+                    now_s=clock_now_s,
+                    dt_s=dt_s,
+                    line_detected=line_trip,
+                ),
+            )
+            cmd = out.cmd
+            allow_escape = out.allow_line_escape
+            if (
+                seen_line_latch
+                and not guard.line_latched
+                and out.state == PlannerState.GO_TO_APPROACH
+            ):
+                resumed_after_escape = True
+                break
+
+        status = guard.drive(
+            cmd,
+            now_s=clock_now_s,
+            allow_line_escape=allow_escape,
+            own_pose=pose,
+            arena_config=arena,
+        )
+        if status.mode == RobotMode.STOPPED_LINE:
+            seen_line_latch = True
+        if status.mode == RobotMode.STOPPED_LINE and not allow_escape:
+            blocked = guard.drive(
+                VelocityCmd(0.0, 0.0, 0.6),
+                now_s=clock_now_s,
+                allow_line_escape=True,
+                own_pose=pose,
+                arena_config=arena,
+            )
+            assert all(duty == 0.0 for duty in motors.duties.values())
+            assert blocked.mode == RobotMode.STOPPED_LINE
+
+        for _ in range(substeps):
+            clock_now_s += HAL_LINE_POLL_PERIOD_S
+            is_moving = any(duty != 0.0 for duty in motors.duties.values())
+            applied_cmd = guard.last_motion_cmd if is_moving else ZERO_VELOCITY_CMD
+            cos_t = math.cos(pose.theta_rad)
+            sin_t = math.sin(pose.theta_rad)
+            pose = Pose2D(
+                pose.x_m
+                + (applied_cmd.vx_mps * cos_t - applied_cmd.vy_mps * sin_t)
+                * HAL_LINE_POLL_PERIOD_S,
+                pose.y_m
+                + (applied_cmd.vx_mps * sin_t + applied_cmd.vy_mps * cos_t)
+                * HAL_LINE_POLL_PERIOD_S,
+                wrap_angle(pose.theta_rad + applied_cmd.wz_radps * HAL_LINE_POLL_PERIOD_S),
+            )
+            gap_m = min_border_gap_m(pose, allow_zone_notch=False, config=arena)
+            min_gap_m = min(min_gap_m, gap_m)
+            if gap_m <= tape_trigger_m:
+                sensor.set_reading(do_value=1, ao_counts=3000)
+            elif gap_m >= tape_clear_m:
+                sensor.set_reading(do_value=0, ao_counts=140)
+            watchdog.check_once()
+
+    assert seen_line_latch is True
+    assert resumed_after_escape is True
+    assert min_gap_m > 0.0

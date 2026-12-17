@@ -9,7 +9,9 @@ from dataclasses import dataclass, field, replace
 
 from fleet_v4_core.border_guard import limit_reverse_near_border
 from fleet_v4_core.constants import (
+    CAMERA_PIPELINE_LATENCY_S,
     CONTROL_RATE_HZ,
+    FOOTPRINT_LOOKAHEAD_S,
     MEASURED_BORDER_STOP_M,
     RED_PREFERRED_RADIUS_M,
     CubeColor,
@@ -94,6 +96,9 @@ def run_capture(
     cube_xy: Point2D,
     red_xy: Point2D | None = None,
     limit_s: float = 60.0,
+    camera_latency_s: float = 0.0,
+    pose_noise_m: float = 0.0,
+    match_node_guards: bool = False,
 ) -> CaptureRun:
     """Drives one robot through the node pipeline until it delivers its cube."""
     is_ferb = robot_name == RobotName.FERB.value
@@ -109,6 +114,13 @@ def run_capture(
         positions[RED_ID] = red_xy
     pose = start
     run = CaptureRun()
+    delay_ticks = max(0, int(round(camera_latency_s * CONTROL_RATE_HZ)))
+    obs_history: list[tuple[tuple[CubeObservation, ...], RobotObservation]] = []
+    lookahead_s = (
+        FOOTPRINT_LOOKAHEAD_S + CAMERA_PIPELINE_LATENCY_S
+        if match_node_guards
+        else FOOTPRINT_LOOKAHEAD_S
+    )
 
     for tick in range(int(limit_s * CONTROL_RATE_HZ)):
         now_s = tick * DT_S
@@ -122,8 +134,15 @@ def run_capture(
             )
             for cube_id, xy in positions.items()
         )
-        robot = RobotObservation(robot_name, pose.x_m, pose.y_m, pose.theta_rad, CONFIDENCE)
-        world.update_world(WorldSnapshot(now_s, cubes, (robot,)))
+        noise_sign = 1.0 if tick % 2 == 0 else -1.0
+        obs_x_m = pose.x_m + noise_sign * pose_noise_m
+        obs_y_m = pose.y_m - noise_sign * pose_noise_m
+        robot = RobotObservation(robot_name, obs_x_m, obs_y_m, pose.theta_rad, CONFIDENCE)
+        obs_history.append((cubes, robot))
+        delayed_idx = max(0, len(obs_history) - 1 - delay_ticks)
+        seen_cubes, seen_robot = obs_history[delayed_idx]
+        seen_stamp_s = now_s - delay_ticks * DT_S
+        world.update_world(WorldSnapshot(max(0.0, seen_stamp_s), seen_cubes, (seen_robot,)))
         out = fsm.step(
             world,
             CycleInputs(
@@ -132,7 +151,7 @@ def run_capture(
                 line_detected=False,
                 zone_granted=True,
                 zone_ready=True,
-                delivery_slot_xy=select_free_delivery_slot(cubes),
+                delivery_slot_xy=select_free_delivery_slot(seen_cubes),
             ),
         )
         if tick == 0:
@@ -151,14 +170,31 @@ def run_capture(
             cmd = guard.filter(
                 cmd,
                 now_s=now_s,
-                own_pose=pose,
+                own_pose=Pose2D(seen_robot.x_m, seen_robot.y_m, seen_robot.theta_rad),
                 red_cubes_xy=tuple(xy for key, xy in positions.items() if key == RED_ID),
                 ignore_zone=out.state == PlannerState.DELIVER,
             ).cmd
         if not out.allow_line_escape:
-            cmd = guard_zone_rotation(cmd, pose, config=arena)
-            cmd = limit_reverse_near_border(cmd, pose, config=arena)
-            cmd = guard_arena_footprint(cmd, pose, config=arena)
+            filter_pose = Pose2D(seen_robot.x_m, seen_robot.y_m, seen_robot.theta_rad)
+            allow_notch = (
+                out.state in (PlannerState.DELIVER, PlannerState.LEAVE)
+                if match_node_guards
+                else True
+            )
+            cmd = guard_zone_rotation(cmd, filter_pose, config=arena)
+            cmd = limit_reverse_near_border(
+                cmd,
+                filter_pose,
+                allow_zone_notch=allow_notch,
+                config=arena,
+            )
+            cmd = guard_arena_footprint(
+                cmd,
+                filter_pose,
+                allow_zone_notch=allow_notch,
+                lookahead_s=lookahead_s,
+                config=arena,
+            )
 
         for _ in range(PHYSICS_SUBSTEPS):
             pose = _integrate(pose, cmd, DT_S / PHYSICS_SUBSTEPS)

@@ -7,11 +7,13 @@ from fleet_v4_core.arena_map import (
     ArenaMapConfig,
     CircularObstacle,
     choose_push_plan,
+    clamp_to_safe_arena,
     classify_cube_for_map,
     compute_approach_pose,
     default_pre_zone_xy,
     distance_point_to_segment,
     is_cube_in_delivery_zone,
+    is_point_in_doorway_corridor,
     is_point_in_safe_arena,
     is_robot_pose_visible,
     is_segment_clear,
@@ -77,49 +79,70 @@ def test_should_classify_cubes_accurately_for_live_arena_map() -> None:
     guarded = CubeObservation(6, CubeColor.YELLOW, 0.50, 0.45, 0.95)
     border = CubeObservation(7, CubeColor.YELLOW, 0.02, 0.31, 0.95)
 
-    assert classify_cube_for_map(
-        reachable,
-        target_color=CubeColor.YELLOW,
-        pre_zone_xy=pre_zone,
-        red_cubes_xy=reds,
-    ) == CubeTag.REACHABLE
-    assert classify_cube_for_map(
-        delivered,
-        target_color=CubeColor.YELLOW,
-        pre_zone_xy=pre_zone,
-        red_cubes_xy=reds,
-    ) == CubeTag.DELIVERED
-    assert classify_cube_for_map(
-        red_obs,
-        target_color=CubeColor.YELLOW,
-        pre_zone_xy=pre_zone,
-        red_cubes_xy=reds,
-    ) == CubeTag.RED_OBSTACLE
-    assert classify_cube_for_map(
-        other_col,
-        target_color=CubeColor.YELLOW,
-        pre_zone_xy=pre_zone,
-        red_cubes_xy=reds,
-    ) == CubeTag.OTHER_ROBOT
-    assert classify_cube_for_map(
-        claimed,
-        target_color=CubeColor.YELLOW,
-        pre_zone_xy=pre_zone,
-        red_cubes_xy=reds,
-        peer_target_id=5,
-    ) == CubeTag.PEER_CLAIMED
-    assert classify_cube_for_map(
-        guarded,
-        target_color=CubeColor.YELLOW,
-        pre_zone_xy=pre_zone,
-        red_cubes_xy=reds,
-    ) == CubeTag.GUARDED_BY_RED
-    assert classify_cube_for_map(
-        border,
-        target_color=CubeColor.YELLOW,
-        pre_zone_xy=pre_zone,
-        red_cubes_xy=reds,
-    ) == CubeTag.NEAR_BORDER
+    assert (
+        classify_cube_for_map(
+            reachable,
+            target_color=CubeColor.YELLOW,
+            pre_zone_xy=pre_zone,
+            red_cubes_xy=reds,
+        )
+        == CubeTag.REACHABLE
+    )
+    assert (
+        classify_cube_for_map(
+            delivered,
+            target_color=CubeColor.YELLOW,
+            pre_zone_xy=pre_zone,
+            red_cubes_xy=reds,
+        )
+        == CubeTag.DELIVERED
+    )
+    assert (
+        classify_cube_for_map(
+            red_obs,
+            target_color=CubeColor.YELLOW,
+            pre_zone_xy=pre_zone,
+            red_cubes_xy=reds,
+        )
+        == CubeTag.RED_OBSTACLE
+    )
+    assert (
+        classify_cube_for_map(
+            other_col,
+            target_color=CubeColor.YELLOW,
+            pre_zone_xy=pre_zone,
+            red_cubes_xy=reds,
+        )
+        == CubeTag.OTHER_ROBOT
+    )
+    assert (
+        classify_cube_for_map(
+            claimed,
+            target_color=CubeColor.YELLOW,
+            pre_zone_xy=pre_zone,
+            red_cubes_xy=reds,
+            peer_target_id=5,
+        )
+        == CubeTag.PEER_CLAIMED
+    )
+    assert (
+        classify_cube_for_map(
+            guarded,
+            target_color=CubeColor.YELLOW,
+            pre_zone_xy=pre_zone,
+            red_cubes_xy=reds,
+        )
+        == CubeTag.GUARDED_BY_RED
+    )
+    assert (
+        classify_cube_for_map(
+            border,
+            target_color=CubeColor.YELLOW,
+            pre_zone_xy=pre_zone,
+            red_cubes_xy=reds,
+        )
+        == CubeTag.NEAR_BORDER
+    )
 
 
 def test_should_detect_segment_obstacle_collision_and_clear_corridor() -> None:
@@ -369,3 +392,42 @@ def test_should_keep_previous_approach_angle_when_alternative_is_marginally_chea
     assert len(without_hyst) >= 2
     assert len(with_hyst) >= 2
     assert abs(with_hyst[0].approach_pose.theta_rad) <= DIRECT_PUSH_MAX_ANGLE_RAD
+
+
+def test_should_keep_safe_arena_open_across_delivery_doorway_when_corridor_unblocked() -> None:
+    cfg = ArenaMapConfig()
+    doorway_pt = (1.12, 0.355)
+    zone_pt = (1.19, 0.355)
+
+    assert is_point_in_doorway_corridor(doorway_pt, cfg) is True
+    assert is_point_in_safe_arena(doorway_pt, config=cfg) is True
+    assert is_point_in_safe_arena(zone_pt, allow_zone_notch=True, config=cfg) is True
+    assert is_point_in_safe_arena((1.12, 0.20), allow_zone_notch=True, config=cfg) is False
+    assert is_point_in_safe_arena((1.12, 0.50), allow_zone_notch=True, config=cfg) is False
+    assert clamp_to_safe_arena(doorway_pt, cfg) == doorway_pt
+
+
+def test_should_classify_cube_in_doorway_margin_as_reachable_when_inside_corridor() -> None:
+    cfg = ArenaMapConfig()
+    doorway_cube = CubeObservation(10, CubeColor.YELLOW, 1.12, 0.355, 0.95)
+    border_cube = CubeObservation(11, CubeColor.YELLOW, 1.12, 0.18, 0.95)
+
+    doorway_tag = classify_cube_for_map(
+        doorway_cube,
+        target_color=CubeColor.YELLOW,
+        pre_zone_xy=(0.85, 0.31),
+        red_cubes_xy=(),
+        peer_pose=None,
+        config=cfg,
+    )
+    border_tag = classify_cube_for_map(
+        border_cube,
+        target_color=CubeColor.YELLOW,
+        pre_zone_xy=(0.85, 0.31),
+        red_cubes_xy=(),
+        peer_pose=None,
+        config=cfg,
+    )
+
+    assert doorway_tag == CubeTag.REACHABLE
+    assert border_tag == CubeTag.NEAR_BORDER

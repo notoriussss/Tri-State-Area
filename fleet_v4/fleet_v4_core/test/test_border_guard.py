@@ -3,7 +3,6 @@
 import math
 
 import pytest
-
 from fleet_v4_core.border_guard import limit_reverse_near_border
 from fleet_v4_core.constants import (
     ARENA_CENTER_X_M,
@@ -188,3 +187,19 @@ def test_should_preserve_lateral_and_rotation_when_reverse_is_zeroed() -> None:
     assert filtered.vx_mps == 0.0
     assert filtered.vy_mps == DEFAULT_STAR_STRAFE_MPS
     assert filtered.wz_radps == -DEFAULT_STAR_TURN_RADPS
+
+
+def test_should_block_reverse_when_rear_corner_hits_tape_below_notch_or_zone_denied() -> None:
+    pose_angled = Pose2D(ARENA_WIDTH_M - ROBOT_REAR_REACH_M - NEAR_EDGE_GAP_M, 0.30, math.pi)
+    pose_centered = Pose2D(
+        ARENA_WIDTH_M - ROBOT_REAR_REACH_M - NEAR_EDGE_GAP_M,
+        ZONE_ENTRY_CENTER_Y_M,
+        math.pi,
+    )
+    cmd = VelocityCmd(-DEFAULT_LEAVE_SPEED_MPS, 0.0, 0.0)
+
+    blocked_corner = limit_reverse_near_border(cmd, pose_angled, allow_zone_notch=True)
+    blocked_denied = limit_reverse_near_border(cmd, pose_centered, allow_zone_notch=False)
+
+    assert blocked_corner.vx_mps == 0.0
+    assert blocked_denied.vx_mps == 0.0

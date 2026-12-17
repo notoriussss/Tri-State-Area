@@ -117,3 +117,18 @@ def test_should_plan_two_stage_cube_push_waypoints_around_red_obstacle() -> None
             path.waypoints[idx],
         )
         assert seg_dist_m >= RED_STOP_RADIUS_M
+
+
+def test_should_plan_push_waypoints_into_delivery_slot_without_empty_path() -> None:
+    cubes = (CubeObservation(1, CubeColor.YELLOW, 0.90, 0.355, 0.95),)
+
+    path = plan_cube_push_waypoints(
+        (0.90, 0.355),
+        (1.205, 0.355),
+        cubes=cubes,
+        excluded_cube_id=1,
+    )
+
+    assert path.is_valid is True
+    assert len(path.waypoints) >= 2
+    assert path.waypoints[-1][0] >= 1.19

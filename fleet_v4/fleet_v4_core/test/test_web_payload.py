@@ -4,7 +4,10 @@ import sys
 from pathlib import Path
 
 from fleet_v4_core.constants import (
+    ZONE_ENTRY_MAX_Y_M,
+    ZONE_ENTRY_MIN_Y_M,
     CubeColor,
+    CubeTag,
     PlannerState,
     RobotMode,
 )
@@ -119,3 +122,39 @@ def test_should_tag_blocked_by_peer_and_slot_near_cube_in_payload() -> None:
     peer_geometry = payload["peer_geometry"]
     assert round(own_geometry["tip_x_m"] - peer_geometry["tip_x_m"], 3) == 0.035
     assert own_geometry["rear_x_m"] < 0.0 < own_geometry["blade_x_m"] < own_geometry["tip_x_m"]
+
+
+def test_should_expose_doorway_entry_bounds_and_tag_doorway_cube_reachable() -> None:
+    cubes = (CubeObservation(15, CubeColor.YELLOW, 1.12, 0.355, 0.95),)
+
+    payload = build_web_status_payload(
+        WebPayloadInputs(
+            now_s=10.0,
+            robot_name="ferb",
+            peer_name="phineas",
+            target_color=CubeColor.YELLOW,
+            pre_zone_xy=(0.85, 0.31),
+            auto_enabled=True,
+            fsm_state=PlannerState.GO_TO_APPROACH.value,
+            hal_status=RobotStatusSnapshot(False, 0.0, 20, RobotMode.RUN),
+            line_text="white",
+            zone_status_text="FREE",
+            own_pose=Pose2D(0.90, 0.355, 0.0),
+            peer_pose=None,
+            world_age_s=0.02,
+            pose_lost=False,
+            pose_lost_s=0.0,
+            cubes=cubes,
+            active_plan=None,
+            peer_plan=None,
+            last_guard=None,
+            front_camera_active=False,
+            front_camera_text="",
+            last_target_release_reason="",
+        )
+    )
+
+    tags = {item["id"]: item["tag"] for item in payload["cubes"]}
+    assert payload["arena"]["zone_entry_min_y_m"] == ZONE_ENTRY_MIN_Y_M
+    assert payload["arena"]["zone_entry_max_y_m"] == ZONE_ENTRY_MAX_Y_M
+    assert tags[15] == CubeTag.REACHABLE.value

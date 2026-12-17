@@ -45,6 +45,19 @@ BORDER_CUBES_XY = (
     (0.50, 0.04),
     (0.55, 0.66),
 )
+LATENCY_BORDER_CUBES_XY = (
+    (0.06, 0.35),
+    (0.55, 0.65),
+    (0.55, 0.05),
+    (1.06, 0.14),
+    (1.06, 0.56),
+)
+DOORWAY_MARGIN_CUBES_XY = (
+    (1.10, 0.355),
+    (1.12, 0.35),
+    (1.14, 0.36),
+    (1.18, 0.355),
+)
 MAX_RED_TRAVEL_M = 0.001
 
 
@@ -143,3 +156,39 @@ def test_should_preview_on_the_web_the_pose_that_the_robot_drives_to(
         (run.first_approach_pose.x_m, run.first_approach_pose.y_m),
         abs=0.001,
     )
+
+
+@pytest.mark.parametrize("robot_name", ROBOTS)
+@pytest.mark.parametrize("cube_xy", LATENCY_BORDER_CUBES_XY)
+def test_should_keep_all_corners_inside_borders_under_150ms_latency_and_noise(
+    robot_name: str,
+    cube_xy: tuple[float, float],
+) -> None:
+    run = run_capture(
+        robot_name,
+        START,
+        cube_xy=cube_xy,
+        limit_s=25.0,
+        camera_latency_s=0.15,
+        pose_noise_m=0.012,
+        match_node_guards=True,
+    )
+
+    assert run.min_border_gap_m > 0.0
+
+
+@pytest.mark.parametrize("robot_name", ROBOTS)
+@pytest.mark.parametrize("cube_xy", DOORWAY_MARGIN_CUBES_XY)
+def test_should_deliver_cube_starting_inside_doorway_margin_for_both_robots(
+    robot_name: str,
+    cube_xy: tuple[float, float],
+) -> None:
+    run = run_capture(
+        robot_name,
+        Pose2D(0.82, 0.355, 0.0),
+        cube_xy=cube_xy,
+        match_node_guards=True,
+    )
+
+    assert run.is_delivered is True
+    assert run.min_border_gap_m > 0.0

@@ -4,7 +4,7 @@ import threading
 
 from fleet_v4_core.constants import MotorDriverType, RobotMode
 from fleet_v4_core.hal_guard import HalGuard
-from fleet_v4_core.hal_line import FakeLineSensor
+from fleet_v4_core.hal_line import FakeLineSensor, LineSensorConfig
 from fleet_v4_core.hal_motors import FakeMotors, MotorHardwareConfig
 from fleet_v4_core.hal_watchdog import HalWatchdog
 from fleet_v4_core.types import VelocityCmd
@@ -84,3 +84,23 @@ def test_should_start_a_single_thread_when_started_twice() -> None:
 
     assert alive is True
     assert watchdog.is_running is False
+
+
+def test_should_poll_line_and_latch_trip_when_poll_line_is_enabled() -> None:
+    motors = FakeMotors(MotorHardwareConfig(driver=MotorDriverType.FAKE))
+    sensor = FakeLineSensor(LineSensorConfig(confirm_reads=2, black_mv=900))
+    guard = HalGuard(motors, sensor)
+    guard.drive(FORWARD, now_s=0.0)
+    watchdog = HalWatchdog(guard, clock=lambda: 0.05, poll_line=True)
+    sensor.set_reading(do_value=1, ao_counts=3000)
+
+    watchdog.check_once()
+    watchdog.check_once()
+    # Even if sensor bounces back to white before control loop runs, trip remains consumed once.
+    sensor.set_reading(do_value=0, ao_counts=0)
+    watchdog.check_once()
+
+    assert guard.status(0.05).mode == RobotMode.STOPPED_LINE
+    assert all(duty == 0.0 for duty in motors.duties.values())
+    assert guard.line_latched is True
+    assert guard.consume_line_state() is True

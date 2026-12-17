@@ -1,6 +1,7 @@
 """Unit tests for HalGuard local black-line and 300 ms watchdog reflexes."""
 
 from fleet_v4_core.constants import (
+    HAL_LINE_LATCH_CLEAR_S,
     HAL_WATCHDOG_TIMEOUT_S,
     MotorDriverType,
     RobotMode,
@@ -9,7 +10,7 @@ from fleet_v4_core.constants import (
 from fleet_v4_core.hal_guard import HalGuard, HalGuardConfig, is_line_escape_cmd
 from fleet_v4_core.hal_line import FakeLineSensor, LineSensorConfig
 from fleet_v4_core.hal_motors import FakeMotors, MotorHardwareConfig
-from fleet_v4_core.types import ZERO_VELOCITY_CMD, VelocityCmd
+from fleet_v4_core.types import ZERO_VELOCITY_CMD, Pose2D, VelocityCmd
 
 BLACK_DO = 1
 BLACK_AO_COUNTS = 3000
@@ -21,9 +22,7 @@ TURN_LEFT = VelocityCmd(0.0, 0.0, 0.5)
 
 
 def _build_guard(*, confirm_reads: int = 1) -> tuple[HalGuard, FakeMotors, FakeLineSensor]:
-    motors = FakeMotors(
-        MotorHardwareConfig(driver=MotorDriverType.FAKE, max_duty_ratio=1.0)
-    )
+    motors = FakeMotors(MotorHardwareConfig(driver=MotorDriverType.FAKE, max_duty_ratio=1.0))
     sensor = FakeLineSensor(LineSensorConfig(confirm_reads=confirm_reads, black_mv=900))
     guard = HalGuard(
         motors,
@@ -112,14 +111,14 @@ def test_should_block_strafe_that_keeps_crossing_the_line_when_escape_is_allowed
     assert not _all_stopped(motors)
 
 
-def test_should_allow_pure_rotation_on_line_when_escape_is_allowed() -> None:
+def test_should_reject_pure_rotation_on_line_even_when_escape_is_allowed() -> None:
     guard, motors, sensor = _build_guard()
     guard.drive(FORWARD, now_s=1.0)
     _put_on_line(guard, sensor)
 
     guard.drive(TURN_LEFT, now_s=1.05, allow_line_escape=True)
 
-    assert not _all_stopped(motors)
+    assert _all_stopped(motors)
 
 
 def test_should_ignore_single_noisy_sample_when_two_reads_are_required() -> None:
@@ -184,5 +183,55 @@ def test_should_accept_only_opposite_linear_motion_as_line_escape() -> None:
     assert is_line_escape_cmd(REVERSE, FORWARD) is True
     assert is_line_escape_cmd(FORWARD, FORWARD) is False
     assert is_line_escape_cmd(STRAFE_RIGHT, STRAFE_LEFT) is True
-    assert is_line_escape_cmd(TURN_LEFT, FORWARD) is True
+    assert is_line_escape_cmd(TURN_LEFT, FORWARD) is False
+    assert is_line_escape_cmd(VelocityCmd(-0.10, 0.0, 0.5), FORWARD) is False
     assert is_line_escape_cmd(STRAFE_LEFT, ZERO_VELOCITY_CMD) is False
+
+
+def test_should_preserve_last_linear_cmd_when_pure_turn_precedes_line() -> None:
+    guard, motors, sensor = _build_guard()
+    guard.drive(REVERSE, now_s=1.0)
+    guard.drive(TURN_LEFT, now_s=1.05)
+    _put_on_line(guard, sensor)
+
+    guard.drive(REVERSE, now_s=1.10, allow_line_escape=True)
+    blocked_duties = dict(motors.duties)
+    guard.drive(FORWARD, now_s=1.15, allow_line_escape=True)
+
+    assert guard.last_linear_cmd == REVERSE
+    assert all(duty == 0.0 for duty in blocked_duties.values())
+    assert motors.duties[WheelName.FR] > 0.0
+
+
+def test_should_keep_line_latched_when_sensor_crosses_tape_to_white_outside() -> None:
+    guard, motors, sensor = _build_guard()
+    guard.drive(FORWARD, now_s=1.0)
+    _put_on_line(guard, sensor)
+    sensor.set_reading(do_value=0, ao_counts=0)
+    guard.sample_line()
+
+    blocked = guard.drive(FORWARD, now_s=1.05)
+    assert guard.line_latched is True
+    assert blocked.mode == RobotMode.STOPPED_LINE
+    assert _all_stopped(motors)
+
+    guard.drive(REVERSE, now_s=1.10, allow_line_escape=True)
+    assert guard.line_latched is True
+    guard.drive(REVERSE, now_s=1.10 + HAL_LINE_LATCH_CLEAR_S + 0.02, allow_line_escape=True)
+    resumed = guard.drive(FORWARD, now_s=1.45)
+
+    assert guard.line_latched is False
+    assert resumed.mode == RobotMode.RUN
+
+
+def test_should_escape_inward_when_approach_unknown_and_pose_shows_left_border() -> None:
+    guard, motors, sensor = _build_guard()
+    _put_on_line(guard, sensor)
+    left_edge_pose = Pose2D(0.14, 0.35, 0.0)
+
+    guard.drive(REVERSE, now_s=1.0, allow_line_escape=True, own_pose=left_edge_pose)
+    blocked_duties = dict(motors.duties)
+    guard.drive(FORWARD, now_s=1.05, allow_line_escape=True, own_pose=left_edge_pose)
+
+    assert all(duty == 0.0 for duty in blocked_duties.values())
+    assert motors.duties[WheelName.FR] > 0.0

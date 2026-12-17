@@ -6,6 +6,7 @@ import pytest
 from fleet_v4_core.constants import (
     ARENA_CENTER_X_M,
     ARENA_CENTER_Y_M,
+    POSE_RECOVERY_BLIND_MAX_S,
     POSE_RECOVERY_SPEED_MPS,
     SAFE_VISIBILITY_MARGIN_M,
 )
@@ -59,11 +60,16 @@ def test_should_compute_body_frame_return_cmd_pointing_toward_safe_anchor(
     sin_t = math.sin(theta_rad)
     vx_world = cmd.vx_mps * cos_t - cmd.vy_mps * sin_t
     vy_world = cmd.vx_mps * sin_t + cmd.vy_mps * cos_t
-    to_center_dot = (
-        vx_world * (ARENA_CENTER_X_M - last_pose.x_m)
-        + vy_world * (ARENA_CENTER_Y_M - last_pose.y_m)
+    to_center_dot = vx_world * (ARENA_CENTER_X_M - last_pose.x_m) + vy_world * (
+        ARENA_CENTER_Y_M - last_pose.y_m
     )
 
     assert cmd.wz_radps == 0.0
     assert math.hypot(cmd.vx_mps, cmd.vy_mps) == pytest.approx(POSE_RECOVERY_SPEED_MPS)
     assert to_center_dot > 0.0
+
+
+def test_should_cap_blind_return_distance_within_safe_margin() -> None:
+    max_blind_distance_m = POSE_RECOVERY_BLIND_MAX_S * POSE_RECOVERY_SPEED_MPS
+
+    assert max_blind_distance_m <= 0.08 + 1e-9
