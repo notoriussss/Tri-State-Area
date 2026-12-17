@@ -316,7 +316,7 @@ def lower_shoulder(m, cfg, us, pose=None):
             m.set_speed(c, max(1, round(abs(goal - m.get_us(c)) / seconds / SPEED_UNIT_US_PER_S)))
     for j, goal in others.items():
         m.set_us(joints[j]["channel"], goal)
-    m.set_us(ch, us); m.wait(timeout=15.0)
+    m.set_us(ch, us); m.wait(timeout=cfg["descent_timeout_s"])
     for j in ("hombro", *others):
         m.set_speed(joints[j]["channel"], cfg["speed"])
 

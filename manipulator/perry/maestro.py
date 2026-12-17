@@ -7,7 +7,9 @@ Basado en la clase Maestro de Stalin (codigo_python/maestro.py). Se agregan:
 
 La Maestro trabaja internamente en cuartos de microsegundo: 1500 us = 6000.
 """
+import sys
 import time
+import traceback
 import serial
 
 
@@ -16,6 +18,7 @@ class Maestro:
         self.ser = serial.Serial(port, timeout=timeout)
         # limits: {canal: (min_us, max_us)}
         self.limits = limits or {}
+        self.last_targets = {}   # {canal: cuartos de us} del último objetivo enviado (diagnóstico de wait())
 
     def close(self):
         if self.ser.is_open:
@@ -36,6 +39,7 @@ class Maestro:
         return r[0] + 256 * r[1]
 
     def set_target(self, channel, target):
+        self.last_targets[channel] = target
         self.ser.write(bytes([0x84, channel, target & 0x7F, (target >> 7) & 0x7F]))
 
     def set_speed(self, channel, speed):
@@ -93,6 +97,7 @@ class Maestro:
         frame = [0x9F, len(run), run[0]]
         for channel in run:
             quarter_us = int(round(self._clamp_us(channel, targets[channel]) * 4))
+            self.last_targets[channel] = quarter_us
             frame += [quarter_us & 0x7F, (quarter_us >> 7) & 0x7F]
         return bytes(frame)
 
@@ -109,11 +114,26 @@ class Maestro:
                 time.sleep(delay_s)
             self.set_targets(targets)
 
+    def _report_timeout(self, timeout):
+        """Diagnostic for a wait() that timed out: who called it and which channels are not at their target."""
+        caller = " <- ".join(f"{f.name}:{f.lineno}" for f in traceback.extract_stack()[-4:-1][::-1])
+        pending = {}
+        for channel, target in self.last_targets.items():
+            try:
+                pos = self.get_position(channel)
+            except IOError:
+                continue
+            if pos != target:
+                pending[channel] = (pos / 4, target / 4)
+        print(f"[maestro] wait(): {timeout:.0f} s sin llegar. {caller}. Canal: (actual, objetivo) us = {pending}",
+              file=sys.stderr, flush=True)
+
     def wait(self, timeout=8.0):
         """Espera a que todos los servos lleguen. Devuelve False si se agotó el tiempo."""
         t0 = time.time()
         while self.is_moving():
             if time.time() - t0 > timeout:
+                self._report_timeout(timeout)
                 return False
             time.sleep(0.05)
         return True

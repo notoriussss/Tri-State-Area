@@ -102,7 +102,12 @@ def look(cfg, m, cam, log, tag):
     """Estaciona el brazo fuera de la vista y devuelve los cubos de la zona (y la imagen)."""
     go_rest(m, cfg)
     # foto recién cuando la escena está quieta (la webcam tiene retraso: el brazo podía salir cruzando)
+    t0 = time.time()
     cubes, img = cam.find_cubes(cam.still_frame())
+    waited_s = time.time() - t0
+    if waited_s > cfg["sort"].get("slow_still_s", 1.5):
+        # why: with the arm parked and idle, this wait is the pause the operator sees before the next action
+        log(f"[aviso] esperé {waited_s:.1f} s a que la escena quedara quieta antes de decidir")
     if not getattr(cam, "last_still", True):
         log("[aviso] la imagen no se quedó quieta (¿algo moviéndose en la zona?): uso la última")
     log.image(tag, img)

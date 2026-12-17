@@ -14,6 +14,7 @@ approach_z: 5.0          # cuánto más arriba se acerca antes de bajar (cm)
 
 speed: 20                # velocidad de la Maestro (0 = sin límite)
 acceleration: 5
+descent_timeout_s: 6.0   # 17-12: tope de espera de la bajada (antes 15): a 150 us/s la más larga dura ~3 s; si un canal nunca "llega", no dejar al brazo parado
 descent_speed: 6         # velocidad del hombro al bajar: con el brazo estirado no alcanza a frenar y golpea
 
 # cal: dos puntos [ángulo, pulso].
@@ -127,6 +128,7 @@ sort:
   max_cycles: 100          # 06-11: era 12 y cortaba corridas buenas (bloque de 8 cubos: 7 empujes en 12 ciclos).
                            # Solo frena un bucle sin fin; los atascos los corta max_pushes
   max_fails_in_a_row: 2   # agarres fallados seguidos -> posible desajuste: se detiene y pide la prueba de precisión
+  slow_still_s: 1.5        # avisar en el registro si esperar la escena quieta tarda más que esto (pausa del brazo parado)
   max_pushes: 3            # tope de empujes SEGUIDOS sin lograr agarrar nada (zona bloqueada)
   push_fallback_cm: [3.0, 2.5, 2.0]   # 06-11: si con grasp.push (3,8) no hay empuje posible, se prueban estos
   push_margin_r: 1.0       # un cubo empujado debe quedar a esto de AMBOS bordes del alcance (mínimo de la tabla y max_r): en cadena se corren mm de más
