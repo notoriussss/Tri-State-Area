@@ -11,7 +11,7 @@
     park_x_m: 0.26
     park_y_m: 0.22
     red_transit_radius_m: 0.10
-    border_stop_m: 0.015
+    border_stop_m: 0.020
     cube_strafe_speed_mps: 0.06
     cube_strafe_hold_vx_mps: 0.015
 

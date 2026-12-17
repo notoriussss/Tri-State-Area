@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from fleet_v4_core.constants import (
     DEFAULT_BATTERY_V,
     DEFAULT_MAX_WHEEL_SPEED_MPS,
+    HAL_LINE_ESCAPE_LOOKAHEAD_S,
+    HAL_LINE_LATCH_CLEAR_S,
+    HAL_LINE_MAX_TURN_SINCE_LINEAR_RAD,
+    HAL_MAX_TURN_DT_S,
     HAL_WATCHDOG_TIMEOUT_S,
     HALF_TRACK_M,
     HALF_WHEELBASE_M,
@@ -19,6 +23,10 @@ from fleet_v4_core.constants import (
     POINT_EPSILON_M,
     WHEEL_RADIUS_M,
     RobotMode,
+)
+from fleet_v4_core.footprint_guard import (
+    min_border_gap_m,
+    predict_pose_after,
 )
 from fleet_v4_core.hal_line import LineSensorBackend
 from fleet_v4_core.hal_motors import MotorBackend
@@ -28,7 +36,9 @@ from fleet_v4_core.kinematics import (
 )
 from fleet_v4_core.types import (
     ZERO_VELOCITY_CMD,
+    ArenaMapConfig,
     MecanumGeometry,
+    Pose2D,
     RobotStatusSnapshot,
     VelocityCmd,
 )
@@ -48,6 +58,7 @@ class HalGuardConfig:
     max_wheel_speed_mps: float = DEFAULT_MAX_WHEEL_SPEED_MPS
     watchdog_timeout_s: float = HAL_WATCHDOG_TIMEOUT_S
     battery_v: float = DEFAULT_BATTERY_V
+    line_latch_clear_s: float = HAL_LINE_LATCH_CLEAR_S
 
 
 def has_linear_motion(cmd: VelocityCmd) -> bool:
@@ -60,28 +71,28 @@ def has_any_motion(cmd: VelocityCmd) -> bool:
     return has_linear_motion(cmd) or abs(cmd.wz_radps) > POINT_EPSILON_M
 
 
-def is_line_escape_cmd(cmd: VelocityCmd, last_motion: VelocityCmd) -> bool:
-    """Returns True when cmd moves away from the line the robot just reached.
+def is_line_escape_cmd(cmd: VelocityCmd, last_linear: VelocityCmd) -> bool:
+    """Returns True when cmd moves strictly linearly away from the black line.
 
-    The reference is the last command actually applied before the line appeared, not
-    what the planner wanted, because filters (obstacle retreat, traffic evasion) may
-    have reversed it. Pure rotations are allowed so the robot can turn toward the arena.
+    The reference is the last linear command applied before the line appeared, never a pure
+    rotation. Rotations (pure or combined with translation) are forbidden while on the line or
+    latched so wheels and wings cannot swing over the tape.
 
     Args:
-        cmd: Candidate body-frame command while the line is under the sensor.
-        last_motion: Last body-frame command applied while the floor was white.
+        cmd: Candidate body-frame command while the line is under the sensor or latched.
+        last_linear: Last linear body-frame command applied while the floor was white.
 
     Returns:
-        True when cmd may be applied on the line.
+        True when cmd is a safe linear escape motion.
     """
-    if not has_linear_motion(cmd):
-        return True
+    if not has_linear_motion(cmd) or abs(cmd.wz_radps) > POINT_EPSILON_M:
+        return False
 
-    if not has_linear_motion(last_motion):
+    if not has_linear_motion(last_linear):
         # Unknown approach direction: only a straight reverse is a conservative escape.
         return cmd.vx_mps < 0.0
 
-    dot_mps2 = cmd.vx_mps * last_motion.vx_mps + cmd.vy_mps * last_motion.vy_mps
+    dot_mps2 = cmd.vx_mps * last_linear.vx_mps + cmd.vy_mps * last_linear.vy_mps
     return dot_mps2 < 0.0
 
 
@@ -108,7 +119,13 @@ class HalGuard:
         self._lock = threading.Lock()
         self._last_cmd_s: float | None = None
         self._last_motion_cmd: VelocityCmd = ZERO_VELOCITY_CMD
+        self._last_linear_cmd: VelocityCmd = ZERO_VELOCITY_CMD
+        self._turn_since_linear_rad: float = 0.0
         self._line_detected: bool = False
+        self._line_latched: bool = False
+        self._unconsumed_line_trip: bool = False
+        self._sampled_since_control: bool = False
+        self._escape_white_since_s: float | None = None
         self._escaping_line: bool = False
         self._mode: RobotMode = RobotMode.STOPPED_WATCHDOG
         self._motors.stop()
@@ -119,15 +136,53 @@ class HalGuard:
         with self._lock:
             return self._last_motion_cmd
 
+    @property
+    def last_linear_cmd(self) -> VelocityCmd:
+        """Returns the last linear command applied before any large rotation or line hit."""
+        with self._lock:
+            return self._last_linear_cmd
+
+    @property
+    def line_latched(self) -> bool:
+        """Returns True while a line trip awaits safe escape clearance on white floor."""
+        with self._lock:
+            return self._line_latched
+
     def sample_line(self) -> bool:
         """Reads the bottom sensor once and caches the debounced black-line result.
 
-        Call it exactly once per control cycle, before drive(): the debounce filter counts
-        consecutive samples, so extra reads inside one cycle would defeat it.
+        May be called by either the fast watchdog polling thread or the control loop.
         """
         with self._lock:
-            self._line_detected = self._line_sensor.is_black()
-            return self._line_detected
+            return self._sample_line_locked()
+
+    def consume_line_state(self) -> bool:
+        """Returns True if black tape is active or tripped since the previous control cycle."""
+        with self._lock:
+            if not self._sampled_since_control:
+                self._sample_line_locked()
+            self._sampled_since_control = False
+            has_trip = self._unconsumed_line_trip
+            self._unconsumed_line_trip = False
+            return self._line_detected or has_trip
+
+    def clear_line_latch(self) -> None:
+        """Explicitly clears the line-trip safety latch."""
+        with self._lock:
+            self._line_latched = False
+            self._unconsumed_line_trip = False
+            self._escape_white_since_s = None
+
+    def _sample_line_locked(self) -> bool:
+        """Samples the sensor and updates line latch flags; caller must hold _lock."""
+        is_black = self._line_sensor.is_black()
+        self._line_detected = is_black
+        self._sampled_since_control = True
+        if is_black:
+            self._line_latched = True
+            self._unconsumed_line_trip = True
+            self._escape_white_since_s = None
+        return is_black
 
     def drive(
         self,
@@ -135,19 +190,35 @@ class HalGuard:
         now_s: float,
         *,
         allow_line_escape: bool = False,
+        own_pose: Pose2D | None = None,
+        arena_config: ArenaMapConfig | None = None,
     ) -> RobotStatusSnapshot:
-        """Applies a local velocity command subject to the cached black-line state."""
+        """Applies a local velocity command subject to cached/latched black-line safety."""
         with self._lock:
+            dt_s = (
+                0.0
+                if self._last_cmd_s is None
+                else min(HAL_MAX_TURN_DT_S, max(0.0, now_s - self._last_cmd_s))
+            )
             self._last_cmd_s = now_s
-            if self._line_detected:
+            if self._line_detected or self._line_latched:
                 return self._drive_on_line_locked(
                     cmd,
                     now_s,
                     allow_line_escape=allow_line_escape,
+                    own_pose=own_pose,
+                    arena_config=arena_config,
                 )
 
             if has_any_motion(cmd):
                 self._last_motion_cmd = cmd
+            if has_linear_motion(cmd):
+                self._last_linear_cmd = cmd
+                self._turn_since_linear_rad = 0.0
+            elif abs(cmd.wz_radps) > POINT_EPSILON_M:
+                self._turn_since_linear_rad += cmd.wz_radps * dt_s
+                if abs(self._turn_since_linear_rad) >= HAL_LINE_MAX_TURN_SINCE_LINEAR_RAD:
+                    self._last_linear_cmd = ZERO_VELOCITY_CMD
             self._escaping_line = False
             self._mode = RobotMode.RUN
             self._apply_velocity(cmd)
@@ -158,22 +229,24 @@ class HalGuard:
         with self._lock:
             if self._is_watchdog_expired(now_s):
                 self._escaping_line = False
+                self._escape_white_since_s = None
                 self._mode = RobotMode.STOPPED_WATCHDOG
                 self._motors.stop()
                 return self._status_locked(now_s)
 
-            if self._line_detected and not self._escaping_line:
+            if (self._line_detected or self._line_latched) and not self._escaping_line:
                 self._mode = RobotMode.STOPPED_LINE
                 self._motors.stop()
 
             return self._status_locked(now_s)
 
     def stop(self, now_s: float | None = None) -> RobotStatusSnapshot:
-        """Brakes all motors immediately and clears any active escape flag."""
+        """Brakes all motors immediately while preserving any active line safety latch."""
         with self._lock:
             self._escaping_line = False
+            self._escape_white_since_s = None
             self._motors.stop()
-            if self._line_detected:
+            if self._line_detected or self._line_latched:
                 self._mode = RobotMode.STOPPED_LINE
             elif now_s is not None and self._is_watchdog_expired(now_s):
                 self._mode = RobotMode.STOPPED_WATCHDOG
@@ -198,20 +271,74 @@ class HalGuard:
         now_s: float,
         *,
         allow_line_escape: bool,
+        own_pose: Pose2D | None,
+        arena_config: ArenaMapConfig | None,
     ) -> RobotStatusSnapshot:
-        """Applies cmd on the line only when it is an explicit, validated escape."""
-        is_valid_escape = allow_line_escape and is_line_escape_cmd(
+        """Applies cmd on or latched from the line only when validated as a safe linear escape."""
+        is_valid_escape = self._is_valid_line_escape_locked(
             cmd,
-            self._last_motion_cmd,
+            allow_line_escape=allow_line_escape,
+            own_pose=own_pose,
+            arena_config=arena_config,
         )
         self._mode = RobotMode.STOPPED_LINE
         self._escaping_line = is_valid_escape
         if not is_valid_escape:
+            self._escape_white_since_s = None
             self._motors.stop()
             return self._status_locked(now_s)
 
+        if has_any_motion(cmd):
+            self._last_motion_cmd = cmd
         self._apply_velocity(cmd)
+        if self._line_detected:
+            self._escape_white_since_s = None
+        else:
+            if self._escape_white_since_s is None:
+                self._escape_white_since_s = now_s
+            if (now_s - self._escape_white_since_s) >= self._config.line_latch_clear_s:
+                self._line_latched = False
+                self._escape_white_since_s = None
+                self._escaping_line = False
         return self._status_locked(now_s)
+
+    def _is_valid_line_escape_locked(
+        self,
+        cmd: VelocityCmd,
+        *,
+        allow_line_escape: bool,
+        own_pose: Pose2D | None,
+        arena_config: ArenaMapConfig | None,
+    ) -> bool:
+        """Validates linear escape command against last_linear_cmd and optional arena pose."""
+        is_linear_only = (
+            allow_line_escape and has_linear_motion(cmd) and abs(cmd.wz_radps) <= POINT_EPSILON_M
+        )
+        if not is_linear_only:
+            return False
+
+        if not has_linear_motion(self._last_linear_cmd):
+            if own_pose is None:
+                return cmd.vx_mps < 0.0
+            curr_gap = min_border_gap_m(own_pose, config=arena_config)
+            return _predicted_border_gap_m(own_pose, cmd, arena_config) > curr_gap
+
+        is_opposite = is_line_escape_cmd(cmd, self._last_linear_cmd)
+        if own_pose is None:
+            return is_opposite
+
+        curr_gap = min_border_gap_m(own_pose, config=arena_config)
+        next_gap = _predicted_border_gap_m(own_pose, cmd, arena_config)
+        if is_opposite:
+            return next_gap >= 0.0 or next_gap >= curr_gap
+
+        undo_cmd = VelocityCmd(
+            -self._last_linear_cmd.vx_mps,
+            -self._last_linear_cmd.vy_mps,
+            0.0,
+        )
+        undo_gap = _predicted_border_gap_m(own_pose, undo_cmd, arena_config)
+        return undo_gap < 0.0 and next_gap > curr_gap
 
     def _status_locked(self, now_s: float | None) -> RobotStatusSnapshot:
         """Builds a status snapshot; the caller must hold the lock."""
@@ -240,3 +367,14 @@ class HalGuard:
             return 0
 
         return round(max(0.0, now_s - self._last_cmd_s) * MS_PER_SECOND)
+
+
+def _predicted_border_gap_m(
+    own_pose: Pose2D,
+    cmd: VelocityCmd,
+    arena_config: ArenaMapConfig | None,
+) -> float:
+    return min_border_gap_m(
+        predict_pose_after(own_pose, cmd, HAL_LINE_ESCAPE_LOOKAHEAD_S),
+        config=arena_config,
+    )

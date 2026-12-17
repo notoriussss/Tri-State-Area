@@ -29,6 +29,7 @@ class HalWatchdog:
         *,
         period_s: float = HAL_WATCHDOG_PERIOD_S,
         clock: Callable[[], float] = time.monotonic,
+        poll_line: bool = False,
     ) -> None:
         """Prepares the watchdog without starting its thread.
 
@@ -36,10 +37,12 @@ class HalWatchdog:
             guard: HAL supervisor whose tick() enforces the command timeout.
             period_s: Seconds between two watchdog checks.
             clock: Local monotonic clock in seconds, injectable for tests.
+            poll_line: When True, samples the line sensor before tick() each cycle.
         """
         self._guard = guard
         self._period_s = period_s
         self._clock = clock
+        self._poll_line = poll_line
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -67,8 +70,10 @@ class HalWatchdog:
             self._thread.join(timeout=HAL_WATCHDOG_JOIN_TIMEOUT_S)
 
     def check_once(self) -> None:
-        """Runs one watchdog check now, logging I2C errors instead of dying."""
+        """Runs one watchdog check now, optionally polling the line sensor first."""
         try:
+            if self._poll_line:
+                self._guard.sample_line()
             self._guard.tick(self._clock())
         except OSError:
             # A transient I2C error must not kill the only thread that can stop the motors.

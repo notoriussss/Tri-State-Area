@@ -18,6 +18,8 @@ DEFAULT_PARK_LOWER_XY: tuple[float, float] = (0.26, 0.22)
 # Shifted +3 cm right of arena edge (1.165 m) so cubes clear the physical green tape cleanly.
 ZONE_GREEN_LINE_X_M: float = 1.195
 ZONE_MAX_X_M: float = 1.28
+# Matches overhead's 1.30 m zone rect plus border_stop_m so full delivery slots remain reachable.
+ZONE_NOTCH_BACKSTOP_X_M: float = 1.325
 ZONE_MIN_Y_M: float = 0.27
 ZONE_MAX_Y_M: float = 0.44
 ZONE_ENTRY_MIN_Y_M: float = 0.29
@@ -86,8 +88,8 @@ POSE_OFFSET_FROM_ARROW_M: float = 0.08
 FOOTPRINT_LOOKAHEAD_S: float = 0.25
 FOOTPRINT_BORDER_STOP_M: float = 0.025
 # With the measured outline the guard can work closer. At 0.010 m the simulated wing tips crossed
-# the tape by 2-3 mm with a 12 mm pose offset error, so do not go below this value.
-MEASURED_BORDER_STOP_M: float = 0.015
+# the tape by 2-3 mm with a 12 mm pose offset error; 0.020 m matches arena validation §5.6.
+MEASURED_BORDER_STOP_M: float = 0.020
 FOOTPRINT_BORDER_SLOW_M: float = 0.08
 FOOTPRINT_SLOW_MIN_SCALE: float = 0.65
 FOOTPRINT_UNSTICK_SPEED_MPS: float = 0.06
@@ -171,6 +173,11 @@ PIVOT_APPROACH_ANGLES_RAD: tuple[float, ...] = (
 )
 HAL_WATCHDOG_TIMEOUT_S: float = 0.30
 HAL_WATCHDOG_PERIOD_S: float = 0.05
+HAL_LINE_POLL_PERIOD_S: float = 0.01
+HAL_LINE_LATCH_CLEAR_S: float = 0.25
+HAL_LINE_MAX_TURN_SINCE_LINEAR_RAD: float = math.radians(45.0)
+HAL_LINE_ESCAPE_LOOKAHEAD_S: float = 0.20
+HAL_MAX_TURN_DT_S: float = 0.20
 HAL_WATCHDOG_JOIN_TIMEOUT_S: float = 0.50
 HAL_WATCHDOG_THREAD_NAME: str = "hal_watchdog"
 CAMERA_TIMEOUT_S: float = 0.50
@@ -184,7 +191,8 @@ CONTROL_RATE_HZ: float = 20.0
 PLAN_RATE_HZ: float = 5.0
 STATUS_RATE_HZ: float = 5.0
 MIN_OBSERVATION_CONFIDENCE: float = 0.5
-LATENCY_PREDICTION_THRESHOLD_S: float = 0.15
+LATENCY_PREDICTION_THRESHOLD_S: float = 0.05
+CAMERA_PIPELINE_LATENCY_S: float = 0.08
 
 # Star-motion primitives (Ferb-Recolector discipline in REP 103 units)
 DEFAULT_STAR_FORWARD_MPS: float = 0.10
@@ -321,8 +329,8 @@ POSE_HISTORY_MAX_LEN: int = 40
 SAFE_VISIBILITY_MARGIN_M: float = 0.14
 POSE_RETURN_MIN_INWARD_M: float = 0.06
 POSE_RECOVERY_SPEED_MPS: float = 0.10
-# Upper bound on blind motion so the robot stops safely if still unseen.
-POSE_RECOVERY_BLIND_MAX_S: float = 2.00
+# Upper bound on blind motion so the robot stops safely within <= 8 cm if still unseen.
+POSE_RECOVERY_BLIND_MAX_S: float = 0.80
 POSE_RECOVERY_ARRIVAL_M: float = 0.06
 POSE_LOSS_WINDOW_S: float = 20.0
 POSE_RECOVERY_MAX_ATTEMPTS: int = 2
@@ -340,6 +348,18 @@ DELIVER_ZONE_COMMIT_DEPTH_M: float = 0.04
 # Robot center cap in DELIVER: scoop sits ~0.10-0.145 m ahead (wings extend to 0.15 m), so
 # allow pushing past the green line cleanly while keeping the chassis inside the notch.
 DEFAULT_DELIVER_MAX_ROBOT_X_M: float = 1.16
+# Small overtravel past slot[0] ensures deep slot pushes still finish despite pose quantization.
+DELIVER_PUSH_OVERTRAVEL_M: float = 0.005
+DELIVER_DOORWAY_ALIGN_TOL_RAD: float = math.radians(1.5)
+DELIVER_DOORWAY_HARD_ALIGN_RAD: float = math.radians(6.0)
+DELIVER_DOORWAY_PREALIGN_SPAN_M: float = 0.08
+DELIVER_DOORWAY_HARD_STOP_SPAN_M: float = 0.025
+DELIVER_BACKSTOP_CLEARANCE_M: float = 0.002
+DELIVER_DOORWAY_Y_DEADBAND_M: float = 0.002
+DELIVER_DOORWAY_YAW_DEADBAND_RAD: float = 0.015
+DELIVER_DOORWAY_VY_GAIN_PER_S: float = 2.0
+DELIVER_DOORWAY_YAW_KP_PER_S: float = 3.5
+DELIVER_CORNER_STRAFE_HOLD_VX_MPS: float = 0.02
 # Brief brake pause in LEAVE before reversing so the scoop does not drag the cube back.
 DEFAULT_LEAVE_SETTLE_S: float = 0.20
 DEFAULT_LEAVE_SPEED_MPS: float = 0.12
@@ -367,6 +387,9 @@ DEFAULT_LINE_BACKUP_S: float = 0.50
 DEFAULT_LINE_BACKUP_MAX_S: float = 2.0
 DEFAULT_LINE_TURN_S: float = 0.60
 DEFAULT_LINE_ESCAPE_SPEED_MPS: float = 0.10
+LINE_INWARD_BORDER_RANGE_M: float = 0.25
+LINE_INWARD_MIN_GAP_M: float = 0.02
+LINE_INWARD_BLEND_WEIGHT: float = 0.50
 
 # P2P navigation-light traffic & zone exclusion constants
 ZONE_KEEPOUT_MAX_X_M: float = 0.72

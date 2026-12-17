@@ -13,6 +13,8 @@ from fleet_v4_core.constants import (
     ARENA_WIDTH_M,
     PEER_PLAN_TIMEOUT_S,
     SAFE_TRANSIT_MARGIN_M,
+    ZONE_ENTRY_MAX_Y_M,
+    ZONE_ENTRY_MIN_Y_M,
     ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
@@ -152,6 +154,8 @@ def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
             "zone_max_x_m": ZONE_MAX_X_M,
             "zone_min_y_m": ZONE_MIN_Y_M,
             "zone_max_y_m": ZONE_MAX_Y_M,
+            "zone_entry_min_y_m": ZONE_ENTRY_MIN_Y_M,
+            "zone_entry_max_y_m": ZONE_ENTRY_MAX_Y_M,
             "safe_margin_m": SAFE_TRANSIT_MARGIN_M,
             "red_radius_m": arena_cfg.red_clearance_m,
         },
@@ -243,7 +247,7 @@ def _resolve_display_plan(
         excluded_cube_id=cube.cube_id,
         config=planner_cfg,
     )
-    if cube_push_path.is_valid and len(cube_push_path.waypoints) >= 2:
+    if cube_push_path.is_valid and len(cube_push_path.waypoints) > 1:
         push_pts = ((approach.x_m, approach.y_m), *cube_push_path.waypoints)
     else:
         push_pts = (

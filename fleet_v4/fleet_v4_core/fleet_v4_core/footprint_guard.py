@@ -12,6 +12,7 @@ from fleet_v4_core.constants import (
     POINT_EPSILON_M,
     RED_FOOTPRINT_LOOKAHEAD_S,
     RED_FOOTPRINT_STOP_GAP_M,
+    ZONE_NOTCH_BACKSTOP_X_M,
 )
 from fleet_v4_core.math_utils import wrap_angle
 from fleet_v4_core.robot_geometry import (
@@ -67,28 +68,31 @@ def robot_footprint_points(
 def min_border_gap_m(
     pose: Pose2D,
     *,
+    allow_zone_notch: bool = True,
     config: ArenaMapConfig | None = None,
 ) -> float:
     """Returns the minimum signed distance (meters) from the robot footprint to the tape.
 
     Negative values indicate that at least one corner or scoop tip lies outside the
-    inner tape boundary. The right border is omitted for footprint points inside the
-    delivery notch opening when the robot center is aligned with the entry corridor.
+    inner tape boundary. The right border at ``x = width_m`` is replaced by the notch
+    back wall only for individual footprint points inside the delivery opening y-range
+    when ``allow_zone_notch`` is enabled.
 
     Args:
         pose: Robot center pose in the arena frame (meters, radians).
+        allow_zone_notch: Whether footprint corners inside ``[zone_min_y_m, zone_max_y_m]``
+            may enter Perry's delivery notch past ``width_m``.
         config: Arena and delivery zone bounds in the arena frame (meters).
 
     Returns:
         Signed minimum clearance in meters across all footprint points.
     """
     cfg = config or ArenaMapConfig()
-    is_center_in_entry_y = cfg.zone_entry_min_y_m <= pose.y_m <= cfg.zone_entry_max_y_m
     return min(
         _point_border_gap_m(
             px,
             py,
-            is_center_in_entry_y=is_center_in_entry_y,
+            allow_zone_notch=allow_zone_notch,
             config=cfg,
         )
         for px, py in robot_footprint_points(pose, geometry=cfg.geometry)
@@ -298,9 +302,10 @@ def can_pivot_safely(
     if is_scoop_in_protected_zone(pose, config=cfg):
         return False
 
-    if peer_pose is not None:
-        if math.hypot(pose.x_m - peer_pose.x_m, pose.y_m - peer_pose.y_m) < cfg.peer_clearance_m:
-            return False
+    if peer_pose is not None and (
+        math.hypot(pose.x_m - peer_pose.x_m, pose.y_m - peer_pose.y_m) < cfg.peer_clearance_m
+    ):
+        return False
 
     if turn_delta_rad is not None:
         return _is_arc_pivot_clear(
@@ -321,10 +326,7 @@ def can_pivot_safely(
         return False
 
     red_req_m = pivot_red_radius_m(cfg)
-    return not any(
-        math.hypot(pose.x_m - rx, pose.y_m - ry) < red_req_m
-        for rx, ry in red_cubes_xy
-    )
+    return not any(math.hypot(pose.x_m - rx, pose.y_m - ry) < red_req_m for rx, ry in red_cubes_xy)
 
 
 def _is_arc_pivot_clear(
@@ -361,13 +363,20 @@ def guard_arena_footprint(
     cmd: VelocityCmd,
     own_pose: Pose2D | None,
     *,
+    allow_zone_notch: bool = True,
+    lookahead_s: float = FOOTPRINT_LOOKAHEAD_S,
     config: ArenaMapConfig | None = None,
 ) -> VelocityCmd:
     """Scales or blocks velocity axes whose predicted footprint exits the arena tape.
 
+    Evaluates both mid-step and end-of-step poses along ``lookahead_s`` so turning arcs
+    cannot graze the border tape and return inside the horizon.
+
     Args:
         cmd: Body-frame velocity command (m/s, rad/s).
         own_pose: Robot center pose in the arena frame, or ``None`` if unavailable.
+        allow_zone_notch: Whether footprint points inside Perry's opening may pass ``width_m``.
+        lookahead_s: Prediction horizon in seconds.
         config: Arena dimensions and notch bounds (meters).
 
     Returns:
@@ -377,24 +386,28 @@ def guard_arena_footprint(
         return cmd
 
     cfg = config or ArenaMapConfig()
-    curr_gap_m = min_border_gap_m(own_pose, config=cfg)
-    next_gap_m = min_border_gap_m(
-        predict_pose_after(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S),
+    curr_gap_m = min_border_gap_m(own_pose, allow_zone_notch=allow_zone_notch, config=cfg)
+    next_gap_m = _axis_gap_m(
+        own_pose,
+        cmd,
+        allow_zone_notch=allow_zone_notch,
+        lookahead_s=lookahead_s,
         config=cfg,
     )
     if next_gap_m >= curr_gap_m or next_gap_m >= FOOTPRINT_BORDER_SLOW_M:
         return cmd
 
     if next_gap_m >= cfg.border_stop_m:
-        is_pure_turn = (
-            abs(cmd.vx_mps) <= POINT_EPSILON_M
-            and abs(cmd.vy_mps) <= POINT_EPSILON_M
-        )
-        if is_pure_turn:
-            return cmd
         span_m = FOOTPRINT_BORDER_SLOW_M - cfg.border_stop_m
         if span_m <= 0.0:
-            return _filter_worsening_axes(cmd, own_pose, curr_gap_m=curr_gap_m, config=cfg)
+            return _filter_worsening_axes(
+                cmd,
+                own_pose,
+                curr_gap_m=curr_gap_m,
+                allow_zone_notch=allow_zone_notch,
+                lookahead_s=lookahead_s,
+                config=cfg,
+            )
         raw_scale = (next_gap_m - cfg.border_stop_m) / span_m
         scale = FOOTPRINT_SLOW_MIN_SCALE + (1.0 - FOOTPRINT_SLOW_MIN_SCALE) * raw_scale
         return VelocityCmd(
@@ -403,7 +416,14 @@ def guard_arena_footprint(
             cmd.wz_radps * scale,
         )
 
-    return _filter_worsening_axes(cmd, own_pose, curr_gap_m=curr_gap_m, config=cfg)
+    return _filter_worsening_axes(
+        cmd,
+        own_pose,
+        curr_gap_m=curr_gap_m,
+        allow_zone_notch=allow_zone_notch,
+        lookahead_s=lookahead_s,
+        config=cfg,
+    )
 
 
 def _filter_worsening_axes(
@@ -411,34 +431,61 @@ def _filter_worsening_axes(
     own_pose: Pose2D,
     *,
     curr_gap_m: float,
+    allow_zone_notch: bool,
+    lookahead_s: float,
     config: ArenaMapConfig,
 ) -> VelocityCmd:
     min_safe_gap_m = min(curr_gap_m, config.border_stop_m)
     vx_mps = (
         cmd.vx_mps
         if abs(cmd.vx_mps) > POINT_EPSILON_M
-        and _axis_gap_m(own_pose, VelocityCmd(cmd.vx_mps, 0.0, 0.0), config=config)
+        and _axis_gap_m(
+            own_pose,
+            VelocityCmd(cmd.vx_mps, 0.0, 0.0),
+            allow_zone_notch=allow_zone_notch,
+            lookahead_s=lookahead_s,
+            config=config,
+        )
         >= min_safe_gap_m
         else 0.0
     )
     vy_mps = (
         cmd.vy_mps
         if abs(cmd.vy_mps) > POINT_EPSILON_M
-        and _axis_gap_m(own_pose, VelocityCmd(0.0, cmd.vy_mps, 0.0), config=config)
+        and _axis_gap_m(
+            own_pose,
+            VelocityCmd(0.0, cmd.vy_mps, 0.0),
+            allow_zone_notch=allow_zone_notch,
+            lookahead_s=lookahead_s,
+            config=config,
+        )
         >= min_safe_gap_m
         else 0.0
     )
     wz_radps = (
         cmd.wz_radps
         if abs(cmd.wz_radps) > POINT_EPSILON_M
-        and _axis_gap_m(own_pose, VelocityCmd(0.0, 0.0, cmd.wz_radps), config=config)
+        and _axis_gap_m(
+            own_pose,
+            VelocityCmd(0.0, 0.0, cmd.wz_radps),
+            allow_zone_notch=allow_zone_notch,
+            lookahead_s=lookahead_s,
+            config=config,
+        )
         >= min_safe_gap_m
         else 0.0
     )
     filtered = VelocityCmd(vx_mps, vy_mps, wz_radps)
     if (
         filtered != ZERO_VELOCITY_CMD
-        and _axis_gap_m(own_pose, filtered, config=config) >= min_safe_gap_m
+        and _axis_gap_m(
+            own_pose,
+            filtered,
+            allow_zone_notch=allow_zone_notch,
+            lookahead_s=lookahead_s,
+            config=config,
+        )
+        >= min_safe_gap_m
     ):
         return filtered
 
@@ -454,9 +501,24 @@ def _filter_worsening_axes(
     if candidates:
         best = max(
             candidates,
-            key=lambda candidate: _axis_gap_m(own_pose, candidate, config=config),
+            key=lambda candidate: _axis_gap_m(
+                own_pose,
+                candidate,
+                allow_zone_notch=allow_zone_notch,
+                lookahead_s=lookahead_s,
+                config=config,
+            ),
         )
-        if _axis_gap_m(own_pose, best, config=config) >= min_safe_gap_m:
+        if (
+            _axis_gap_m(
+                own_pose,
+                best,
+                allow_zone_notch=allow_zone_notch,
+                lookahead_s=lookahead_s,
+                config=config,
+            )
+            >= min_safe_gap_m
+        ):
             return best
 
     is_pure_turn = (
@@ -465,7 +527,13 @@ def _filter_worsening_axes(
         and abs(cmd.wz_radps) > POINT_EPSILON_M
     )
     if is_pure_turn:
-        return _inward_unstick_cmd(own_pose, curr_gap_m=curr_gap_m, config=config)
+        return _inward_unstick_cmd(
+            own_pose,
+            curr_gap_m=curr_gap_m,
+            allow_zone_notch=allow_zone_notch,
+            lookahead_s=lookahead_s,
+            config=config,
+        )
 
     return ZERO_VELOCITY_CMD
 
@@ -474,6 +542,8 @@ def _inward_unstick_cmd(
     own_pose: Pose2D,
     *,
     curr_gap_m: float,
+    allow_zone_notch: bool,
+    lookahead_s: float,
     config: ArenaMapConfig,
 ) -> VelocityCmd:
     step_candidates = (
@@ -484,9 +554,24 @@ def _inward_unstick_cmd(
     )
     best_cmd = max(
         step_candidates,
-        key=lambda cand: _axis_gap_m(own_pose, cand, config=config),
+        key=lambda cand: _axis_gap_m(
+            own_pose,
+            cand,
+            allow_zone_notch=allow_zone_notch,
+            lookahead_s=lookahead_s,
+            config=config,
+        ),
     )
-    if _axis_gap_m(own_pose, best_cmd, config=config) > curr_gap_m:
+    if (
+        _axis_gap_m(
+            own_pose,
+            best_cmd,
+            allow_zone_notch=allow_zone_notch,
+            lookahead_s=lookahead_s,
+            config=config,
+        )
+        > curr_gap_m
+    ):
         return best_cmd
     return ZERO_VELOCITY_CMD
 
@@ -495,11 +580,17 @@ def _axis_gap_m(
     own_pose: Pose2D,
     cmd: VelocityCmd,
     *,
+    allow_zone_notch: bool,
+    lookahead_s: float,
     config: ArenaMapConfig,
 ) -> float:
-    return min_border_gap_m(
-        predict_pose_after(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S),
-        config=config,
+    return min(
+        min_border_gap_m(
+            predict_pose_after(own_pose, cmd, horizon_s),
+            allow_zone_notch=allow_zone_notch,
+            config=config,
+        )
+        for horizon_s in (lookahead_s / 2.0, lookahead_s)
     )
 
 
@@ -517,7 +608,7 @@ def _point_border_gap_m(
     px: float,
     py: float,
     *,
-    is_center_in_entry_y: bool,
+    allow_zone_notch: bool,
     config: ArenaMapConfig,
 ) -> float:
     gaps = [
@@ -525,6 +616,9 @@ def _point_border_gap_m(
         py,
         config.height_m - py,
     ]
-    if not is_center_in_entry_y:
+    is_point_in_notch_y = config.zone_min_y_m <= py <= config.zone_max_y_m
+    if allow_zone_notch and is_point_in_notch_y:
+        gaps.append(ZONE_NOTCH_BACKSTOP_X_M - px)
+    else:
         gaps.append(config.width_m - px)
     return min(gaps)

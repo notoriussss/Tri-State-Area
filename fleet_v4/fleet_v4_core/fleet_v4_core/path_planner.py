@@ -15,6 +15,7 @@ from fleet_v4_core.arena_map import (
     build_transit_obstacles,
     clamp_to_safe_arena,
     distance_point_to_segment,
+    is_point_in_doorway_corridor,
     is_point_in_safe_arena,
     is_segment_clear,
 )
@@ -144,14 +145,17 @@ def plan_cube_push_waypoints(
     config: PathPlannerConfig | None = None,
 ) -> PlannedPath:
     """Plans A* extraction/push waypoints around red cubes and borders toward the goal."""
+    cfg = config or PathPlannerConfig()
     red_cubes = tuple(c for c in cubes if c.color == CubeColor.RED)
+    allow_notch = is_point_in_doorway_corridor(push_goal_xy, cfg.arena)
     return plan_arena_path(
         cube_xy,
         push_goal_xy,
         cubes=red_cubes,
         peer_pose=None,
         excluded_cube_id=excluded_cube_id,
-        config=config,
+        allow_zone_notch=allow_notch,
+        config=cfg,
     )
 
 
@@ -428,8 +432,7 @@ def _point_near_polyline(xy: Point2D, path: tuple[Point2D, ...], radius_m: float
     if len(path) < 2 or radius_m <= 0.0:
         return False
     return any(
-        distance_point_to_segment(xy, path[i - 1], path[i]) < radius_m
-        for i in range(1, len(path))
+        distance_point_to_segment(xy, path[i - 1], path[i]) < radius_m for i in range(1, len(path))
     )
 
 

@@ -96,27 +96,38 @@ def is_cube_in_delivery_zone(
     return x_m >= cfg.zone_green_line_x_m and cfg.zone_min_y_m <= y_m <= cfg.zone_max_y_m
 
 
+def is_point_in_doorway_corridor(
+    point_xy: Point2D,
+    config: ArenaMapConfig | None = None,
+) -> bool:
+    """Returns True when point_xy lies past the right transit margin inside the delivery mouth."""
+    cfg = config or ArenaMapConfig()
+    x_m, y_m = point_xy
+    return (
+        x_m > cfg.width_m - cfg.safe_margin_m
+        and cfg.zone_entry_min_y_m <= y_m <= cfg.zone_entry_max_y_m
+    )
+
+
 def is_point_in_safe_arena(
     point_xy: Point2D,
     *,
     allow_zone_notch: bool = False,
     config: ArenaMapConfig | None = None,
 ) -> bool:
-    """Returns True when a robot center at point_xy respects virtual border margins."""
+    """Returns True when point_xy stays inside the open-doorway safe arena polygon."""
     cfg = config or ArenaMapConfig()
     x_m, y_m = point_xy
     margin_m = cfg.safe_margin_m
     is_in_main_box = (
-        margin_m <= x_m <= cfg.width_m - margin_m
-        and margin_m <= y_m <= cfg.height_m - margin_m
+        margin_m <= x_m <= cfg.width_m - margin_m and margin_m <= y_m <= cfg.height_m - margin_m
     )
     if is_in_main_box:
         return True
-    if not allow_zone_notch:
-        return False
 
+    max_corridor_x_m = cfg.zone_max_x_m if allow_zone_notch else cfg.width_m
     return (
-        cfg.width_m - margin_m < x_m <= cfg.zone_max_x_m
+        cfg.width_m - margin_m < x_m <= max_corridor_x_m
         and cfg.zone_entry_min_y_m <= y_m <= cfg.zone_entry_max_y_m
     )
 
@@ -124,10 +135,16 @@ def is_point_in_safe_arena(
 def clamp_to_safe_arena(
     point_xy: Point2D,
     config: ArenaMapConfig | None = None,
+    *,
+    allow_zone_notch: bool = False,
 ) -> Point2D:
-    """Clamps an (x_m, y_m) point into the main safe transit interior."""
+    """Clamps an (x_m, y_m) point into the open-doorway safe arena polygon."""
     cfg = config or ArenaMapConfig()
     margin_m = cfg.safe_margin_m
+    is_in_entry_y = cfg.zone_entry_min_y_m <= point_xy[1] <= cfg.zone_entry_max_y_m
+    if is_in_entry_y and point_xy[0] > cfg.width_m - margin_m:
+        max_x_m = cfg.zone_max_x_m if allow_zone_notch else cfg.width_m
+        return (clamp(point_xy[0], margin_m, max_x_m), point_xy[1])
     return (
         clamp(point_xy[0], margin_m, cfg.width_m - margin_m),
         clamp(point_xy[1], margin_m, cfg.height_m - margin_m),
@@ -204,9 +221,7 @@ def is_robot_pose_visible(
     rear_x_m = pose.x_m - rear_reach_m * math.cos(pose.theta_rad)
     rear_y_m = pose.y_m - rear_reach_m * math.sin(pose.theta_rad)
     is_rear_x_ok = REAR_VISIBILITY_MARGIN_M <= rear_x_m <= (cfg.width_m - REAR_VISIBILITY_MARGIN_M)
-    is_rear_y_ok = REAR_VISIBILITY_MARGIN_M <= rear_y_m <= (
-        cfg.height_m - REAR_VISIBILITY_MARGIN_M
-    )
+    is_rear_y_ok = REAR_VISIBILITY_MARGIN_M <= rear_y_m <= (cfg.height_m - REAR_VISIBILITY_MARGIN_M)
     return is_rear_x_ok and is_rear_y_ok
 
 
@@ -432,10 +447,16 @@ def select_omni_approach_candidates(
             angle_offset_rad=0.0,
             standoff_m=eff_standoff_m,
         )
+        allow_doorway_scoop = (
+            is_point_in_doorway_corridor(cube_xy, cfg)
+            and abs(candidate.theta_rad) <= STRAFE_APPROACH_MAX_HEADING_RAD
+            and candidate.x_m <= cfg.width_m
+        )
         if not _is_omni_approach_clear(
             candidate,
             red_cubes_xy=red_cubes_xy,
             peer_pose=peer_pose,
+            allow_doorway_scoop=allow_doorway_scoop,
             config=cfg,
         ):
             continue
@@ -458,6 +479,7 @@ def select_omni_approach_candidates(
             standoff,
             red_cubes_xy=red_cubes_xy,
             peer_pose=peer_pose,
+            allow_doorway_scoop=allow_doorway_scoop,
             config=cfg,
         )
         if is_standoff:
@@ -583,11 +605,12 @@ def _is_omni_approach_clear(
     *,
     red_cubes_xy: tuple[Point2D, ...],
     peer_pose: Pose2D | None,
+    allow_doorway_scoop: bool = False,
     config: ArenaMapConfig,
 ) -> bool:
     if min_border_gap_m(pose, config=config) < config.border_stop_m:
         return False
-    if is_scoop_in_protected_zone(pose, config=config):
+    if not allow_doorway_scoop and is_scoop_in_protected_zone(pose, config=config):
         return False
     return _is_approach_clear(
         pose,
@@ -850,8 +873,7 @@ def classify_cube_for_map(
     if peer_target_id > 0 and cube.cube_id == peer_target_id:
         return CubeTag.PEER_CLAIMED
     is_guarded = any(
-        math.hypot(cube.x_m - rx, cube.y_m - ry) < cfg.red_guard_dist_m
-        for rx, ry in red_cubes_xy
+        math.hypot(cube.x_m - rx, cube.y_m - ry) < cfg.red_guard_dist_m for rx, ry in red_cubes_xy
     )
     if is_guarded:
         return CubeTag.GUARDED_BY_RED

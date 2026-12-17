@@ -8,6 +8,7 @@ from fleet_v4_core.arena_map import (
     classify_cube_for_map,
     default_pre_zone_xy,
     is_cube_in_delivery_zone,
+    is_point_in_doorway_corridor,
     resolve_push_goal_xy,
     select_omni_approach_candidates,
 )
@@ -147,6 +148,7 @@ def plan_omni_target_approach(
     own_xy = (own_pose.x_m, own_pose.y_m)
     for push_plan in candidates[:OMNI_APPROACH_TOP_K]:
         approach = push_plan.approach_pose
+        allow_notch = is_point_in_doorway_corridor((approach.x_m, approach.y_m), planner_cfg.arena)
         path = plan_arena_path(
             own_xy,
             (approach.x_m, approach.y_m),
@@ -156,6 +158,7 @@ def plan_omni_target_approach(
             # A stand-off pose lies outside the cube's keep-out, so the route can go around it.
             excluded_cube_id=0 if push_plan.is_standoff else cube.cube_id,
             target_cube_id=cube.cube_id if push_plan.is_standoff else 0,
+            allow_zone_notch=allow_notch,
             config=planner_cfg,
         )
         if path.is_valid:

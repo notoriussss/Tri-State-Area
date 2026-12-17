@@ -7,6 +7,9 @@ import rclpy
 from fleet_v4_core.arena_map import ArenaMapConfig, default_pre_zone_xy
 from fleet_v4_core.border_guard import limit_reverse_near_border
 from fleet_v4_core.constants import (
+    CAMERA_PIPELINE_LATENCY_S,
+    FOOTPRINT_LOOKAHEAD_S,
+    HAL_LINE_POLL_PERIOD_S,
     PEER_PLAN_TIMEOUT_S,
     POSE_LOST_REPORT_S,
     RED_STOP_RADIUS_M,
@@ -46,6 +49,7 @@ from fleet_v4_ros.conversions import (
     to_robot_plan_msg,
     to_robot_status_msg,
 )
+from fleet_v4_ros.front_camera_hal import FrontCameraHal
 from fleet_v4_ros.node_parameters import build_node_hal, declare_collector_parameters
 from fleet_v4_ros.ros_names import (
     OCCUPANT_QOS,
@@ -60,7 +64,6 @@ from fleet_v4_ros.ros_names import (
     plan_topic_for,
     status_topic_for,
 )
-from fleet_v4_ros.front_camera_hal import FrontCameraHal
 from fleet_v4_ros.web_payload import WebPayloadInputs, build_web_status_payload
 from fleet_v4_ros.web_server import CollectorWebServer
 from fleet_v4_ros.zone_bridge import ZoneServiceBridge
@@ -123,7 +126,11 @@ class CollectorNode(Node):
             )
         )
         self._hal, self._line_sensor = build_node_hal(self)
-        self._watchdog = HalWatchdog(self._hal)
+        self._watchdog = HalWatchdog(
+            self._hal,
+            period_s=HAL_LINE_POLL_PERIOD_S,
+            poll_line=True,
+        )
         self._manual = ManualControlState(
             ManualControlConfig(
                 cmd_timeout_s=float(self.get_parameter("watchdog_timeout_s").value)
@@ -162,12 +169,8 @@ class CollectorNode(Node):
         return CollectorStateMachine(
             StateMachineConfig(
                 mission=mission_cfg,
-                cube_strafe_speed_mps=float(
-                    self.get_parameter("cube_strafe_speed_mps").value
-                ),
-                cube_strafe_hold_vx_mps=float(
-                    self.get_parameter("cube_strafe_hold_vx_mps").value
-                ),
+                cube_strafe_speed_mps=float(self.get_parameter("cube_strafe_speed_mps").value),
+                cube_strafe_hold_vx_mps=float(self.get_parameter("cube_strafe_hold_vx_mps").value),
             )
         )
 
@@ -250,7 +253,7 @@ class CollectorNode(Node):
         dt_s = max(0.0, now_s - self._last_tick_s)
         self._last_tick_s = now_s
         self._apply_mode_request(now_s)
-        line_detected = self._hal.sample_line()
+        line_detected = self._hal.consume_line_state()
         world_age_s = self._world_model.world_age_s(now_s)
         own_pose = self._world_model.own_pose(
             now_s,
@@ -262,7 +265,7 @@ class CollectorNode(Node):
             self._fsm.record_pose(own_pose, now_s)
 
         if not self._manual.auto_enabled:
-            self._run_manual_cycle(now_s)
+            self._run_manual_cycle(now_s, own_pose=own_pose)
             return
 
         self._run_auto_cycle(
@@ -272,18 +275,20 @@ class CollectorNode(Node):
             line_detected=line_detected,
         )
 
-    def _run_manual_cycle(self, now_s: float) -> None:
+    def _run_manual_cycle(self, now_s: float, *, own_pose: Pose2D | None = None) -> None:
         self._active_plan = None
         self._coordinator.reset()
         self._obstacle_guard.reset()
         self._peer_guard.reset()
         self._last_guard = None
         self._last_coord = None
-        # The HAL accepts only motion opposite to the one that reached the line.
+        # The HAL accepts only linear motion away from the black line.
         self._hal.drive(
             self._manual.current_cmd(now_s),
             now_s,
             allow_line_escape=True,
+            own_pose=own_pose,
+            arena_config=self._arena_cfg,
         )
 
     def _run_auto_cycle(
@@ -308,7 +313,7 @@ class CollectorNode(Node):
             delivery_slot_xy=select_free_delivery_slot(cubes),
             traffic_must_wait=coord is not None and coord.must_wait,
             traffic_evasion_cmd=coord.evasion_cmd if coord is not None else None,
-            last_applied_cmd=self._hal.last_motion_cmd,
+            last_applied_cmd=self._hal.last_linear_cmd,
             front_cube=self._front_camera.latest_detection(now_s),
         )
         out = self._fsm.step(self._world_model, inputs)
@@ -331,10 +336,25 @@ class CollectorNode(Node):
             self._obstacle_guard.reset()
             self._last_guard = None
 
+        allow_notch = (
+            out.state in (PlannerState.DELIVER, PlannerState.LEAVE) and inputs.zone_granted
+        )
+        footprint_lookahead_s = FOOTPRINT_LOOKAHEAD_S + CAMERA_PIPELINE_LATENCY_S
         if not out.allow_line_escape:
             cmd = guard_zone_rotation(cmd, own_pose, config=self._arena_cfg)
-            cmd = limit_reverse_near_border(cmd, own_pose, config=self._arena_cfg)
-            cmd = guard_arena_footprint(cmd, own_pose, config=self._arena_cfg)
+            cmd = limit_reverse_near_border(
+                cmd,
+                own_pose,
+                allow_zone_notch=allow_notch,
+                config=self._arena_cfg,
+            )
+            cmd = guard_arena_footprint(
+                cmd,
+                own_pose,
+                allow_zone_notch=allow_notch,
+                lookahead_s=footprint_lookahead_s,
+                config=self._arena_cfg,
+            )
 
         # Runs last and in every state: no other rule may drive a scoop into the peer robot.
         peer_decision = self._peer_guard.filter(
@@ -349,8 +369,22 @@ class CollectorNode(Node):
         if peer_decision is not None:
             self._last_guard = peer_decision
             cmd = peer_decision.cmd
+            if not out.allow_line_escape:
+                cmd = guard_arena_footprint(
+                    cmd,
+                    own_pose,
+                    allow_zone_notch=allow_notch,
+                    lookahead_s=footprint_lookahead_s,
+                    config=self._arena_cfg,
+                )
 
-        self._hal.drive(cmd, now_s, allow_line_escape=out.allow_line_escape)
+        self._hal.drive(
+            cmd,
+            now_s,
+            allow_line_escape=out.allow_line_escape,
+            own_pose=own_pose,
+            arena_config=self._arena_cfg,
+        )
         self._zone_bridge.sync(
             want_zone=out.want_zone,
             release_zone=out.release_zone,
