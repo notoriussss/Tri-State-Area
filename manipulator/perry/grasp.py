@@ -211,13 +211,25 @@ def _slide(cubes, first, n, g):
     return [replace(o, x=o.x + n[0] * g.push, y=o.y + n[1] * g.push) if id(o) in moved else o for o in cubes], len(moved)
 
 
-def plan_push(cubes, g, reachable, point_ok=None, cube_ok=None, stay_ok=None):
+def _further_out(p, o, g, r_band):
+    """¿Dejó el empuje al cubo `o` (ya fuera de la banda) más lejos de ella en `p`? (tolerancia push_far_tol)"""
+    r_new, r_old = hypot(p.x, p.y), hypot(o.x, o.y)
+    if r_band is None:
+        return r_new > r_old + g.push_far_tol
+    out = lambda r: max(r_band[0] - r, r - r_band[1], 0.0)  # noqa: E731  cm fuera de la banda
+    return out(r_new) > out(r_old) + g.push_far_tol
+
+
+def plan_push(cubes, g, reachable, point_ok=None, cube_ok=None, stay_ok=None, r_band=None):
     """Si nada es agarrable, el empuje más simple que deja algún cubo agarrable (o None).
 
     reachable(cubo): si el cubo es candidato (para empujar y para agarrar después).
     point_ok(cubo):  si una posición está al alcance del brazo (dónde baja el empujador y dónde
                      quedan los cubos empujados). Por defecto, igual que reachable.
     stay_ok(cubo):   dónde puede quedar, como mínimo, un cubo que ya estaba fuera de cube_ok (en la zona).
+    r_band:          (r_min, r_max) de la banda válida para los cubos. Si se da, un cubo que ya estaba fuera no puede
+                     quedar MÁS lejos de la banda que antes (por el borde cercano o por el lejano). Sin ella solo se
+                     cuida el borde lejano (no terminar más lejos de la base).
     """
     point_ok = point_ok or reachable
     cube_ok = cube_ok or point_ok   # dónde pueden quedar los cubos empujados (más estricto que la pinza)
@@ -243,8 +255,7 @@ def plan_push(cubes, g, reachable, point_ok=None, cube_ok=None, stay_ok=None):
             predicted, n_moved = _slide(cubes, c, n, g)
             # un cubo empujado debe quedar en lugar válido; si ya estaba fuera (perdido o al borde),
             # alcanza con que no termine MÁS LEJOS de la base que antes (± push_far_tol) ni fuera de la zona
-            moved_ok = all(cube_ok(p) or (not cube_ok(o) and stay_ok(p)
-                                          and hypot(p.x, p.y) <= hypot(o.x, o.y) + g.push_far_tol)
+            moved_ok = all(cube_ok(p) or (not cube_ok(o) and stay_ok(p) and not _further_out(p, o, g, r_band))
                            for p, o in zip(predicted, cubes) if p is not o)
             if not moved_ok or not point_ok(Cube("", *start, a)) or not point_ok(Cube("", *end, a)):
                 continue

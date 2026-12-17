@@ -78,7 +78,7 @@ def decide(cfg, cubes, ignored=(), to=None, colors=None, skip_pairs=()):
         # lejano: 3,8 cm siempre saca algún cubo del alcance), se prueban empujes más cortos (06-11)
         for length in [g.push] + [L for L in s.get("push_fallback_cm", ()) if L < g.push]:
             plan = plan_push(cubes, replace(g, push=length), candidate, point_ok=arm_ok, cube_ok=cube_ok,
-                             stay_ok=lambda p: in_zone(cfg, p))
+                             stay_ok=lambda p: in_zone(cfg, p), r_band=(r_lo, r_hi))
             if plan is not None:
                 break
         if plan is None:

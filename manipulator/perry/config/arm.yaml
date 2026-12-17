@@ -59,7 +59,7 @@ camera:
   # la cámara: solo cambian corners_px (las esquinas del azul en la imagen nueva).
   # 05-11: la base se corrió 1,8 cm hacia la zona (los cubos que dejan los carros en el borde lejano
   # quedaban fuera de alcance): a cada X se le restó 1,8. Antes: [[21.47, 7.90], [21.19, -8.40], ...].
-  corners_px: [[268.6, 117.6], [430.5, 115.5], [430.5, 217.2], [268.6, 217.6]]
+  corners_px: [[261.8, 119.9], [424.5, 114.8], [426.2, 215.4], [264.3, 219.3]]
   corners_cm: [[19.67, 7.90], [19.39, -8.40], [9.68, -8.02], [9.97, 8.13]]
   zone: {x_min: 8.2, x_max: 20.5, y_abs: 9.5}    # solo se buscan cubos aquí (el azul más un margen)
   height_cm: 70.0          # altura del lente sobre la mesa: corrige la paralaje (la cámara ve la cara
