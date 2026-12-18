@@ -156,7 +156,10 @@ class ObstacleGuard:
     ) -> frozenset[str]:
         ignored_kinds = self._config.ignored_radar_kinds
         if ignore_zone:
-            ignored_kinds = ignored_kinds | {ObstacleKind.ZONE.value}
+            ignored_kinds = ignored_kinds | {
+                ObstacleKind.ZONE.value,
+                ObstacleKind.WALL.value,
+            }
         if ignore_robot:
             ignored_kinds = ignored_kinds | {ObstacleKind.ROBOT.value}
         if ignore_red_cubes:

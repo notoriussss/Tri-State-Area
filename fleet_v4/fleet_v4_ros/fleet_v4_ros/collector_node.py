@@ -332,9 +332,24 @@ class CollectorNode(Node):
             self._last_guard = None
 
         if not out.allow_line_escape:
+            is_staging_in_notch = (
+                out.state == PlannerState.REQUEST_ZONE
+                and own_pose is not None
+                and self._arena_cfg.zone_min_y_m <= own_pose.y_m <= self._arena_cfg.zone_max_y_m
+            )
+            allow_corridor = (
+                (out.state == PlannerState.DELIVER and inputs.zone_granted)
+                or out.state == PlannerState.LEAVE
+                or is_staging_in_notch
+            )
             cmd = guard_zone_rotation(cmd, own_pose, config=self._arena_cfg)
             cmd = limit_reverse_near_border(cmd, own_pose, config=self._arena_cfg)
-            cmd = guard_arena_footprint(cmd, own_pose, config=self._arena_cfg)
+            cmd = guard_arena_footprint(
+                cmd,
+                own_pose,
+                config=self._arena_cfg,
+                allow_delivery_corridor=allow_corridor,
+            )
 
         # Runs last and in every state: no other rule may drive a scoop into the peer robot.
         peer_decision = self._peer_guard.filter(

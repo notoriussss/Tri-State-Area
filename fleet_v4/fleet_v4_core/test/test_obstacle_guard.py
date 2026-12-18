@@ -218,3 +218,28 @@ def test_should_keep_sliding_along_red_cube_when_only_one_axis_is_blocked() -> N
     )
 
     assert decision.cmd == VelocityCmd(0.08, 0.0, 0.0)
+
+
+def test_should_ignore_wall_and_zone_radar_during_granted_delivery() -> None:
+    guard = ObstacleGuard()
+    cmd = VelocityCmd(0.09, 0.0, 0.0)
+    wall_radar = RobotObstacles(
+        name="phineas",
+        sectors_m=(0.04,) * 8,
+        level=ObstacleLevel.STOP,
+        nearest_kind=ObstacleKind.WALL.value,
+        nearest_dist_m=0.04,
+        nearest_bearing_rad=0.0,
+    )
+
+    blocked = guard.filter(cmd, now_s=1.0, own_pose=Pose2D(1.06, 0.355, 0.0), radar=wall_radar)
+    allowed = guard.filter(
+        cmd,
+        now_s=1.1,
+        own_pose=Pose2D(1.06, 0.355, 0.0),
+        radar=wall_radar,
+        ignore_zone=True,
+    )
+
+    assert blocked.cmd == ZERO_VELOCITY_CMD
+    assert allowed.cmd == cmd

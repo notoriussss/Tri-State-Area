@@ -68,27 +68,36 @@ def min_border_gap_m(
     pose: Pose2D,
     *,
     config: ArenaMapConfig | None = None,
+    allow_delivery_corridor: bool = False,
 ) -> float:
     """Returns the minimum signed distance (meters) from the robot footprint to the tape.
 
     Negative values indicate that at least one corner or scoop tip lies outside the
     inner tape boundary. The right border is omitted for footprint points inside the
-    delivery notch opening when the robot center is aligned with the entry corridor.
+    delivery notch opening when the robot center is aligned with the entry corridor, or
+    for points inside the wider delivery corridor when ``allow_delivery_corridor`` is True.
 
     Args:
         pose: Robot center pose in the arena frame (meters, radians).
         config: Arena and delivery zone bounds in the arena frame (meters).
+        allow_delivery_corridor: When True, opens the full delivery y-band on the right
+            edge for active zone entry.
 
     Returns:
         Signed minimum clearance in meters across all footprint points.
     """
     cfg = config or ArenaMapConfig()
-    is_center_in_entry_y = cfg.zone_entry_min_y_m <= pose.y_m <= cfg.zone_entry_max_y_m
+    is_center_in_entry_y = (
+        (cfg.zone_min_y_m <= pose.y_m <= cfg.zone_max_y_m)
+        if allow_delivery_corridor
+        else (cfg.zone_entry_min_y_m <= pose.y_m <= cfg.zone_entry_max_y_m)
+    )
     return min(
         _point_border_gap_m(
             px,
             py,
             is_center_in_entry_y=is_center_in_entry_y,
+            allow_delivery_corridor=allow_delivery_corridor,
             config=cfg,
         )
         for px, py in robot_footprint_points(pose, geometry=cfg.geometry)
@@ -362,6 +371,7 @@ def guard_arena_footprint(
     own_pose: Pose2D | None,
     *,
     config: ArenaMapConfig | None = None,
+    allow_delivery_corridor: bool = False,
 ) -> VelocityCmd:
     """Scales or blocks velocity axes whose predicted footprint exits the arena tape.
 
@@ -369,6 +379,8 @@ def guard_arena_footprint(
         cmd: Body-frame velocity command (m/s, rad/s).
         own_pose: Robot center pose in the arena frame, or ``None`` if unavailable.
         config: Arena dimensions and notch bounds (meters).
+        allow_delivery_corridor: When True, permits forward/aligned entry through the
+            delivery zone opening without treating ``x = width_m`` as a wall.
 
     Returns:
         Safe body-frame VelocityCmd preserving components that stay clear or move inward.
@@ -377,10 +389,15 @@ def guard_arena_footprint(
         return cmd
 
     cfg = config or ArenaMapConfig()
-    curr_gap_m = min_border_gap_m(own_pose, config=cfg)
+    curr_gap_m = min_border_gap_m(
+        own_pose,
+        config=cfg,
+        allow_delivery_corridor=allow_delivery_corridor,
+    )
     next_gap_m = min_border_gap_m(
         predict_pose_after(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S),
         config=cfg,
+        allow_delivery_corridor=allow_delivery_corridor,
     )
     if next_gap_m >= curr_gap_m or next_gap_m >= FOOTPRINT_BORDER_SLOW_M:
         return cmd
@@ -394,7 +411,13 @@ def guard_arena_footprint(
             return cmd
         span_m = FOOTPRINT_BORDER_SLOW_M - cfg.border_stop_m
         if span_m <= 0.0:
-            return _filter_worsening_axes(cmd, own_pose, curr_gap_m=curr_gap_m, config=cfg)
+            return _filter_worsening_axes(
+                cmd,
+                own_pose,
+                curr_gap_m=curr_gap_m,
+                config=cfg,
+                allow_delivery_corridor=allow_delivery_corridor,
+            )
         raw_scale = (next_gap_m - cfg.border_stop_m) / span_m
         scale = FOOTPRINT_SLOW_MIN_SCALE + (1.0 - FOOTPRINT_SLOW_MIN_SCALE) * raw_scale
         return VelocityCmd(
@@ -403,7 +426,13 @@ def guard_arena_footprint(
             cmd.wz_radps * scale,
         )
 
-    return _filter_worsening_axes(cmd, own_pose, curr_gap_m=curr_gap_m, config=cfg)
+    return _filter_worsening_axes(
+        cmd,
+        own_pose,
+        curr_gap_m=curr_gap_m,
+        config=cfg,
+        allow_delivery_corridor=allow_delivery_corridor,
+    )
 
 
 def _filter_worsening_axes(
@@ -412,33 +441,55 @@ def _filter_worsening_axes(
     *,
     curr_gap_m: float,
     config: ArenaMapConfig,
+    allow_delivery_corridor: bool = False,
 ) -> VelocityCmd:
     min_safe_gap_m = min(curr_gap_m, config.border_stop_m)
     vx_mps = (
         cmd.vx_mps
         if abs(cmd.vx_mps) > POINT_EPSILON_M
-        and _axis_gap_m(own_pose, VelocityCmd(cmd.vx_mps, 0.0, 0.0), config=config)
+        and _axis_gap_m(
+            own_pose,
+            VelocityCmd(cmd.vx_mps, 0.0, 0.0),
+            config=config,
+            allow_delivery_corridor=allow_delivery_corridor,
+        )
         >= min_safe_gap_m
         else 0.0
     )
     vy_mps = (
         cmd.vy_mps
         if abs(cmd.vy_mps) > POINT_EPSILON_M
-        and _axis_gap_m(own_pose, VelocityCmd(0.0, cmd.vy_mps, 0.0), config=config)
+        and _axis_gap_m(
+            own_pose,
+            VelocityCmd(0.0, cmd.vy_mps, 0.0),
+            config=config,
+            allow_delivery_corridor=allow_delivery_corridor,
+        )
         >= min_safe_gap_m
         else 0.0
     )
     wz_radps = (
         cmd.wz_radps
         if abs(cmd.wz_radps) > POINT_EPSILON_M
-        and _axis_gap_m(own_pose, VelocityCmd(0.0, 0.0, cmd.wz_radps), config=config)
+        and _axis_gap_m(
+            own_pose,
+            VelocityCmd(0.0, 0.0, cmd.wz_radps),
+            config=config,
+            allow_delivery_corridor=allow_delivery_corridor,
+        )
         >= min_safe_gap_m
         else 0.0
     )
     filtered = VelocityCmd(vx_mps, vy_mps, wz_radps)
     if (
         filtered != ZERO_VELOCITY_CMD
-        and _axis_gap_m(own_pose, filtered, config=config) >= min_safe_gap_m
+        and _axis_gap_m(
+            own_pose,
+            filtered,
+            config=config,
+            allow_delivery_corridor=allow_delivery_corridor,
+        )
+        >= min_safe_gap_m
     ):
         return filtered
 
@@ -454,9 +505,22 @@ def _filter_worsening_axes(
     if candidates:
         best = max(
             candidates,
-            key=lambda candidate: _axis_gap_m(own_pose, candidate, config=config),
+            key=lambda candidate: _axis_gap_m(
+                own_pose,
+                candidate,
+                config=config,
+                allow_delivery_corridor=allow_delivery_corridor,
+            ),
         )
-        if _axis_gap_m(own_pose, best, config=config) >= min_safe_gap_m:
+        if (
+            _axis_gap_m(
+                own_pose,
+                best,
+                config=config,
+                allow_delivery_corridor=allow_delivery_corridor,
+            )
+            >= min_safe_gap_m
+        ):
             return best
 
     is_pure_turn = (
@@ -465,7 +529,12 @@ def _filter_worsening_axes(
         and abs(cmd.wz_radps) > POINT_EPSILON_M
     )
     if is_pure_turn:
-        return _inward_unstick_cmd(own_pose, curr_gap_m=curr_gap_m, config=config)
+        return _inward_unstick_cmd(
+            own_pose,
+            curr_gap_m=curr_gap_m,
+            config=config,
+            allow_delivery_corridor=allow_delivery_corridor,
+        )
 
     return ZERO_VELOCITY_CMD
 
@@ -475,6 +544,7 @@ def _inward_unstick_cmd(
     *,
     curr_gap_m: float,
     config: ArenaMapConfig,
+    allow_delivery_corridor: bool = False,
 ) -> VelocityCmd:
     step_candidates = (
         VelocityCmd(FOOTPRINT_UNSTICK_SPEED_MPS, 0.0, 0.0),
@@ -484,9 +554,22 @@ def _inward_unstick_cmd(
     )
     best_cmd = max(
         step_candidates,
-        key=lambda cand: _axis_gap_m(own_pose, cand, config=config),
+        key=lambda cand: _axis_gap_m(
+            own_pose,
+            cand,
+            config=config,
+            allow_delivery_corridor=allow_delivery_corridor,
+        ),
     )
-    if _axis_gap_m(own_pose, best_cmd, config=config) > curr_gap_m:
+    if (
+        _axis_gap_m(
+            own_pose,
+            best_cmd,
+            config=config,
+            allow_delivery_corridor=allow_delivery_corridor,
+        )
+        > curr_gap_m
+    ):
         return best_cmd
     return ZERO_VELOCITY_CMD
 
@@ -496,10 +579,12 @@ def _axis_gap_m(
     cmd: VelocityCmd,
     *,
     config: ArenaMapConfig,
+    allow_delivery_corridor: bool = False,
 ) -> float:
     return min_border_gap_m(
         predict_pose_after(own_pose, cmd, FOOTPRINT_LOOKAHEAD_S),
         config=config,
+        allow_delivery_corridor=allow_delivery_corridor,
     )
 
 
@@ -518,6 +603,7 @@ def _point_border_gap_m(
     py: float,
     *,
     is_center_in_entry_y: bool,
+    allow_delivery_corridor: bool = False,
     config: ArenaMapConfig,
 ) -> float:
     gaps = [
@@ -525,6 +611,12 @@ def _point_border_gap_m(
         py,
         config.height_m - py,
     ]
-    if not is_center_in_entry_y:
+    is_point_in_corridor = (
+        allow_delivery_corridor and config.zone_min_y_m <= py <= config.zone_max_y_m
+    )
+    if is_center_in_entry_y or is_point_in_corridor:
+        if allow_delivery_corridor:
+            gaps.append(config.zone_max_x_m - px)
+    else:
         gaps.append(config.width_m - px)
     return min(gaps)

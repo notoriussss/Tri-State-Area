@@ -78,3 +78,23 @@ def test_should_detect_unsafe_pivot_near_wall_or_red_cube_and_allow_open_arena()
     assert can_pivot_safely(near_wall) is False
     assert can_pivot_safely(open_pose, red_cubes_xy=((0.62, ARENA_HEIGHT_M / 2.0),)) is False
     assert can_pivot_safely(open_pose) is True
+
+
+def test_should_allow_corridor_entry_near_right_edge_when_delivery_corridor_enabled() -> None:
+    pose = Pose2D(1.06, 0.275, 0.0)
+    cmd = VelocityCmd(0.12, 0.0, 0.0)
+
+    blocked = guard_arena_footprint(cmd, pose, allow_delivery_corridor=False)
+    allowed = guard_arena_footprint(cmd, pose, allow_delivery_corridor=True)
+
+    assert blocked.vx_mps == 0.0
+    assert allowed.vx_mps > 0.0
+
+
+def test_should_cap_forward_motion_at_zone_back_wall_when_delivery_corridor_enabled() -> None:
+    pose = Pose2D(1.15, DEFAULT_DELIVER_SLOT_Y_M, 0.0)
+    cmd = VelocityCmd(DEFAULT_PUSH_SPEED_MPS, 0.0, 0.0)
+
+    filtered = guard_arena_footprint(cmd, pose, allow_delivery_corridor=True)
+
+    assert filtered.vx_mps == 0.0

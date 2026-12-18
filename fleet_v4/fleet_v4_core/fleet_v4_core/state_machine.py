@@ -76,7 +76,9 @@ from fleet_v4_core.constants import (
     DEFAULT_STAR_TURN_RADPS,
     DELIVER_ABORT_HEADING_ERR_RAD,
     DELIVER_ENTRY_Y_INSET_M,
+    DELIVER_GROSS_SLIP_DIST_M,
     DELIVER_NO_TURN_X_M,
+    DELIVER_SLIP_DEBOUNCE_S,
     DELIVER_ZONE_COMMIT_DEPTH_M,
     FRONT_CAM_ENGAGE_DIST_M,
     FRONT_CAM_ENGAGE_MAX_S,
@@ -96,6 +98,7 @@ from fleet_v4_core.constants import (
     POSE_RECOVERY_ARRIVAL_M,
     POSE_RECOVERY_BLIND_MAX_S,
     POSE_RECOVERY_MAX_ATTEMPTS,
+    POSE_RECOVERY_SPEED_MPS,
     PRE_ZONE_X_M,
     SCOOP_CONTACT_MAX_AHEAD_M,
     SCOOP_CONTACT_MAX_LATERAL_M,
@@ -110,6 +113,7 @@ from fleet_v4_core.constants import (
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
     ZONE_VERIFY_MAX_AHEAD_M,
+    WORLD_LOSS_RESET_GRACE_S,
     CarryPhase,
     BorderDragPhase,
     CubeColor,
@@ -309,6 +313,10 @@ class CollectorStateMachine:
         self._line_turn_started_s: float | None = None
         self._line_escape_cmd: VelocityCmd = ZERO_VELOCITY_CMD
         self._line_turn_dir: float = 1.0
+        self._line_from_zone_state: bool = False
+        self._deliver_slip_since_s: float | None = None
+        self._world_loss_since_s: float | None = None
+        self._state_before_world_loss: PlannerState | None = None
         self._last_drive_cmd: VelocityCmd = ZERO_VELOCITY_CMD
 
     @property
@@ -375,6 +383,9 @@ class CollectorStateMachine:
         self._front_occluded_since_s = None
         self._deliver_cube_confirmed = False
         self._deliver_saw_cube_in_scoop = False
+        self._deliver_slip_since_s = None
+        self._world_loss_since_s = None
+        self._state_before_world_loss = None
         self._approach_started_s = None
         self._approach_best_dist_m = None
         self._approach_ref_theta_rad = None
@@ -389,6 +400,7 @@ class CollectorStateMachine:
         self._line_backup_started_s = None
         self._line_white_since_s = None
         self._line_turn_started_s = None
+        self._line_from_zone_state = False
         self._motion.reset()
 
     def step(self, world: WorldModel, inputs: CycleInputs) -> CycleOutput:
@@ -405,6 +417,10 @@ class CollectorStateMachine:
 
         self._pose_history.record(own_pose, inputs.now_s)
         self._pose_loss_since_s = None
+        self._world_loss_since_s = None
+        if self.state == PlannerState.STOPPED and self._state_before_world_loss is not None:
+            self.state = self._state_before_world_loss
+        self._state_before_world_loss = None
         recovery_out = self._step_visible_pose_recovery(world, own_pose, inputs)
         if recovery_out is not None:
             return recovery_out
@@ -468,20 +484,36 @@ class CollectorStateMachine:
         last_sample = self._pose_history.last_sample()
         is_individual_loss = world.is_world_fresh(inputs.now_s) and last_sample is not None
         if not is_individual_loss:
-            should_release = self._holds_intent()
+            if self._world_loss_since_s is None:
+                self._world_loss_since_s = inputs.now_s
+                if self.state != PlannerState.STOPPED:
+                    self._state_before_world_loss = self.state
+            in_world_grace = (
+                (inputs.now_s - self._world_loss_since_s) < WORLD_LOSS_RESET_GRACE_S
+            )
+            should_release = self._holds_intent() and not in_world_grace
+            if not in_world_grace:
+                self._state_before_world_loss = None
             self._pose_loss_since_s = None
             self._pose_recovery_started_s = None
             if self._pose_recovery_phase != PoseRecoveryPhase.STOP_FALLBACK:
                 self._pose_recovery_phase = PoseRecoveryPhase.NONE
             self.state = PlannerState.STOPPED
             self._motion.reset()
-            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, release_zone=should_release)
+            return self._emit(
+                ZERO_VELOCITY_CMD,
+                inputs.now_s,
+                want_zone=in_world_grace and self._holds_intent(),
+                release_zone=should_release,
+            )
 
+        self._world_loss_since_s = None
         if self._pose_recovery_phase == PoseRecoveryPhase.STOP_FALLBACK:
             self.state = PlannerState.STOPPED
             self._motion.reset()
             return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
 
+        is_zone_commit_state = self.state in (PlannerState.DELIVER, PlannerState.LEAVE)
         if self._pose_loss_since_s is None:
             self._pose_loss_since_s = inputs.now_s
         loss_elapsed_s = inputs.now_s - self._pose_loss_since_s
@@ -492,23 +524,33 @@ class CollectorStateMachine:
         if is_in_grace:
             self._pose_recovery_phase = PoseRecoveryPhase.GRACE_WAIT
             self._motion.reset()
-            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+            return self._emit(
+                ZERO_VELOCITY_CMD,
+                inputs.now_s,
+                want_zone=is_zone_commit_state,
+            )
 
         if self._pose_recovery_phase != PoseRecoveryPhase.BLIND_RETURN:
-            self._pose_loss_events_s.append(inputs.now_s)
+            assert last_sample is not None
+            is_in_notch = is_zone_commit_state and last_sample.pose.x_m >= DELIVER_NO_TURN_X_M
+            if not is_in_notch:
+                self._pose_loss_events_s.append(inputs.now_s)
             if len(self._pose_loss_events_s) > POSE_RECOVERY_MAX_ATTEMPTS:
                 return self._enter_pose_stop_fallback(inputs.now_s)
             anchor_xy = self._pose_history.select_safe_return_anchor()
             if anchor_xy is None:
                 return self._enter_pose_stop_fallback(inputs.now_s)
             ref_cmd = inputs.last_applied_cmd or self._last_drive_cmd
-            assert last_sample is not None
             self._pose_recovery_anchor_xy = anchor_xy
-            self._pose_recovery_blind_cmd = compute_blind_return_cmd(
-                last_sample.pose,
-                anchor_xy,
-                last_cmd=ref_cmd,
-                elapsed_s=max(0.0, inputs.now_s - last_sample.timestamp_s),
+            self._pose_recovery_blind_cmd = (
+                pure_straight(-POSE_RECOVERY_SPEED_MPS)
+                if is_in_notch
+                else compute_blind_return_cmd(
+                    last_sample.pose,
+                    anchor_xy,
+                    last_cmd=ref_cmd,
+                    elapsed_s=max(0.0, inputs.now_s - last_sample.timestamp_s),
+                )
             )
             self._pose_recovery_started_s = inputs.now_s
             self._pose_recovery_phase = PoseRecoveryPhase.BLIND_RETURN
@@ -529,6 +571,7 @@ class CollectorStateMachine:
             self._pose_recovery_blind_cmd,
             inputs.now_s,
             override_state=PlannerState.RECOVER,
+            want_zone=is_zone_commit_state,
         )
 
     def _enter_pose_stop_fallback(self, now_s: float) -> CycleOutput:
@@ -575,6 +618,21 @@ class CollectorStateMachine:
                     ),
                 )
             self._pose_reacquire_since_s = None
+            if self.state == PlannerState.DELIVER and self._verify_delivery(
+                world,
+                own,
+                inputs.now_s,
+            ):
+                self._pose_recovery_phase = PoseRecoveryPhase.NONE
+                self._pose_recovery_anchor_xy = None
+                self._deliver_cube_confirmed = True
+                return self._enter_leave(
+                    own,
+                    inputs,
+                    world=world,
+                    cube=None,
+                    reason="pose_recovery_verified",
+                )
             if was_stop_fallback:
                 self._pose_recovery_phase = PoseRecoveryPhase.NONE
                 self._pose_recovery_anchor_xy = None
@@ -1704,14 +1762,17 @@ class CollectorStateMachine:
             last_xy=self._last_cube_xy,
         )
         if cube is None:
-            if self._cube_occluded_since_s is None:
-                self._cube_occluded_since_s = inputs.now_s
-            if inputs.now_s - self._cube_occluded_since_s > self._cfg.scoop_occlusion_grace_s:
-                return self._start_recover(own, inputs.now_s)
+            if inputs.front_cube is not None and inputs.front_cube.is_visible:
+                self._cube_occluded_since_s = None
+            else:
+                if self._cube_occluded_since_s is None:
+                    self._cube_occluded_since_s = inputs.now_s
+                if inputs.now_s - self._cube_occluded_since_s > self._cfg.scoop_occlusion_grace_s:
+                    return self._start_recover(own, inputs.now_s, reason="request_zone_occluded")
         else:
             self._cube_occluded_since_s = None
             if not is_cube_in_scoop(own, (cube.x_m, cube.y_m)):
-                return self._start_recover(own, inputs.now_s)
+                return self._start_recover(own, inputs.now_s, reason="request_zone_slipped")
 
         target_slot = inputs.delivery_slot_xy or self._cfg.default_delivery_slot
         if inputs.zone_granted and inputs.zone_ready:
@@ -1779,16 +1840,38 @@ class CollectorStateMachine:
                     reason="cube_committed",
                 )
             if not is_cube_in_scoop(own, (cube.x_m, cube.y_m)):
-                # Never keep a sticky scoop flag after a visible slip (handoff 3 §2.3).
-                self._deliver_cube_confirmed = False
-                self._deliver_saw_cube_in_scoop = False
-                return self._start_recover(own, inputs.now_s)
-            self._deliver_saw_cube_in_scoop = True
+                is_gross_slip = (
+                    math.hypot(cube.x_m - own.x_m, cube.y_m - own.y_m)
+                    >= DELIVER_GROSS_SLIP_DIST_M
+                    and (
+                        abs(
+                            -math.sin(own.theta_rad) * (cube.x_m - own.x_m)
+                            + math.cos(own.theta_rad) * (cube.y_m - own.y_m)
+                        )
+                        >= DELIVER_GROSS_SLIP_DIST_M
+                    )
+                )
+                if self._deliver_slip_since_s is None:
+                    self._deliver_slip_since_s = inputs.now_s
+                if (
+                    is_gross_slip
+                    or inputs.now_s - self._deliver_slip_since_s >= DELIVER_SLIP_DEBOUNCE_S
+                ):
+                    # Never keep a sticky scoop flag after a confirmed visible slip.
+                    self._deliver_cube_confirmed = False
+                    self._deliver_saw_cube_in_scoop = False
+                    self._deliver_slip_since_s = None
+                    return self._start_recover(own, inputs.now_s)
+            else:
+                self._deliver_slip_since_s = None
+                self._deliver_saw_cube_in_scoop = True
         elif inputs.front_cube is not None and inputs.front_cube.is_visible:
             # Onboard front camera still sees the target cube inside the scoop.
             self._cube_occluded_since_s = None
+            self._deliver_slip_since_s = None
             self._deliver_saw_cube_in_scoop = True
         else:
+            self._deliver_slip_since_s = None
             if self._cube_occluded_since_s is None:
                 self._cube_occluded_since_s = inputs.now_s
             is_occlusion_timed_out = (
@@ -1827,8 +1910,18 @@ class CollectorStateMachine:
                     release_zone=True,
                 )
 
-        if own.x_m >= self._cfg.deliver_max_robot_x_m:
-            self._deliver_cube_confirmed = self._deliver_saw_cube_in_scoop
+        arena_cfg = self._cfg.mission.planner.arena
+        effective_max_x_m = (
+            max(
+                self._cfg.deliver_max_robot_x_m,
+                commit_x_m - arena_cfg.geometry.blade_x_m,
+            )
+            if cube is not None
+            else self._cfg.deliver_max_robot_x_m
+        )
+        if own.x_m >= effective_max_x_m:
+            is_visible_short = cube is not None and cube.x_m < ZONE_GREEN_LINE_X_M
+            self._deliver_cube_confirmed = self._deliver_saw_cube_in_scoop and not is_visible_short
             return self._enter_leave(
                 own,
                 inputs,
@@ -1929,12 +2022,22 @@ class CollectorStateMachine:
             vy_dir * self._cfg.cube_strafe_speed_mps,
             0.0,
         )
-        guarded_hold = guard_arena_footprint(hold_strafe, own, config=arena)
+        guarded_hold = guard_arena_footprint(
+            hold_strafe,
+            own,
+            config=arena,
+            allow_delivery_corridor=True,
+        )
         if guarded_hold != ZERO_VELOCITY_CMD:
             return guarded_hold
 
         bare_strafe = VelocityCmd(0.0, vy_dir * self._cfg.cube_strafe_speed_mps, 0.0)
-        guarded_bare = guard_arena_footprint(bare_strafe, own, config=arena)
+        guarded_bare = guard_arena_footprint(
+            bare_strafe,
+            own,
+            config=arena,
+            allow_delivery_corridor=True,
+        )
         if guarded_bare != ZERO_VELOCITY_CMD:
             return guarded_bare
         return None
@@ -1957,7 +2060,12 @@ class CollectorStateMachine:
         )
         if is_turn_needed:
             turn_cmd = pure_turn(heading_err_rad, DEFAULT_DELIVER_TURN_RADPS)
-            guarded_turn = guard_arena_footprint(turn_cmd, own, config=arena)
+            guarded_turn = guard_arena_footprint(
+                turn_cmd,
+                own,
+                config=arena,
+                allow_delivery_corridor=True,
+            )
             if abs(guarded_turn.wz_radps) > POINT_EPSILON_M:
                 return guarded_turn
 
@@ -2061,6 +2169,7 @@ class CollectorStateMachine:
         is_timed_out = (inputs.now_s - self._recover_started_s) >= self._cfg.recover_timeout_s
         is_outside_safe = not is_point_in_safe_arena(
             (own.x_m, own.y_m),
+            allow_zone_notch=True,
             config=self._cfg.mission.planner.arena,
         )
         is_done = backed_m >= self._cfg.recover_backup_m or is_timed_out or is_outside_safe
@@ -2095,6 +2204,14 @@ class CollectorStateMachine:
         self._line_backup_started_s = None
         self._line_white_since_s = None
         self._line_turn_started_s = None
+        self._line_from_zone_state = self.state in (
+            PlannerState.REQUEST_ZONE,
+            PlannerState.DELIVER,
+            PlannerState.LEAVE,
+        ) or (
+            own is not None
+            and is_scoop_in_protected_zone(own, config=self._cfg.mission.planner.arena)
+        )
         reference_cmd = self._last_drive_cmd
         if inputs.last_applied_cmd is not None:
             # Filters may have reversed the planner command; trust what the HAL applied.
@@ -2129,10 +2246,23 @@ class CollectorStateMachine:
         self._line_backup_started_s = None
         self._line_white_since_s = None
         self._line_turn_started_s = None
+        self._line_from_zone_state = False
         if self.state == PlannerState.LEAVE:
             if own is None:
                 self.state = PlannerState.STOPPED
-            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+                return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, release_zone=True)
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, want_zone=True)
+
+        if self.state in (PlannerState.REQUEST_ZONE, PlannerState.DELIVER):
+            escapes = self._line_escape_counts.get(self.target_cube_id, 0) + 1
+            self._line_escape_counts[self.target_cube_id] = escapes
+            if own is not None and escapes < MAX_LINE_ESCAPES_PER_TARGET:
+                self.state = PlannerState.REQUEST_ZONE
+                return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, want_zone=True)
+            self._exclude_target(inputs.now_s, reason="line_escape_limit")
+            if own is None:
+                self.state = PlannerState.STOPPED
+            return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, release_zone=True)
 
         is_close_approach = (
             own is not None
@@ -2203,6 +2333,8 @@ class CollectorStateMachine:
                     override_state=PlannerState.RECOVER,
                     allow_line_escape=True,
                 )
+            if self._line_from_zone_state:
+                return self._finish_line_escape(own, inputs)
             self._line_turn_started_s = inputs.now_s
 
         if inputs.now_s - self._line_turn_started_s < self._cfg.line_turn_s:

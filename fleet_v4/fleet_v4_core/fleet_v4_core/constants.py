@@ -327,11 +327,14 @@ POSE_RECOVERY_ARRIVAL_M: float = 0.06
 POSE_LOSS_WINDOW_S: float = 20.0
 POSE_RECOVERY_MAX_ATTEMPTS: int = 2
 POSE_RECOVERY_PREDICT_MAX_S: float = 0.35
+WORLD_LOSS_RESET_GRACE_S: float = 1.0
 DEFAULT_DELIVER_ALIGN_TOL_RAD: float = 0.14
 DEFAULT_DELIVER_TURN_RADPS: float = 0.55
 # Once robot center crosses 0.96 m, the scoop enters the manipulator corridor and must not rotate.
 DELIVER_NO_TURN_X_M: float = 0.96
 DELIVER_ABORT_HEADING_ERR_RAD: float = math.radians(28.0)
+DELIVER_SLIP_DEBOUNCE_S: float = 0.30
+DELIVER_GROSS_SLIP_DIST_M: float = 0.12
 # Allow enough occluded push time to reach deliver_max_robot_x_m from pre-zone without false abort.
 DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S: float = 2.50
 ZONE_VERIFY_MAX_AHEAD_M: float = 0.30
