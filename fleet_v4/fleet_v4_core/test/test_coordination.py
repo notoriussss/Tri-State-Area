@@ -264,3 +264,97 @@ def test_should_pick_safe_deadlock_escape_when_straight_reverse_hits_wall_limit(
     assert after.action == TrafficAction.DEADLOCK_REVERSE
     assert after.evasion_cmd is not None
     assert abs(after.evasion_cmd.vy_mps) > 0.0 or after.evasion_cmd.vx_mps != 0.0
+
+
+def test_should_assign_clear_for_peer_to_free_robot_and_wait_to_trapped_peer() -> None:
+    free_coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.FERB.value))
+    trapped_coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.PHINEAS.value))
+    trapped_pose = Pose2D(0.12, 0.13, 0.0)
+    free_pose = Pose2D(0.36, 0.25, math.pi)
+    red_cubes = ((0.12, 0.30), (0.30, 0.10))
+
+    free_dec = free_coord.evaluate(
+        free_pose,
+        trapped_pose,
+        own_state=PlannerState.GO_TO_APPROACH,
+        now_s=1.0,
+        red_cubes_xy=red_cubes,
+        own_goal_xy=(0.80, 0.35),
+    )
+    trapped_dec = trapped_coord.evaluate(
+        trapped_pose,
+        free_pose,
+        own_state=PlannerState.GO_TO_APPROACH,
+        now_s=1.0,
+        red_cubes_xy=red_cubes,
+    )
+
+    assert free_dec.action == TrafficAction.CLEAR_FOR_PEER
+    assert free_dec.evasion_cmd is not None
+    assert free_dec.evasion_cmd.vx_mps != 0.0 or free_dec.evasion_cmd.vy_mps != 0.0
+    assert trapped_dec.action == TrafficAction.WAIT
+    assert trapped_dec.must_wait is True
+
+
+def test_should_respect_deliver_priority_over_asymmetric_mobility() -> None:
+    coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.FERB.value))
+    own = Pose2D(0.75, 0.35, 0.0)
+    trapped_peer = Pose2D(0.55, 0.14, 0.0)
+    red_cubes = ((0.40, 0.14), (0.55, 0.30))
+
+    dec = coord.evaluate(
+        own,
+        trapped_peer,
+        own_state=PlannerState.DELIVER,
+        now_s=1.0,
+        red_cubes_xy=red_cubes,
+    )
+
+    assert dec.action == TrafficAction.HOLD_COURSE
+    assert dec.must_wait is False
+
+
+def test_should_keep_clearer_role_locked_during_hysteresis_window() -> None:
+    coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.FERB.value))
+    trapped_pose = Pose2D(0.12, 0.13, 0.0)
+    free_pose = Pose2D(0.36, 0.25, math.pi)
+    red_cubes = ((0.12, 0.30), (0.30, 0.10))
+
+    first = coord.evaluate(
+        free_pose,
+        trapped_pose,
+        own_state=PlannerState.GO_TO_APPROACH,
+        now_s=10.0,
+        red_cubes_xy=red_cubes,
+    )
+    second = coord.evaluate(
+        Pose2D(0.34, 0.26, math.pi),
+        Pose2D(0.18, 0.16, 0.0),
+        own_state=PlannerState.GO_TO_APPROACH,
+        now_s=10.5,
+        red_cubes_xy=red_cubes,
+    )
+
+    assert first.action == TrafficAction.CLEAR_FOR_PEER
+    assert second.action == TrafficAction.CLEAR_FOR_PEER
+
+
+def test_should_bias_clear_direction_toward_own_goal_when_opening_space() -> None:
+    coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.FERB.value))
+    own = Pose2D(0.36, 0.25, math.pi)
+    trapped_peer = Pose2D(0.12, 0.13, 0.0)
+    red_cubes = ((0.12, 0.30), (0.30, 0.10))
+
+    dec_north_goal = coord.evaluate(
+        own,
+        trapped_peer,
+        own_state=PlannerState.GO_TO_APPROACH,
+        now_s=1.0,
+        red_cubes_xy=red_cubes,
+        own_goal_xy=(0.85, 0.60),
+    )
+
+    assert dec_north_goal.action == TrafficAction.CLEAR_FOR_PEER
+    assert dec_north_goal.evasion_cmd is not None
+    assert dec_north_goal.evasion_cmd.vx_mps < 0.0
+    assert dec_north_goal.evasion_cmd.vy_mps < 0.0

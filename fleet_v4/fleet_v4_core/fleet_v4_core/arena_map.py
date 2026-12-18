@@ -96,17 +96,38 @@ def is_cube_in_delivery_zone(
     return x_m >= cfg.zone_green_line_x_m and cfg.zone_min_y_m <= y_m <= cfg.zone_max_y_m
 
 
+def doorway_y_bounds_at_x(
+    x_m: float,
+    config: ArenaMapConfig | None = None,
+) -> tuple[float, float]:
+    """Returns the flared doorway funnel ``(min_y_m, max_y_m)`` at world coordinate ``x_m``.
+
+    Opens from ``[zone_funnel_min_y_m, zone_funnel_max_y_m]`` at the right transit margin
+    (``width_m - safe_margin_m``) and converges linearly to ``[zone_min_y_m, zone_max_y_m]``
+    at the delivery opening (``width_m``).
+    """
+    cfg = config or ArenaMapConfig()
+    mouth_x_m = cfg.width_m - cfg.safe_margin_m
+    if x_m <= mouth_x_m:
+        return (cfg.zone_funnel_min_y_m, cfg.zone_funnel_max_y_m)
+    if x_m >= cfg.width_m or cfg.safe_margin_m <= POINT_EPSILON_M:
+        return (cfg.zone_min_y_m, cfg.zone_max_y_m)
+
+    frac = (x_m - mouth_x_m) / cfg.safe_margin_m
+    min_y_m = cfg.zone_funnel_min_y_m + frac * (cfg.zone_min_y_m - cfg.zone_funnel_min_y_m)
+    max_y_m = cfg.zone_funnel_max_y_m + frac * (cfg.zone_max_y_m - cfg.zone_funnel_max_y_m)
+    return (min_y_m, max_y_m)
+
+
 def is_point_in_doorway_corridor(
     point_xy: Point2D,
     config: ArenaMapConfig | None = None,
 ) -> bool:
-    """Returns True when point_xy lies past the right transit margin inside the delivery mouth."""
+    """Returns True when point_xy lies past the right transit margin inside the delivery funnel."""
     cfg = config or ArenaMapConfig()
     x_m, y_m = point_xy
-    return (
-        x_m > cfg.width_m - cfg.safe_margin_m
-        and cfg.zone_entry_min_y_m <= y_m <= cfg.zone_entry_max_y_m
-    )
+    min_y_m, max_y_m = doorway_y_bounds_at_x(x_m, cfg)
+    return x_m > cfg.width_m - cfg.safe_margin_m and min_y_m <= y_m <= max_y_m
 
 
 def is_point_in_safe_arena(
@@ -115,7 +136,7 @@ def is_point_in_safe_arena(
     allow_zone_notch: bool = False,
     config: ArenaMapConfig | None = None,
 ) -> bool:
-    """Returns True when point_xy stays inside the open-doorway safe arena polygon."""
+    """Returns True when point_xy stays inside the flared-doorway safe arena polygon."""
     cfg = config or ArenaMapConfig()
     x_m, y_m = point_xy
     margin_m = cfg.safe_margin_m
@@ -126,10 +147,8 @@ def is_point_in_safe_arena(
         return True
 
     max_corridor_x_m = cfg.zone_max_x_m if allow_zone_notch else cfg.width_m
-    return (
-        cfg.width_m - margin_m < x_m <= max_corridor_x_m
-        and cfg.zone_entry_min_y_m <= y_m <= cfg.zone_entry_max_y_m
-    )
+    min_y_m, max_y_m = doorway_y_bounds_at_x(x_m, cfg)
+    return cfg.width_m - margin_m < x_m <= max_corridor_x_m and min_y_m <= y_m <= max_y_m
 
 
 def clamp_to_safe_arena(
@@ -138,11 +157,12 @@ def clamp_to_safe_arena(
     *,
     allow_zone_notch: bool = False,
 ) -> Point2D:
-    """Clamps an (x_m, y_m) point into the open-doorway safe arena polygon."""
+    """Clamps an (x_m, y_m) point into the flared-doorway safe arena polygon."""
     cfg = config or ArenaMapConfig()
     margin_m = cfg.safe_margin_m
-    is_in_entry_y = cfg.zone_entry_min_y_m <= point_xy[1] <= cfg.zone_entry_max_y_m
-    if is_in_entry_y and point_xy[0] > cfg.width_m - margin_m:
+    min_y_m, max_y_m = doorway_y_bounds_at_x(point_xy[0], cfg)
+    is_in_funnel_y = min_y_m <= point_xy[1] <= max_y_m
+    if is_in_funnel_y and point_xy[0] > cfg.width_m - margin_m:
         max_x_m = cfg.zone_max_x_m if allow_zone_notch else cfg.width_m
         return (clamp(point_xy[0], margin_m, max_x_m), point_xy[1])
     return (

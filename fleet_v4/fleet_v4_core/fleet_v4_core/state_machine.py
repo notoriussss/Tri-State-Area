@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 
 from fleet_v4_core.arena_map import (
     distance_point_to_segment,
+    doorway_y_bounds_at_x,
     is_cube_in_delivery_zone,
     is_point_in_safe_arena,
     is_straight_entry_clear,
@@ -75,6 +76,12 @@ from fleet_v4_core.constants import (
     DEFAULT_STAR_TURN_RADPS,
     DELIVER_ABORT_HEADING_ERR_RAD,
     DELIVER_BACKSTOP_CLEARANCE_M,
+    DELIVER_BLIND_POSE_MAX_S,
+    DELIVER_COMMIT_HEADING_TOL_RAD,
+    DELIVER_COMMIT_MAX_S,
+    DELIVER_COMMIT_MIN_X_M,
+    DELIVER_COMMIT_STALL_MIN_DX_M,
+    DELIVER_COMMIT_STALL_S,
     DELIVER_CORNER_STRAFE_HOLD_VX_MPS,
     DELIVER_DOORWAY_ALIGN_TOL_RAD,
     DELIVER_DOORWAY_HARD_ALIGN_RAD,
@@ -87,6 +94,7 @@ from fleet_v4_core.constants import (
     DELIVER_ENTRY_Y_INSET_M,
     DELIVER_NO_TURN_X_M,
     DELIVER_PUSH_OVERTRAVEL_M,
+    PUSH_OCCLUDED_ALIGNED_REACH_PAD_M,
     DELIVER_ZONE_COMMIT_DEPTH_M,
     EXCLUSION_BACKOFF_S,
     EXCLUSION_MOVED_M,
@@ -133,6 +141,7 @@ from fleet_v4_core.constants import (
     BorderDragPhase,
     CarryPhase,
     CubeColor,
+    DeliverPhase,
     PlannerState,
     PoseRecoveryPhase,
     PushStrategy,
@@ -307,6 +316,11 @@ class CollectorStateMachine:
         self._front_occluded_since_s: float | None = None
         self._deliver_cube_confirmed: bool = False
         self._deliver_saw_cube_in_scoop: bool = False
+        self._deliver_phase: DeliverPhase = DeliverPhase.ALIGN_AND_APPROACH
+        self._deliver_commit_started_s: float | None = None
+        self._deliver_commit_best_x_m: float | None = None
+        self._deliver_commit_progress_s: float | None = None
+        self._deliver_blind_push_until_s: float | None = None
         self._approach_started_s: float | None = None
         self._approach_best_dist_m: float | None = None
         self._approach_ref_theta_rad: float | None = None
@@ -348,6 +362,11 @@ class CollectorStateMachine:
         # Snapshot first: the web thread reads this while the control loop edits the dict.
         exclusions = tuple(self._exclusions.items())
         return {cube_id: max(0.0, exclusion.until_s - now_s) for cube_id, exclusion in exclusions}
+
+    @property
+    def deliver_phase(self) -> DeliverPhase:
+        """Returns the current internal sub-phase within DELIVER."""
+        return self._deliver_phase
 
     @property
     def pose_recovery_phase(self) -> PoseRecoveryPhase:
@@ -400,6 +419,11 @@ class CollectorStateMachine:
         self._front_occluded_since_s = None
         self._deliver_cube_confirmed = False
         self._deliver_saw_cube_in_scoop = False
+        self._deliver_phase = DeliverPhase.ALIGN_AND_APPROACH
+        self._deliver_commit_started_s = None
+        self._deliver_commit_best_x_m = None
+        self._deliver_commit_progress_s = None
+        self._deliver_blind_push_until_s = None
         self._approach_started_s = None
         self._approach_best_dist_m = None
         self._approach_ref_theta_rad = None
@@ -451,6 +475,7 @@ class CollectorStateMachine:
 
         self._pose_history.record(own_pose, inputs.now_s)
         self._pose_loss_since_s = None
+        self._deliver_blind_push_until_s = None
         recovery_out = self._step_visible_pose_recovery(world, own_pose, inputs)
         if recovery_out is not None:
             return recovery_out
@@ -527,6 +552,13 @@ class CollectorStateMachine:
             self.state = PlannerState.STOPPED
             self._motion.reset()
             return self._emit(ZERO_VELOCITY_CMD, inputs.now_s)
+
+        if (
+            self.state == PlannerState.DELIVER
+            and self._deliver_phase == DeliverPhase.COMMITTED_PUSH
+            and last_sample is not None
+        ):
+            return self._handle_missing_pose_committed_deliver(last_sample.pose, inputs.now_s)
 
         if self._pose_loss_since_s is None:
             self._pose_loss_since_s = inputs.now_s
@@ -1705,12 +1737,23 @@ class CollectorStateMachine:
         inputs: CycleInputs,
     ) -> CycleOutput:
         now_s = inputs.now_s
+        goal_dx_m = goal_xy[0] - own.x_m
+        goal_dy_m = goal_xy[1] - own.y_m
+        goal_dist_m = math.hypot(goal_dx_m, goal_dy_m)
+        desired_rad = math.atan2(goal_dy_m, goal_dx_m)
+        heading_err_rad = wrap_angle(desired_rad - own.theta_rad)
         occluded_reach_m = self._cfg.pre_zone_arrival_m + self._cfg.recover_backup_m
-        if math.hypot(goal_xy[0] - own.x_m, goal_xy[1] - own.y_m) <= occluded_reach_m:
+        is_front_visible = inputs.front_cube is not None and inputs.front_cube.is_visible
+        is_aligned_near_prezone = (
+            not is_front_visible
+            and goal_dist_m <= occluded_reach_m + PUSH_OCCLUDED_ALIGNED_REACH_PAD_M
+            and abs(heading_err_rad) <= DEFAULT_DELIVER_ALIGN_TOL_RAD
+        )
+        if goal_dist_m <= occluded_reach_m or is_aligned_near_prezone:
             self.state = PlannerState.REQUEST_ZONE
             return self._emit(ZERO_VELOCITY_CMD, now_s, want_zone=True)
 
-        if inputs.front_cube is not None and inputs.front_cube.is_visible:
+        if is_front_visible:
             if self._front_occluded_since_s is None:
                 self._front_occluded_since_s = now_s
             if now_s - self._front_occluded_since_s > FRONT_CAM_OCCLUDED_PUSH_MAX_S:
@@ -1730,7 +1773,19 @@ class CollectorStateMachine:
         if now_s - self._cube_occluded_since_s > self._cfg.scoop_occlusion_grace_s:
             return self._start_recover(own, now_s, reason="push_occluded")
 
-        return self._emit(pure_straight(self._cfg.motion.push_speed_mps), now_s)
+        wz_radps = (
+            clamp(
+                heading_err_rad * DELIVER_DOORWAY_YAW_KP_PER_S,
+                -DEFAULT_DELIVER_TURN_RADPS,
+                DEFAULT_DELIVER_TURN_RADPS,
+            )
+            if abs(heading_err_rad) > DELIVER_DOORWAY_YAW_DEADBAND_RAD
+            else 0.0
+        )
+        return self._emit(
+            VelocityCmd(self._cfg.motion.push_speed_mps, 0.0, wz_radps),
+            now_s,
+        )
 
     def _step_request_zone(
         self,
@@ -1772,6 +1827,11 @@ class CollectorStateMachine:
             self._push_line_start = (cube.x_m, cube.y_m) if cube is not None else (own.x_m, own.y_m)
             self._deliver_cube_confirmed = False
             self._deliver_saw_cube_in_scoop = cube is not None
+            self._deliver_phase = DeliverPhase.ALIGN_AND_APPROACH
+            self._deliver_commit_started_s = None
+            self._deliver_commit_best_x_m = None
+            self._deliver_commit_progress_s = None
+            self._deliver_blind_push_until_s = None
             self._cube_occluded_since_s = None
             self.state = PlannerState.DELIVER
             return self._step_deliver(world, own, inputs)
@@ -1805,6 +1865,80 @@ class CollectorStateMachine:
 
         return self._emit(ZERO_VELOCITY_CMD, inputs.now_s, want_zone=True)
 
+    def _handle_missing_pose_committed_deliver(
+        self,
+        last_pose: Pose2D,
+        now_s: float,
+    ) -> CycleOutput:
+        """Continues bounded straight push on pose loss during COMMITTED_PUSH."""
+        max_robot_x_m = self._effective_deliver_max_robot_x_m(self._delivery_slot)
+        if self._deliver_blind_push_until_s is None:
+            rem_m = max(0.0, max_robot_x_m - last_pose.x_m)
+            speed_mps = max(self._cfg.motion.push_speed_mps, POINT_EPSILON_M)
+            blind_dur_s = min(DELIVER_BLIND_POSE_MAX_S, rem_m / speed_mps)
+            self._deliver_blind_push_until_s = now_s + blind_dur_s
+            LOGGER.info(
+                "Pose lost during COMMITTED_PUSH at x=%.3fm; blind push for %.2fs.",
+                last_pose.x_m,
+                blind_dur_s,
+            )
+
+        if now_s < self._deliver_blind_push_until_s:
+            return self._emit(
+                pure_straight(self._cfg.motion.push_speed_mps),
+                now_s,
+                want_zone=True,
+            )
+
+        self._deliver_cube_confirmed = False
+        self._deliver_phase = DeliverPhase.ALIGN_AND_APPROACH
+        self._deliver_blind_push_until_s = None
+        return self._enter_pose_stop_fallback(now_s)
+
+    def _should_enter_deliver_commit(self, own: Pose2D) -> bool:
+        """Returns True when aligned at the doorway throat with a confirmed cube."""
+        if not self._deliver_saw_cube_in_scoop:
+            return False
+        if not self._is_in_doorway_throat(own):
+            return False
+        if abs(wrap_angle(own.theta_rad)) > DELIVER_COMMIT_HEADING_TOL_RAD:
+            return False
+        arena = self._cfg.mission.planner.arena
+        min_y_m, max_y_m = doorway_y_bounds_at_x(own.x_m, arena)
+        return min_y_m <= own.y_m <= max_y_m
+
+    def _check_deliver_commit_guards(
+        self,
+        own: Pose2D,
+        now_s: float,
+        *,
+        is_cube_occluded: bool,
+    ) -> str | None:
+        """Returns a LEAVE reason when blind COMMITTED_PUSH times out or stalls."""
+        if not is_cube_occluded:
+            self._deliver_commit_started_s = now_s
+            self._deliver_commit_best_x_m = own.x_m
+            self._deliver_commit_progress_s = now_s
+            return None
+        if self._deliver_commit_started_s is None:
+            self._deliver_commit_started_s = now_s
+        if (now_s - self._deliver_commit_started_s) >= DELIVER_COMMIT_MAX_S:
+            return "commit_timeout"
+        arena = self._cfg.mission.planner.arena
+        doorway_center_y_m = (arena.zone_min_y_m + arena.zone_max_y_m) / 2.0
+        is_centering_y = abs(own.y_m - doorway_center_y_m) > DELIVER_ENTRY_Y_INSET_M
+        if self._deliver_commit_best_x_m is None or self._deliver_commit_progress_s is None:
+            self._deliver_commit_best_x_m = own.x_m
+            self._deliver_commit_progress_s = now_s
+            return None
+        if is_centering_y or own.x_m >= self._deliver_commit_best_x_m + DELIVER_COMMIT_STALL_MIN_DX_M:
+            self._deliver_commit_best_x_m = max(self._deliver_commit_best_x_m, own.x_m)
+            self._deliver_commit_progress_s = now_s
+            return None
+        if (now_s - self._deliver_commit_progress_s) >= DELIVER_COMMIT_STALL_S:
+            return "commit_stall"
+        return None
+
     def _step_deliver(self, world: WorldModel, own: Pose2D, inputs: CycleInputs) -> CycleOutput:
         slot = self._delivery_slot
         self._path = ((own.x_m, own.y_m), slot)
@@ -1818,6 +1952,7 @@ class CollectorStateMachine:
             allow_in_zone=True,
         )
         commit_x_m = max(ZONE_GREEN_LINE_X_M + DELIVER_ZONE_COMMIT_DEPTH_M, slot[0])
+        is_committed_push = self._deliver_phase == DeliverPhase.COMMITTED_PUSH
         if cube is not None:
             self._cube_occluded_since_s = None
             self.target_cube_id = cube.cube_id
@@ -1831,64 +1966,105 @@ class CollectorStateMachine:
                     cube=cube,
                     reason="cube_committed",
                 )
-            is_in_deliver_box = is_cube_in_scoop(
-                own,
-                (cube.x_m, cube.y_m),
-                max_ahead_m=SEAT_CAPTURE_MAX_AHEAD_M,
-            )
-            if not is_in_deliver_box:
-                # Never keep a sticky scoop flag after a visible slip (handoff 3 §2.3).
-                self._deliver_cube_confirmed = False
-                self._deliver_saw_cube_in_scoop = False
-                return self._start_recover(own, inputs.now_s)
-            self._deliver_saw_cube_in_scoop = True
-        elif inputs.front_cube is not None and inputs.front_cube.is_visible:
-            # Onboard front camera still sees the target cube inside the scoop.
-            self._cube_occluded_since_s = None
-            self._deliver_saw_cube_in_scoop = True
-        else:
-            if self._cube_occluded_since_s is None:
-                self._cube_occluded_since_s = inputs.now_s
-            max_robot_x_m = self._effective_deliver_max_robot_x_m(slot)
-            is_occlusion_timed_out = (
-                inputs.now_s - self._cube_occluded_since_s > DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S
-                and own.x_m < max_robot_x_m
-            )
-            if is_occlusion_timed_out:
-                zone_cube = self._find_delivered_zone_cube(
-                    cubes,
-                    slot=slot,
-                    commit_x_m=commit_x_m,
+            if not is_committed_push:
+                is_in_deliver_box = is_cube_in_scoop(
+                    own,
+                    (cube.x_m, cube.y_m),
+                    max_ahead_m=SEAT_CAPTURE_MAX_AHEAD_M,
                 )
-                if zone_cube is not None:
-                    self._deliver_cube_confirmed = True
-                    self.target_cube_id = zone_cube.cube_id
-                    self._last_cube_xy = (zone_cube.x_m, zone_cube.y_m)
-                    return self._enter_leave(
-                        own,
-                        inputs,
-                        world=world,
-                        cube=zone_cube,
-                        reason="zone_reid",
+                if not is_in_deliver_box:
+                    # Never keep a sticky scoop flag after a visible slip (handoff 3 §2.3).
+                    self._deliver_cube_confirmed = False
+                    self._deliver_saw_cube_in_scoop = False
+                    return self._start_recover(own, inputs.now_s)
+                self._deliver_saw_cube_in_scoop = True
+        elif not is_committed_push:
+            if inputs.front_cube is not None and inputs.front_cube.is_visible:
+                # Onboard front camera still sees the target cube inside the scoop.
+                self._cube_occluded_since_s = None
+                self._deliver_saw_cube_in_scoop = True
+            else:
+                if self._cube_occluded_since_s is None:
+                    self._cube_occluded_since_s = inputs.now_s
+                max_robot_x_m = self._effective_deliver_max_robot_x_m(slot)
+                is_occlusion_timed_out = (
+                    inputs.now_s - self._cube_occluded_since_s > DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S
+                    and own.x_m < max_robot_x_m
+                )
+                if is_occlusion_timed_out:
+                    zone_cube = self._find_delivered_zone_cube(
+                        cubes,
+                        slot=slot,
+                        commit_x_m=commit_x_m,
                     )
-                LOGGER.warning(
-                    "DELIVER -> RECOVER (occluded): own_x=%.3fm cube_id=%d",
-                    own.x_m,
-                    self.target_cube_id,
+                    if zone_cube is not None:
+                        self._deliver_cube_confirmed = True
+                        self.target_cube_id = zone_cube.cube_id
+                        self._last_cube_xy = (zone_cube.x_m, zone_cube.y_m)
+                        return self._enter_leave(
+                            own,
+                            inputs,
+                            world=world,
+                            cube=zone_cube,
+                            reason="zone_reid",
+                        )
+                    LOGGER.warning(
+                        "DELIVER -> RECOVER (occluded): own_x=%.3fm cube_id=%d",
+                        own.x_m,
+                        self.target_cube_id,
+                    )
+                    self._deliver_cube_confirmed = False
+                    out = self._start_recover(own, inputs.now_s)
+                    return CycleOutput(
+                        state=out.state,
+                        cmd=out.cmd,
+                        plan=out.plan,
+                        want_zone=False,
+                        release_zone=True,
+                    )
+
+        if not is_committed_push and self._should_enter_deliver_commit(own):
+            self._deliver_phase = DeliverPhase.COMMITTED_PUSH
+            self._deliver_commit_started_s = inputs.now_s
+            self._deliver_commit_best_x_m = own.x_m
+            self._deliver_commit_progress_s = inputs.now_s
+            self._cube_occluded_since_s = None
+            is_committed_push = True
+            LOGGER.info(
+                "DELIVER entered COMMITTED_PUSH: own=(%.2f, %.2f) theta=%.1fdeg cube_id=%d",
+                own.x_m,
+                own.y_m,
+                math.degrees(own.theta_rad),
+                self.target_cube_id,
+            )
+
+        if is_committed_push:
+            is_front_visible = inputs.front_cube is not None and inputs.front_cube.is_visible
+            guard_reason = self._check_deliver_commit_guards(
+                own,
+                inputs.now_s,
+                is_cube_occluded=(cube is None and not is_front_visible),
+            )
+            if guard_reason is not None:
+                arena_cfg = self._cfg.mission.planner.arena
+                self._deliver_cube_confirmed = (
+                    self._deliver_saw_cube_in_scoop and own.x_m >= arena_cfg.width_m
                 )
-                self._deliver_cube_confirmed = False
-                out = self._start_recover(own, inputs.now_s)
-                return CycleOutput(
-                    state=out.state,
-                    cmd=out.cmd,
-                    plan=out.plan,
-                    want_zone=False,
-                    release_zone=True,
+                return self._enter_leave(
+                    own,
+                    inputs,
+                    world=world,
+                    cube=cube,
+                    reason=guard_reason,
                 )
 
         max_robot_x_m = self._effective_deliver_max_robot_x_m(slot)
         if own.x_m >= max_robot_x_m:
-            self._deliver_cube_confirmed = self._deliver_saw_cube_in_scoop
+            arena_cfg = self._cfg.mission.planner.arena
+            is_cube_short = cube is not None and cube.x_m < arena_cfg.zone_green_line_x_m
+            self._deliver_cube_confirmed = (
+                self._deliver_saw_cube_in_scoop and not is_cube_short
+            )
             return self._enter_leave(
                 own,
                 inputs,
@@ -2065,13 +2241,11 @@ class CollectorStateMachine:
         return self._emit_doorway_glide(own, inputs, guide_slot=guide_slot, allow_turn=True)
 
     def _is_doorway_handoff_cube(self, cube_xy: Point2D) -> bool:
-        """Returns True when a cube is already at/inside the doorway corridor mouth."""
+        """Returns True when a cube is already at/inside the flared doorway funnel."""
         arena = self._cfg.mission.planner.arena
         handoff_x_m = arena.width_m - arena.safe_margin_m - arena.border_stop_m
-        return (
-            cube_xy[0] >= handoff_x_m
-            and arena.zone_entry_min_y_m <= cube_xy[1] <= arena.zone_entry_max_y_m
-        )
+        min_y_m, max_y_m = doorway_y_bounds_at_x(cube_xy[0], arena)
+        return cube_xy[0] >= handoff_x_m and min_y_m <= cube_xy[1] <= max_y_m
 
     def _effective_deliver_max_robot_x_m(self, slot: Point2D) -> float:
         """Returns the geometry-aware x limit that still pushes the cube to ``slot``."""
@@ -2177,6 +2351,11 @@ class CollectorStateMachine:
         )
         self.state = PlannerState.LEAVE
         self._leave_started_s = inputs.now_s
+        self._deliver_phase = DeliverPhase.ALIGN_AND_APPROACH
+        self._deliver_commit_started_s = None
+        self._deliver_commit_best_x_m = None
+        self._deliver_commit_progress_s = None
+        self._deliver_blind_push_until_s = None
         return self._step_leave(world, own, inputs)
 
     def _step_leave(self, world: WorldModel, own: Pose2D, inputs: CycleInputs) -> CycleOutput:

@@ -84,6 +84,7 @@ def plan_arena_path(
     excluded_cube_id: int = 0,
     target_cube_id: int = 0,
     allow_zone_notch: bool = False,
+    peer_corridor_radius_m: float | None = None,
     config: PathPlannerConfig | None = None,
 ) -> PlannedPath:
     """Plans a collision-free smoothed waypoint path from start_xy to goal_xy.
@@ -91,6 +92,8 @@ def plan_arena_path(
     With ``target_cube_id`` the route first tries to leave room to turn around that cube.
     """
     cfg = config or PathPlannerConfig()
+    if peer_corridor_radius_m is not None:
+        cfg = replace(cfg, peer_corridor_radius_m=peer_corridor_radius_m)
     if not is_point_in_safe_arena(goal_xy, allow_zone_notch=allow_zone_notch, config=cfg.arena):
         return EMPTY_PATH
 

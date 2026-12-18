@@ -431,3 +431,14 @@ def test_should_classify_cube_in_doorway_margin_as_reachable_when_inside_corrido
 
     assert doorway_tag == CubeTag.REACHABLE
     assert border_tag == CubeTag.NEAR_BORDER
+
+
+def test_should_accept_flared_funnel_corners_and_narrow_at_opening() -> None:
+    cfg = ArenaMapConfig()
+
+    assert is_point_in_doorway_corridor((1.12, 0.25), cfg) is True
+    assert is_point_in_doorway_corridor((1.12, 0.46), cfg) is True
+    assert is_point_in_safe_arena((1.12, 0.25), config=cfg) is True
+    assert is_point_in_safe_arena((1.12, 0.46), config=cfg) is True
+    assert is_point_in_safe_arena((1.16, 0.25), config=cfg) is False
+    assert is_point_in_safe_arena((1.16, 0.46), config=cfg) is False

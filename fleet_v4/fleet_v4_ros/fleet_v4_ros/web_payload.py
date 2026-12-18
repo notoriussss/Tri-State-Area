@@ -15,11 +15,14 @@ from fleet_v4_core.constants import (
     SAFE_TRANSIT_MARGIN_M,
     ZONE_ENTRY_MAX_Y_M,
     ZONE_ENTRY_MIN_Y_M,
+    ZONE_FUNNEL_MAX_Y_M,
+    ZONE_FUNNEL_MIN_Y_M,
     ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
     ZONE_MIN_Y_M,
     CubeColor,
+    DeliverPhase,
     PlannerState,
     PoseRecoveryPhase,
 )
@@ -78,6 +81,7 @@ class WebPayloadInputs:
     pose_recovery_phase: str = PoseRecoveryPhase.NONE.value
     pose_recovery_attempts: int = 0
     pose_recovery_anchor_xy: Point2D | None = None
+    deliver_phase: str = DeliverPhase.ALIGN_AND_APPROACH.value
     last_target_release_reason: str = ""
     excluded_cubes_s: dict[int, float] = field(default_factory=dict)
 
@@ -111,6 +115,7 @@ def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
         "auto_enabled": inputs.auto_enabled,
         "hal_mode": inputs.hal_status.mode.value,
         "fsm_state": inputs.fsm_state,
+        "deliver_phase": inputs.deliver_phase,
         "line_detected": inputs.hal_status.line_detected,
         "line_text": inputs.line_text,
         "obstacle_guard_text": _format_guard(inputs.last_guard),
@@ -156,6 +161,8 @@ def build_web_status_payload(inputs: WebPayloadInputs) -> dict[str, object]:
             "zone_max_y_m": ZONE_MAX_Y_M,
             "zone_entry_min_y_m": ZONE_ENTRY_MIN_Y_M,
             "zone_entry_max_y_m": ZONE_ENTRY_MAX_Y_M,
+            "zone_funnel_min_y_m": ZONE_FUNNEL_MIN_Y_M,
+            "zone_funnel_max_y_m": ZONE_FUNNEL_MAX_Y_M,
             "safe_margin_m": SAFE_TRANSIT_MARGIN_M,
             "red_radius_m": arena_cfg.red_clearance_m,
         },

@@ -13,6 +13,7 @@ from fleet_v4_core.constants import (
     PEER_PLAN_TIMEOUT_S,
     POSE_LOST_REPORT_S,
     RED_STOP_RADIUS_M,
+    ZONE_NOTCH_CLEAR_X_M,
     CubeColor,
     PlannerState,
     RobotMode,
@@ -321,13 +322,21 @@ class CollectorNode(Node):
         cmd = out.cmd
         peer_pose = self._world_model.peer_pose(now_s)
         if not out.allow_line_escape and out.state != PlannerState.LEAVE:
+            is_retreating_from_zone = (
+                own_pose is not None
+                and own_pose.x_m >= ZONE_NOTCH_CLEAR_X_M
+                and cmd.vx_mps < 0.0
+            )
             decision = self._obstacle_guard.filter(
                 cmd,
                 now_s=now_s,
                 own_pose=own_pose,
                 radar=self._world_model.own_obstacles(now_s),
                 red_cubes_xy=red_xy,
-                ignore_zone=(out.state == PlannerState.DELIVER and inputs.zone_granted),
+                ignore_zone=(
+                    (out.state == PlannerState.DELIVER and inputs.zone_granted)
+                    or is_retreating_from_zone
+                ),
                 ignore_robot=own_pose is not None and peer_pose is not None,
             )
             self._last_guard = decision
@@ -405,6 +414,11 @@ class CollectorNode(Node):
             or (now_s - self._peer_plan.received_at_s) > PEER_PLAN_TIMEOUT_S
             or self._peer_plan.state == PlannerState.STOPPED
         )
+        own_goal_xy = (
+            self._active_plan.path[-1]
+            if self._active_plan is not None and self._active_plan.path
+            else None
+        )
         return self._coordinator.evaluate(
             own_pose,
             self._world_model.peer_pose(now_s),
@@ -418,6 +432,7 @@ class CollectorNode(Node):
                 now_s,
             ),
             is_peer_offline=is_peer_offline,
+            own_goal_xy=own_goal_xy,
         )
 
     def _on_publish_plan(self) -> None:
@@ -514,6 +529,7 @@ class CollectorNode(Node):
                 pose_recovery_phase=self._fsm.pose_recovery_phase.value,
                 pose_recovery_attempts=self._fsm.pose_recovery_attempts,
                 pose_recovery_anchor_xy=self._fsm.pose_recovery_anchor_xy,
+                deliver_phase=self._fsm.deliver_phase.value,
                 last_target_release_reason=self._fsm.last_target_release_reason,
                 excluded_cubes_s=self._fsm.excluded_cubes_s(now_s),
             )

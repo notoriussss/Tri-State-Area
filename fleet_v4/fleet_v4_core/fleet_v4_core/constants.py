@@ -24,10 +24,13 @@ ZONE_MIN_Y_M: float = 0.27
 ZONE_MAX_Y_M: float = 0.44
 ZONE_ENTRY_MIN_Y_M: float = 0.29
 ZONE_ENTRY_MAX_Y_M: float = 0.42
+# Flared doorway funnel at x = width_m - safe_margin_m narrowing to [ZONE_MIN_Y_M, ZONE_MAX_Y_M] at width_m.
+ZONE_FUNNEL_MIN_Y_M: float = 0.23
+ZONE_FUNNEL_MAX_Y_M: float = 0.48
 DEFAULT_DELIVER_SLOT_X_M: float = 1.21
 DEFAULT_DELIVER_SLOT_Y_M: float = 0.355
 SLOT_MIN_SEPARATION_M: float = 0.015
-ZONE_SLOT_X_CANDIDATES_M: tuple[float, ...] = (1.205, 1.245)
+ZONE_SLOT_X_CANDIDATES_M: tuple[float, ...] = (1.205, 1.225)
 ZONE_SLOT_Y_CANDIDATES_M: tuple[float, ...] = (0.355, 0.310, 0.400)
 
 # Grid planner, approach, and obstacle radii (meters)
@@ -344,12 +347,13 @@ DELIVER_ABORT_HEADING_ERR_RAD: float = math.radians(28.0)
 DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S: float = 2.50
 ZONE_VERIFY_MAX_AHEAD_M: float = 0.30
 # Push past green line >= half cube (0.0125 m) + overhead pose error (~0.015 m) + margin.
-DELIVER_ZONE_COMMIT_DEPTH_M: float = 0.04
+DELIVER_ZONE_COMMIT_DEPTH_M: float = 0.03
 # Robot center cap in DELIVER: scoop sits ~0.10-0.145 m ahead (wings extend to 0.15 m), so
-# allow pushing past the green line cleanly while keeping the chassis inside the notch.
-DEFAULT_DELIVER_MAX_ROBOT_X_M: float = 1.16
+# allow pushing past the green line cleanly while keeping the chassis clear of Perry's claw.
+DEFAULT_DELIVER_MAX_ROBOT_X_M: float = 1.13
 # Small overtravel past slot[0] ensures deep slot pushes still finish despite pose quantization.
-DELIVER_PUSH_OVERTRAVEL_M: float = 0.005
+DELIVER_PUSH_OVERTRAVEL_M: float = 0.002
+PUSH_OCCLUDED_ALIGNED_REACH_PAD_M: float = 0.08
 DELIVER_DOORWAY_ALIGN_TOL_RAD: float = math.radians(1.5)
 DELIVER_DOORWAY_HARD_ALIGN_RAD: float = math.radians(6.0)
 DELIVER_DOORWAY_PREALIGN_SPAN_M: float = 0.08
@@ -360,6 +364,12 @@ DELIVER_DOORWAY_YAW_DEADBAND_RAD: float = 0.015
 DELIVER_DOORWAY_VY_GAIN_PER_S: float = 2.0
 DELIVER_DOORWAY_YAW_KP_PER_S: float = 3.5
 DELIVER_CORNER_STRAFE_HOLD_VX_MPS: float = 0.02
+DELIVER_COMMIT_MIN_X_M: float = 0.92
+DELIVER_COMMIT_HEADING_TOL_RAD: float = math.radians(6.0)
+DELIVER_COMMIT_MAX_S: float = 10.0
+DELIVER_COMMIT_STALL_S: float = 5.0
+DELIVER_COMMIT_STALL_MIN_DX_M: float = 0.01
+DELIVER_BLIND_POSE_MAX_S: float = 1.0
 # Brief brake pause in LEAVE before reversing so the scoop does not drag the cube back.
 DEFAULT_LEAVE_SETTLE_S: float = 0.20
 DEFAULT_LEAVE_SPEED_MPS: float = 0.12
@@ -405,6 +415,28 @@ DEFAULT_SIDESTEP_SPEED_MPS: float = 0.12
 DEFAULT_DEADLOCK_TIMEOUT_S: float = 2.5
 DEFAULT_DEADLOCK_REVERSE_DISTANCE_M: float = 0.15
 DEFAULT_DEADLOCK_REVERSE_SPEED_MPS: float = 0.10
+
+# Asymmetric mobility evaluation & space-clearing coordination
+MOBILITY_PROBE_DIST_M: float = 0.14
+MOBILITY_MIN_CLEARANCE_M: float = 0.005
+MOBILITY_BORDER_NORM_M: float = 0.15
+MOBILITY_RED_NORM_M: float = 0.12
+MOBILITY_DIR_COUNT: int = 8
+MOBILITY_TRAPPED_MAX_DIRS: int = 1
+MOBILITY_RESTRICTED_MAX_DIRS: int = 3
+MOBILITY_WEIGHT_DIRS: float = 0.45
+MOBILITY_WEIGHT_BORDER: float = 0.25
+MOBILITY_WEIGHT_RED: float = 0.15
+MOBILITY_WEIGHT_PIVOT: float = 0.15
+MOBILITY_SCORE_HYSTERESIS: float = 0.15
+MOBILITY_ROLE_LOCK_S: float = 1.5
+CLEAR_WEIGHT_PEER_GAP: float = 2.0
+CLEAR_WEIGHT_UNLOCK_DIRS: float = 0.15
+CLEAR_WEIGHT_GOAL_ALIGN: float = 0.30
+CLEAR_WEIGHT_BORDER_GAP: float = 0.50
+CLEAR_ESCAPE_STEP_M: float = 0.12
+CLEAR_ESCAPE_SPEED_MPS: float = 0.12
+PEER_RESTRICTED_CORRIDOR_RADIUS_M: float = 0.28
 
 # Manual teleop limits
 DEFAULT_MANUAL_MAX_LINEAR_MPS: float = 0.16
@@ -587,6 +619,13 @@ class CarryPhase(StrEnum):
     PUSH = "push"
 
 
+class DeliverPhase(StrEnum):
+    """Internal sub-phases within DELIVER for committed blind-spot pushing."""
+
+    ALIGN_AND_APPROACH = "align_and_approach"
+    COMMITTED_PUSH = "committed_push"
+
+
 class PoseRecoveryPhase(StrEnum):
     """Sub-states of overhead camera visibility recovery."""
 
@@ -652,3 +691,12 @@ class TrafficAction(StrEnum):
     WAIT = "wait"
     DEADLOCK_REVERSE = "deadlock_reverse"
     CLEAR_ZONE = "clear_zone"
+    CLEAR_FOR_PEER = "clear_for_peer"
+
+
+class MobilityTier(StrEnum):
+    """Mobility classification for asymmetric P2P conflict resolution."""
+
+    TRAPPED = "trapped"
+    RESTRICTED = "restricted"
+    FREE = "free"

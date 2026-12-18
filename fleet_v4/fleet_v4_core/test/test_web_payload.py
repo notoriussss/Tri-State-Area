@@ -6,8 +6,11 @@ from pathlib import Path
 from fleet_v4_core.constants import (
     ZONE_ENTRY_MAX_Y_M,
     ZONE_ENTRY_MIN_Y_M,
+    ZONE_FUNNEL_MAX_Y_M,
+    ZONE_FUNNEL_MIN_Y_M,
     CubeColor,
     CubeTag,
+    DeliverPhase,
     PlannerState,
     RobotMode,
 )
@@ -155,6 +158,9 @@ def test_should_expose_doorway_entry_bounds_and_tag_doorway_cube_reachable() -> 
     )
 
     tags = {item["id"]: item["tag"] for item in payload["cubes"]}
+    assert payload["deliver_phase"] == DeliverPhase.ALIGN_AND_APPROACH.value
     assert payload["arena"]["zone_entry_min_y_m"] == ZONE_ENTRY_MIN_Y_M
     assert payload["arena"]["zone_entry_max_y_m"] == ZONE_ENTRY_MAX_Y_M
+    assert payload["arena"]["zone_funnel_min_y_m"] == ZONE_FUNNEL_MIN_Y_M
+    assert payload["arena"]["zone_funnel_max_y_m"] == ZONE_FUNNEL_MAX_Y_M
     assert tags[15] == CubeTag.REACHABLE.value

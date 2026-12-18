@@ -19,6 +19,8 @@ from fleet_v4_core.constants import (
     SAFE_TRANSIT_MARGIN_M,
     ZONE_ENTRY_MAX_Y_M,
     ZONE_ENTRY_MIN_Y_M,
+    ZONE_FUNNEL_MAX_Y_M,
+    ZONE_FUNNEL_MIN_Y_M,
     ZONE_GREEN_LINE_X_M,
     ZONE_MAX_X_M,
     ZONE_MAX_Y_M,
@@ -50,6 +52,8 @@ class ArenaMapConfig:
     zone_max_y_m: float = ZONE_MAX_Y_M
     zone_entry_min_y_m: float = ZONE_ENTRY_MIN_Y_M
     zone_entry_max_y_m: float = ZONE_ENTRY_MAX_Y_M
+    zone_funnel_min_y_m: float = ZONE_FUNNEL_MIN_Y_M
+    zone_funnel_max_y_m: float = ZONE_FUNNEL_MAX_Y_M
     red_clearance_m: float = RED_STOP_RADIUS_M
     red_gap_m: float = RED_FOOTPRINT_PLAN_GAP_M
     non_target_clearance_m: float = NON_TARGET_CUBE_AVOID_RADIUS_M

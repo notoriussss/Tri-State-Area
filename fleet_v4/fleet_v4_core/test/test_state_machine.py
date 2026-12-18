@@ -1816,3 +1816,128 @@ def test_should_enter_deliver_cleanly_when_cube_starts_inside_doorway_margin() -
     assert out_req.state == PlannerState.REQUEST_ZONE
     assert out_deliver.state == PlannerState.DELIVER
     assert out_deliver.cmd.vx_mps > 0.0
+
+
+def test_should_complete_deliver_when_cube_is_occluded_in_committed_push() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    fsm.state = PlannerState.DELIVER
+    fsm.target_cube_id = 15
+    fsm._deliver_saw_cube_in_scoop = True
+    fsm._last_cube_xy = (1.07, 0.355)
+    _set_scene(
+        world,
+        now_s=1.0,
+        robot=Pose2D(0.98, 0.355, 0.0),
+        cubes=(CubeObservation(15, CubeColor.YELLOW, 1.07, 0.355, 0.95),),
+    )
+
+    out_commit = fsm.step(
+        world,
+        CycleInputs(1.0, 0.05, False, zone_granted=True, zone_ready=True),
+    )
+    assert fsm.deliver_phase.value == "committed_push"
+    assert out_commit.state == PlannerState.DELIVER
+
+    # Occlude cube completely for 3.0 s (> DEFAULT_DELIVER_OCCLUSION_TIMEOUT_S) while advancing.
+    _set_scene(world, now_s=2.0, robot=Pose2D(1.06, 0.355, 0.0), cubes=())
+    out_mid = fsm.step(world, CycleInputs(2.0, 0.05, False, zone_granted=True, zone_ready=True))
+    _set_scene(world, now_s=4.0, robot=Pose2D(1.09, 0.355, 0.0), cubes=())
+    out_push = fsm.step(world, CycleInputs(4.0, 0.05, False, zone_granted=True, zone_ready=True))
+    _set_scene(world, now_s=4.5, robot=Pose2D(1.13, 0.355, 0.0), cubes=())
+    out_leave = fsm.step(world, CycleInputs(4.5, 0.05, False, zone_granted=True, zone_ready=True))
+
+    assert out_mid.state == PlannerState.DELIVER
+    assert out_push.state == PlannerState.DELIVER
+    assert out_push.cmd.vx_mps > 0.0
+    assert out_push.want_zone is True
+    assert out_leave.state == PlannerState.LEAVE
+
+
+def test_should_exit_committed_push_to_leave_when_robot_stalls_during_blind_commit() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    fsm.state = PlannerState.DELIVER
+    fsm.target_cube_id = 16
+    fsm._deliver_saw_cube_in_scoop = True
+    _set_scene(
+        world,
+        now_s=1.0,
+        robot=Pose2D(1.00, 0.355, 0.0),
+        cubes=(CubeObservation(16, CubeColor.YELLOW, 1.09, 0.355, 0.95),),
+    )
+    fsm.step(world, CycleInputs(1.0, 0.05, False, zone_granted=True, zone_ready=True))
+
+    _set_scene(world, now_s=1.5, robot=Pose2D(1.00, 0.355, 0.0), cubes=())
+    out_wait = fsm.step(world, CycleInputs(1.5, 0.05, False, zone_granted=True, zone_ready=True))
+    _set_scene(world, now_s=6.6, robot=Pose2D(1.00, 0.355, 0.0), cubes=())
+    out_stall = fsm.step(world, CycleInputs(6.6, 0.05, False, zone_granted=True, zone_ready=True))
+
+    assert out_wait.state == PlannerState.DELIVER
+    assert out_stall.state == PlannerState.LEAVE
+
+
+def test_should_push_briefly_and_keep_zone_when_own_pose_drops_in_committed_push() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    fsm.state = PlannerState.DELIVER
+    fsm.target_cube_id = 17
+    fsm._deliver_saw_cube_in_scoop = True
+    pose = Pose2D(1.10, 0.355, 0.0)
+    _set_scene(
+        world,
+        now_s=1.0,
+        robot=pose,
+        cubes=(CubeObservation(17, CubeColor.YELLOW, 1.19, 0.355, 0.95),),
+    )
+    fsm.record_pose(pose, 1.0)
+    fsm.step(world, CycleInputs(1.0, 0.05, False, zone_granted=True, zone_ready=True))
+
+    _set_scene(world, now_s=1.2, robot=None, cubes=())
+    out_blind = fsm.step(world, CycleInputs(1.2, 0.05, False, zone_granted=True, zone_ready=True))
+    _set_scene(world, now_s=2.5, robot=None, cubes=())
+    out_stop = fsm.step(world, CycleInputs(2.5, 0.05, False, zone_granted=True, zone_ready=True))
+
+    assert out_blind.state == PlannerState.DELIVER
+    assert out_blind.cmd.vx_mps > 0.0
+    assert out_blind.want_zone is True
+    assert out_stop.state == PlannerState.STOPPED
+    assert out_stop.release_zone is True
+
+
+def test_should_transition_to_request_zone_when_aligned_and_occluded_near_prezone() -> None:
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    fsm.state = PlannerState.PUSH
+    fsm.target_cube_id = 1070
+    pre_x, pre_y = fsm._cfg.mission.pre_zone_xy
+    fsm._last_cube_xy = (pre_x - 0.05, pre_y)
+    _set_scene(world, now_s=1.0, robot=Pose2D(pre_x - 0.16, pre_y, 0.0), cubes=())
+
+    out = fsm.step(world, CycleInputs(1.0, 0.05, False))
+
+    assert out.state == PlannerState.REQUEST_ZONE
+    assert out.want_zone is True
+
+
+def test_should_not_confirm_delivery_on_robot_max_x_when_cube_visible_short_of_green_line() -> None:
+    from fleet_v4_core.constants import DeliverPhase
+
+    world = _make_world()
+    fsm = CollectorStateMachine(default_state_machine_config(RobotName.FERB.value))
+    fsm.state = PlannerState.DELIVER
+    fsm._deliver_phase = DeliverPhase.COMMITTED_PUSH
+    fsm.target_cube_id = 1150
+    fsm._deliver_saw_cube_in_scoop = True
+    fsm._last_cube_xy = (1.037, 0.355)
+    _set_scene(
+        world,
+        now_s=1.0,
+        robot=Pose2D(1.15, 0.355, 0.0),
+        cubes=(CubeObservation(1150, CubeColor.YELLOW, 1.037, 0.355, 0.95),),
+    )
+
+    out = fsm.step(world, CycleInputs(1.0, 0.05, False, zone_granted=True, zone_ready=True))
+
+    assert out.state == PlannerState.LEAVE
+    assert fsm._deliver_cube_confirmed is False

@@ -220,19 +220,21 @@ function drawArena(s) {
   ctx.strokeRect(toX(0), toY(a.height_m), a.width_m * scale, a.height_m * scale);
 
   const m = a.safe_margin_m || 0.06;
-  const eyMin = a.zone_entry_min_y_m || a.zone_min_y_m;
-  const eyMax = a.zone_entry_max_y_m || a.zone_max_y_m;
+  const eyMin = a.zone_min_y_m || a.zone_entry_min_y_m;
+  const eyMax = a.zone_max_y_m || a.zone_entry_max_y_m;
+  const fyMin = a.zone_funnel_min_y_m !== undefined ? a.zone_funnel_min_y_m : eyMin;
+  const fyMax = a.zone_funnel_max_y_m !== undefined ? a.zone_funnel_max_y_m : eyMax;
   ctx.save();
   ctx.setLineDash([4, 4]);
   ctx.strokeStyle = '#334155';
   ctx.beginPath();
   ctx.moveTo(toX(a.width_m), toY(eyMax));
-  ctx.lineTo(toX(a.width_m - m), toY(eyMax));
+  ctx.lineTo(toX(a.width_m - m), toY(fyMax));
   ctx.lineTo(toX(a.width_m - m), toY(a.height_m - m));
   ctx.lineTo(toX(m), toY(a.height_m - m));
   ctx.lineTo(toX(m), toY(m));
   ctx.lineTo(toX(a.width_m - m), toY(m));
-  ctx.lineTo(toX(a.width_m - m), toY(eyMin));
+  ctx.lineTo(toX(a.width_m - m), toY(fyMin));
   ctx.lineTo(toX(a.width_m), toY(eyMin));
   ctx.stroke();
   ctx.restore();

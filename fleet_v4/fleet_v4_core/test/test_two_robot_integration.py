@@ -398,3 +398,51 @@ def test_should_deliver_diagonal_cubes_using_strafe_to_lane_without_collision() 
     assert sim.delivered[CubeColor.BLUE.value] == 1
     assert sim.delivered[CubeColor.YELLOW.value] == 1
     assert min_robot_dist_m >= 0.16
+
+
+def test_should_clear_space_for_corner_trapped_peer_without_deadlock() -> None:
+    from fleet_v4_core.constants import TrafficAction
+    from fleet_v4_core.coordination import CoordinationConfig, PeerCoordinator
+
+    phineas_pose = Pose2D(0.12, 0.13, 0.0)
+    ferb_pose = Pose2D(0.36, 0.25, math.pi)
+    red_cubes = ((0.12, 0.30), (0.30, 0.10))
+
+    ferb_coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.FERB.value))
+    phineas_coord = PeerCoordinator(CoordinationConfig(robot_name=RobotName.PHINEAS.value))
+    dt_s = 1.0 / CONTROL_RATE_HZ
+    saw_clear_action = False
+
+    for tick in range(20):
+        now_s = tick * dt_s
+        ferb_dec = ferb_coord.evaluate(
+            ferb_pose,
+            phineas_pose,
+            own_state=PlannerState.GO_TO_APPROACH,
+            now_s=now_s,
+            red_cubes_xy=red_cubes,
+            own_goal_xy=(0.85, 0.55),
+        )
+        phineas_dec = phineas_coord.evaluate(
+            phineas_pose,
+            ferb_pose,
+            own_state=PlannerState.GO_TO_APPROACH,
+            now_s=now_s,
+            red_cubes_xy=red_cubes,
+        )
+        if ferb_dec.action == TrafficAction.CLEAR_FOR_PEER and ferb_dec.evasion_cmd is not None:
+            saw_clear_action = True
+            cos_t = math.cos(ferb_pose.theta_rad)
+            sin_t = math.sin(ferb_pose.theta_rad)
+            vx_w = ferb_dec.evasion_cmd.vx_mps * cos_t - ferb_dec.evasion_cmd.vy_mps * sin_t
+            vy_w = ferb_dec.evasion_cmd.vx_mps * sin_t + ferb_dec.evasion_cmd.vy_mps * cos_t
+            ferb_pose = Pose2D(
+                ferb_pose.x_m + vx_w * dt_s,
+                ferb_pose.y_m + vy_w * dt_s,
+                ferb_pose.theta_rad,
+            )
+            if tick == 0:
+                assert phineas_dec.must_wait is True
+
+    assert saw_clear_action is True
+    assert math.hypot(ferb_pose.x_m - phineas_pose.x_m, ferb_pose.y_m - phineas_pose.y_m) > 0.27

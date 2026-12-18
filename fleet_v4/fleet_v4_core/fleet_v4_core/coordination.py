@@ -18,6 +18,12 @@ from fleet_v4_core.arena_map import (
 )
 from fleet_v4_core.border_guard import limit_reverse_near_border
 from fleet_v4_core.constants import (
+    CLEAR_ESCAPE_SPEED_MPS,
+    CLEAR_ESCAPE_STEP_M,
+    CLEAR_WEIGHT_BORDER_GAP,
+    CLEAR_WEIGHT_GOAL_ALIGN,
+    CLEAR_WEIGHT_PEER_GAP,
+    CLEAR_WEIGHT_UNLOCK_DIRS,
     DEFAULT_DEADLOCK_REVERSE_DISTANCE_M,
     DEFAULT_DEADLOCK_REVERSE_SPEED_MPS,
     DEFAULT_DEADLOCK_TIMEOUT_S,
@@ -27,6 +33,10 @@ from fleet_v4_core.constants import (
     DEFAULT_STAR_TURN_RADPS,
     FOOTPRINT_BORDER_SLOW_M,
     FOOTPRINT_UNSTICK_SPEED_MPS,
+    MOBILITY_BORDER_NORM_M,
+    MOBILITY_MIN_CLEARANCE_M,
+    MOBILITY_ROLE_LOCK_S,
+    MOBILITY_SCORE_HYSTERESIS,
     PEER_COLLISION_ALERT_M,
     PEER_GUARD_STOP_RADIUS_M,
     PEER_MIN_USEFUL_SPEED_MPS,
@@ -44,6 +54,7 @@ from fleet_v4_core.constants import (
     ZONE_GREEN_LINE_X_M,
     ZONE_NO_ROTATE_Y_PAD_M,
     ZONE_NOTCH_CLEAR_X_M,
+    MobilityTier,
     PlannerState,
     RobotName,
     TrafficAction,
@@ -56,7 +67,17 @@ from fleet_v4_core.footprint_guard import (
     red_footprint_gap_m,
 )
 from fleet_v4_core.math_utils import wrap_angle
+from fleet_v4_core.mobility import (
+    assess_robot_mobility,
+    count_free_escape_dirs,
+    escape_directions,
+)
 from fleet_v4_core.motion import pure_strafe, pure_straight, pure_turn
+from fleet_v4_core.peer_footprint_guard import peer_footprint_gap_m
+from fleet_v4_core.robot_geometry import (
+    MODEL_GEOMETRY,
+    RobotGeometry,
+)
 from fleet_v4_core.types import (
     ZERO_VELOCITY_CMD,
     PlanSnapshot,
@@ -101,6 +122,7 @@ class CoordinationConfig:
     deadlock_reverse_speed_mps: float = DEFAULT_DEADLOCK_REVERSE_SPEED_MPS
     peer_plan_timeout_s: float = PEER_PLAN_TIMEOUT_S
     arena: ArenaMapConfig = field(default_factory=ArenaMapConfig)
+    peer_geometry: RobotGeometry = MODEL_GEOMETRY
 
 
 @dataclass(frozen=True)
@@ -118,13 +140,17 @@ class PeerCoordinator:
     """Evaluates decentralized P2P right-of-way, zone exclusion, and deadlocks."""
 
     def __init__(self, config: CoordinationConfig) -> None:
-        """Initializes with no active deadlock timer."""
+        """Initializes with no active deadlock timer or locked clearer role."""
         self._cfg = config
         self._blocked_since_s: float | None = None
+        self._locked_clearer: str = ""
+        self._locked_until_s: float = 0.0
 
     def reset(self) -> None:
-        """Clears any active deadlock wait timer."""
+        """Clears any active deadlock wait timer and asymmetric role lock."""
         self._blocked_since_s = None
+        self._locked_clearer = ""
+        self._locked_until_s = 0.0
 
     def evaluate(
         self,
@@ -138,6 +164,7 @@ class PeerCoordinator:
         zone_occupant: str = "",
         overhead_alert: bool = False,
         is_peer_offline: bool = False,
+        own_goal_xy: Point2D | None = None,
     ) -> CoordinationDecision:
         """Evaluates zone exclusion and peer proximity right-of-way for one tick."""
         peer_state = _fresh_peer_state(peer_plan, now_s, self._cfg.peer_plan_timeout_s)
@@ -201,7 +228,7 @@ class PeerCoordinator:
             and not peer_plan.path
             and dist_m >= HARD_PEER_STOP_M
         )
-        return self._evaluate_equal_priority(
+        decision = self._evaluate_equal_priority(
             own_pose,
             peer_pose,
             dist_m=dist_m,
@@ -209,6 +236,25 @@ class PeerCoordinator:
             red_cubes_xy=red_cubes_xy,
             is_peer_parked=is_peer_parked,
         )
+        is_delivery_committed = own_state in (PlannerState.DELIVER, PlannerState.LEAVE) or (
+            peer_state in (PlannerState.DELIVER, PlannerState.LEAVE)
+        )
+        if not is_delivery_committed and decision.action in (
+            TrafficAction.WAIT,
+            TrafficAction.SIDESTEP_STARBOARD,
+        ):
+            asymmetric_decision = self._evaluate_asymmetric_mobility(
+                own_pose,
+                peer_pose,
+                dist_m=dist_m,
+                now_s=now_s,
+                red_cubes_xy=red_cubes_xy,
+                own_goal_xy=own_goal_xy,
+            )
+            if asymmetric_decision is not None:
+                return asymmetric_decision
+
+        return decision
 
     def _should_exclude_zone(
         self,
@@ -500,6 +546,283 @@ class PeerCoordinator:
             evasion_cmd=None,
             peer_distance_m=dist_m,
         )
+
+    def _evaluate_asymmetric_mobility(
+        self,
+        own_pose: Pose2D,
+        peer_pose: Pose2D,
+        *,
+        dist_m: float,
+        now_s: float,
+        red_cubes_xy: tuple[Point2D, ...],
+        own_goal_xy: Point2D | None,
+    ) -> CoordinationDecision | None:
+        own_mob = assess_robot_mobility(
+            own_pose,
+            peer_pose=peer_pose,
+            red_cubes_xy=red_cubes_xy,
+            geometry=self._cfg.arena.geometry,
+            peer_geometry=self._cfg.peer_geometry,
+            arena=self._cfg.arena,
+        )
+        peer_mob = assess_robot_mobility(
+            peer_pose,
+            peer_pose=own_pose,
+            red_cubes_xy=red_cubes_xy,
+            geometry=self._cfg.peer_geometry,
+            peer_geometry=self._cfg.arena.geometry,
+            arena=self._cfg.arena,
+        )
+        is_one_trapped = (
+            own_mob.tier == MobilityTier.TRAPPED or peer_mob.tier == MobilityTier.TRAPPED
+        )
+        is_one_restricted = (
+            own_mob.tier != MobilityTier.FREE or peer_mob.tier != MobilityTier.FREE
+        )
+        score_diff = own_mob.score - peer_mob.score
+        clearer_is_free = (
+            own_mob.tier == MobilityTier.FREE
+            if score_diff > 0.0
+            else peer_mob.tier == MobilityTier.FREE
+        )
+        if (not clearer_is_free or dist_m < HARD_PEER_STOP_M) and not self._locked_clearer:
+            return None
+
+        clearer = self._select_clearer_role(
+            is_one_trapped=is_one_trapped,
+            is_one_restricted=is_one_restricted,
+            score_diff=score_diff,
+            now_s=now_s,
+        )
+        if not clearer:
+            return None
+
+        if clearer == self._cfg.robot_name:
+            self._blocked_since_s = None
+            clear_cmd = self._pick_asymmetric_clear_cmd(
+                own_pose,
+                peer_pose,
+                own_goal_xy=own_goal_xy,
+                red_cubes_xy=red_cubes_xy,
+            )
+            if clear_cmd is None:
+                return None
+
+            return CoordinationDecision(
+                situation=TrafficSituation.SEE_RED,
+                action=TrafficAction.CLEAR_FOR_PEER,
+                must_wait=True,
+                evasion_cmd=clear_cmd,
+                peer_distance_m=dist_m,
+            )
+
+        is_pinned = own_mob.tier == MobilityTier.TRAPPED or dist_m < HARD_PEER_STOP_M
+        if is_pinned:
+            return CoordinationDecision(
+                situation=TrafficSituation.SEE_RED,
+                action=TrafficAction.WAIT,
+                must_wait=True,
+                evasion_cmd=None,
+                peer_distance_m=dist_m,
+            )
+
+        self._blocked_since_s = None
+        return CoordinationDecision(
+            situation=TrafficSituation.HOLD_PRIORITY,
+            action=TrafficAction.HOLD_COURSE,
+            must_wait=False,
+            evasion_cmd=None,
+            peer_distance_m=dist_m,
+        )
+
+    def _select_clearer_role(
+        self,
+        *,
+        is_one_trapped: bool,
+        is_one_restricted: bool,
+        score_diff: float,
+        now_s: float,
+    ) -> str:
+        is_lock_active = bool(self._locked_clearer) and now_s < self._locked_until_s
+        if is_lock_active and is_one_restricted:
+            return self._locked_clearer
+
+        if is_one_trapped and abs(score_diff) >= MOBILITY_SCORE_HYSTERESIS:
+            clearer = (
+                self._cfg.robot_name
+                if score_diff > 0.0
+                else _peer_name(self._cfg.robot_name)
+            )
+            self._locked_clearer = clearer
+            self._locked_until_s = now_s + MOBILITY_ROLE_LOCK_S
+            return clearer
+
+        self._locked_clearer = ""
+        self._locked_until_s = 0.0
+        return ""
+
+    def _pick_asymmetric_clear_cmd(
+        self,
+        own_pose: Pose2D,
+        peer_pose: Pose2D,
+        *,
+        own_goal_xy: Point2D | None,
+        red_cubes_xy: tuple[Point2D, ...],
+    ) -> VelocityCmd | None:
+        best_cmd: VelocityCmd | None = None
+        best_score = -math.inf
+        for angle_rad in escape_directions():
+            cand_pose = Pose2D(
+                x_m=own_pose.x_m + math.cos(angle_rad) * CLEAR_ESCAPE_STEP_M,
+                y_m=own_pose.y_m + math.sin(angle_rad) * CLEAR_ESCAPE_STEP_M,
+                theta_rad=own_pose.theta_rad,
+            )
+            raw_cmd = _world_dir_to_body_cmd(
+                angle_rad,
+                own_theta_rad=own_pose.theta_rad,
+                speed_mps=CLEAR_ESCAPE_SPEED_MPS,
+            )
+            safe_cmd = _guard_clear_cmd(raw_cmd, own_pose, arena=self._cfg.arena)
+            if safe_cmd is None or not _is_useful_step(safe_cmd):
+                continue
+
+            border_gap_m = _safe_clear_border_gap(
+                cand_pose,
+                peer_pose=peer_pose,
+                red_cubes_xy=red_cubes_xy,
+                cfg=self._cfg,
+            )
+            if border_gap_m is None:
+                continue
+
+            score = _score_clear_direction(
+                cand_pose,
+                angle_rad=angle_rad,
+                peer_pose=peer_pose,
+                own_goal_xy=own_goal_xy,
+                border_gap_m=border_gap_m,
+                red_cubes_xy=red_cubes_xy,
+                cfg=self._cfg,
+            )
+            if score > best_score:
+                best_score = score
+                best_cmd = safe_cmd
+
+        if best_cmd is not None:
+            return best_cmd
+
+        return _pick_deadlock_escape(
+            own_pose,
+            peer_pose,
+            red_cubes_xy=red_cubes_xy,
+            cfg=self._cfg,
+        )
+
+
+def _peer_name(robot_name: str) -> str:
+    """Returns the other collector robot's canonical name."""
+    if robot_name == RobotName.PHINEAS.value:
+        return RobotName.FERB.value
+    return RobotName.PHINEAS.value
+
+
+def _world_dir_to_body_cmd(
+    angle_rad: float,
+    *,
+    own_theta_rad: float,
+    speed_mps: float,
+) -> VelocityCmd:
+    """Converts a world-frame travel angle into a body-frame holonomic VelocityCmd."""
+    world_vx = math.cos(angle_rad) * speed_mps
+    world_vy = math.sin(angle_rad) * speed_mps
+    cos_t = math.cos(own_theta_rad)
+    sin_t = math.sin(own_theta_rad)
+
+    return VelocityCmd(
+        vx_mps=world_vx * cos_t + world_vy * sin_t,
+        vy_mps=-world_vx * sin_t + world_vy * cos_t,
+        wz_radps=0.0,
+    )
+
+
+def _safe_clear_border_gap(
+    cand_pose: Pose2D,
+    *,
+    peer_pose: Pose2D,
+    red_cubes_xy: tuple[Point2D, ...],
+    cfg: CoordinationConfig,
+) -> float | None:
+    """Returns border gap if cand_pose clears arena, red cubes, and peer, else None."""
+    border_gap_m = min_border_gap_m(
+        cand_pose,
+        allow_zone_notch=True,
+        config=cfg.arena,
+    )
+    if border_gap_m < MOBILITY_MIN_CLEARANCE_M:
+        return None
+
+    red_gap_m = red_footprint_gap_m(
+        cand_pose,
+        red_cubes_xy,
+        geometry=cfg.arena.geometry,
+    )
+    if red_gap_m < RED_FOOTPRINT_STOP_GAP_M:
+        return None
+
+    peer_gap_m = peer_footprint_gap_m(
+        cand_pose,
+        peer_pose,
+        own_geometry=cfg.arena.geometry,
+        peer_geometry=cfg.peer_geometry,
+    )
+    if peer_gap_m < MOBILITY_MIN_CLEARANCE_M:
+        return None
+
+    return border_gap_m
+
+
+def _score_clear_direction(
+    cand_pose: Pose2D,
+    *,
+    angle_rad: float,
+    peer_pose: Pose2D,
+    own_goal_xy: Point2D | None,
+    border_gap_m: float,
+    red_cubes_xy: tuple[Point2D, ...],
+    cfg: CoordinationConfig,
+) -> float:
+    """Scores a safe clear direction by peer separation, unlocked dirs, goal, and border."""
+    peer_sep_m = math.hypot(
+        cand_pose.x_m - peer_pose.x_m,
+        cand_pose.y_m - peer_pose.y_m,
+    )
+    peer_free_dirs = count_free_escape_dirs(
+        peer_pose,
+        peer_pose=cand_pose,
+        red_cubes_xy=red_cubes_xy,
+        geometry=cfg.peer_geometry,
+        peer_geometry=cfg.arena.geometry,
+        arena=cfg.arena,
+    )
+    goal_align = 0.0
+    if own_goal_xy is not None:
+        goal_dx = own_goal_xy[0] - cand_pose.x_m
+        goal_dy = own_goal_xy[1] - cand_pose.y_m
+        goal_dist_m = math.hypot(goal_dx, goal_dy)
+        if goal_dist_m > POINT_EPSILON_M:
+            goal_align = (
+                math.cos(angle_rad) * (goal_dx / goal_dist_m)
+                + math.sin(angle_rad) * (goal_dy / goal_dist_m)
+            )
+
+    capped_border_gap_m = min(border_gap_m, MOBILITY_BORDER_NORM_M)
+
+    return (
+        CLEAR_WEIGHT_PEER_GAP * peer_sep_m
+        + CLEAR_WEIGHT_UNLOCK_DIRS * float(peer_free_dirs)
+        + CLEAR_WEIGHT_GOAL_ALIGN * goal_align
+        + CLEAR_WEIGHT_BORDER_GAP * capped_border_gap_m
+    )
 
 
 def _pick_deadlock_escape(
